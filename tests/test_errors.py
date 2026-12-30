@@ -176,6 +176,14 @@ class TestMakeError:
         error = make_error(ErrorCode.E303_TOOL_TIMEOUT)
         assert error.retryable is True
 
+    def test_make_error_takes_a_suggestion_of_its_own(self) -> None:
+        """It replaces the code's, and is not one of the details."""
+        error = make_error(
+            ErrorCode.E302_TOOL_EXECUTION_FAILED, suggestion="ask for less", tool_id="t"
+        )
+        assert error.suggestion == "ask for less"
+        assert error.details == {"tool_id": "t"}
+
 
 class TestRetryableErrors:
     """Tests for retryable error classification."""

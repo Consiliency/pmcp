@@ -1,5 +1,8 @@
 # Detailed plan: pin every GitHub Action to a commit SHA, and guard the convention
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#218). Unticked boxes below
+> were never updated.
+
 > **Revision 5 (2026-09-01).** Rev 4.1 boarded 2 DISAGREE (grok, codex; gemini
 > errored, Claude seat unavailable). Five findings, all verified against this
 > file: (1) the Execution Policy still called the pypa pin "a deliberate

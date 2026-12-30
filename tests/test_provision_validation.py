@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from pmcp.manifest.loader import ServerConfig
+from pmcp.package_keys import storage_name
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools import handlers as handlers_module
 from pmcp.tools.handlers import GatewayTools
@@ -184,6 +185,8 @@ class TestEnvVarAllowlist:
             args=["-y", "disc"],
             requires_api_key=True,
             env_var=declared,
+            package="disc",
+            entry_origin="discovered",
         )
         write_secret = MagicMock(return_value="/tmp/fake.env")
         gateway._write_secret = write_secret  # type: ignore[method-assign]
@@ -195,8 +198,14 @@ class TestEnvVarAllowlist:
             )
             assert out.ok is True
             assert out.env_var == declared
+            # Stored for the package; the plain name is not touched.
             write_secret.assert_called_once()
-            assert os.environ.get(declared) == "s3cret"
+            assert write_secret.call_args.args[:3] == (
+                "user",
+                storage_name("disc", declared),
+                "s3cret",
+            )
+            assert declared not in os.environ
         finally:
             os.environ.pop(declared, None)
 

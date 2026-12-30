@@ -1,5 +1,8 @@
 # Detailed plan: close the five catalog-indexing findings
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#204). Unticked boxes below
+> were never updated.
+
 > **Revision 2 (2026-08-27).** Boarded 2 AGREE / 1 DISAGREE. Rev 1's item 3 would
 > have introduced a **fail-open security regression**, and its item 4 named a
 > helper that rejects every valid tool. Both corrected below.

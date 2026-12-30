@@ -145,9 +145,20 @@ _NPM_SUBCOMMANDS = _NPM_SUBCOMMANDS_WITH_A_PACKAGE_OPERAND
 # configs use -- because fail-closed makes an omission cheap while every extra
 # entry is one more chance at a wrong arity.
 
-# uv (`uvx` == `uv tool run`), verified against `uv tool run --help`.
+# uv (`uvx` == `uv tool run`), verified against `uv tool run --help` and, for
+# the hidden options, against uv 0.14.0 itself.
+# `pmcp.uv_command` reads the same tables for the package lists of the policy.
 _UVX_VALUE_FLAGS = frozenset(
     {
+        "-w",
+        "--torch-backend",
+        "--upgrade-group",
+        "--prerelease-package",
+        "--exclude-newer-package",
+        "--no-sources-package",
+        "--config-settings-package",
+        "--no-build-isolation-package",
+        "--tls-ca-store",
         "--python",
         "-p",
         "--with",
@@ -188,6 +199,14 @@ _UVX_VALUE_FLAGS = frozenset(
         "--project",
         "--env-file",
         "--color",
+        "--preview-features",
+        "--python-preference",
+        # Other names of options above, in uv's reference but not in its help.
+        "--constraint",
+        "--override",
+        "--build-constraint",
+        "--config-settings",
+        "--trusted-host",
     }
 )
 _UVX_BOOLEAN_FLAGS = frozenset(
@@ -221,6 +240,18 @@ _UVX_BOOLEAN_FLAGS = frozenset(
         "--no-python-downloads",
         "--system-certs",
         "--no-env-file",
+        "--lfs",
+        "--require-build-hashes",
+        "--no-require-build-hashes",
+        "--pre",
+        "--preview",
+        "--no-preview",
+        "--no-color",
+        # Other names, as above; `--native-tls` is older uv's `--system-certs`.
+        "--no-cache-dir",
+        "--force-reinstall",
+        "--compile",
+        "--native-tls",
         "--help",
         "-h",
     }
@@ -1210,9 +1241,9 @@ def _npm_package_arg(
     if resolution.is_identity:
         return resolution.spec
     if resolution.is_refused:
-        logger.debug(
-            "npm identity refused for %s %s: %s", command, args, resolution.reason
-        )
+        # Neither the arguments nor what follows the colon, which may quote one.
+        reason = (resolution.reason or "").partition(":")[0]
+        logger.debug("npm identity refused for a %s command: %s", command, reason)
         return None
     logger.debug(
         "npm resolver unavailable (%s); using the flag tables", resolution.reason
@@ -1760,6 +1791,8 @@ async def get_package_version(
     """
     pkg_type, pkg_name = detect_package_type(command, args, env, cwd)
 
+    if pkg_name and "://" in pkg_name:
+        return (None, pkg_type)  # an address, which no registry can look up
     if pkg_type == "npm" and pkg_name:
         version = await get_npm_version(pkg_name, timeout)
         return (version, "npm")

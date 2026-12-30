@@ -49,6 +49,7 @@ from types import ModuleType
 from typing import Any, NamedTuple
 
 import jsonschema
+from mcp.types import INTERNAL_ERROR
 from pydantic import ValidationError
 from pydantic_core import PydanticCustomError
 
@@ -87,7 +88,7 @@ _PMCP_MESSAGES: dict[str, str] = {
     ),
     PACKAGE_PATTERN_VERSIONED: (
         "a package pattern names a version; package patterns match the "
-        "package name only"
+        "package name only, so remove the version from this entry"
     ),
     AUTH_CHECK_ARGUMENT: ("auth_check is accepted only from pmcp's shipped manifest"),
 }
@@ -554,11 +555,40 @@ def _schema_phrase(
     return f"fails the schema's {keyword} constraint", None
 
 
-def describe_schema_error(
-    error: jsonschema.ValidationError, schema: Any, arguments: Any
+def _undeclared_phrase(
+    error: jsonschema.ValidationError, schema: Any, tool_name: str
 ) -> str:
-    """``$.<path>: <phrase>`` for one jsonschema error, from its structure."""
+    """What a gateway tool's caller is told about an argument it does not
+    accept: the tool and the names accepted there, all from our own schema.
+    The refused key is the caller's own text and may be a secret, so it is not
+    repeated, nor is its value (Consiliency/pmcp#236, #297)."""
+    node = _schema_node(schema, list(error.absolute_schema_path)[:-1])
+    names = list(node.get("properties") or {})
+    phrase = f"has an argument that {tool_name} does not accept"
+    if names:
+        return f"{phrase}; accepted here: {', '.join(names)}"
+    return f"{phrase}; it takes no arguments"
+
+
+def describe_schema_error(
+    error: jsonschema.ValidationError,
+    schema: Any,
+    arguments: Any,
+    *,
+    tool_name: str | None = None,
+) -> str:
+    """``$.<path>: <phrase>`` for one jsonschema error, from its structure.
+
+    ``tool_name`` is the registry's name of the gateway tool ``schema``
+    belongs to, never the caller's string: with it, an undeclared argument's
+    refusal names the tool and the arguments accepted there."""
     try:
+        if (
+            tool_name is not None
+            and schema_error_keyword(error, schema) == "additionalProperties"
+        ):
+            path = _render_path(schema_error_path(error, schema, arguments))
+            return f"{path}: {_undeclared_phrase(error, schema, tool_name)}"
         return _describe_schema_error(error, schema, arguments)
     except Exception:
         return _UNDESCRIBED
@@ -1057,10 +1087,11 @@ def _chain(error: BaseException, *, suppressed: bool = True) -> Iterator[BaseExc
             pending.extend(m for m in members if isinstance(m, BaseException))
 
 
-def _validation_text(error: BaseException) -> str:
+def _validation_text(error: BaseException, content: Any = None) -> str:
     """A validation error described without the schema that raised it: the
     path (names pmcp's models declare, list indexes, ``*``) and a phrase
     without constraints, since the schema is not known here (rev 2, N6).
+    A list index is shown only if ``content``, what was validated, is given.
     A parse error is described by :func:`_parse_text` (rev 6)."""
     if _is_parse_error(error):
         return _parse_text(error)
@@ -1095,7 +1126,7 @@ def _validation_text(error: BaseException) -> str:
         plural = "" if count == 1 else "s"
         return (
             f"{count} validation error{plural} for {_model_title(error)}: "
-            f"{describe_model_error(error, None, None)}"
+            f"{describe_model_error(error, None, content)}"
         )
     assert isinstance(error, (jsonschema.ValidationError, jsonschema.SchemaError))
     try:
@@ -1117,7 +1148,7 @@ def _validation_text(error: BaseException) -> str:
         return f"schema validation error: {_UNDESCRIBED}"
 
 
-def exception_text(error: BaseException) -> str:
+def exception_text(error: BaseException, content: Any = None) -> str:
     """``str(error)``, unless ``error``'s chain holds a value-bearing error.
 
     A value-bearing error (a registered type, :func:`_value_bearing_types`)
@@ -1137,9 +1168,12 @@ def exception_text(error: BaseException) -> str:
     (``tests/test_exception_text_sinks.py`` flags the construction site) and
     replaces the SDK's stringified parse errors where it receives them
     (``pmcp.client.manager._downstream_error``).
+
+    ``content`` is what a model refused, if the caller has it. Nothing of it is
+    shown; with it, the path can say which entry of a list was refused.
     """
     if _is_validation_error(error):
-        return _validation_text(error)
+        return _validation_text(error, content)
     linked = _chained_value_bearing(error)
     if linked is not None:
         return f"{type(error).__name__}: {_validation_text(linked)}"
@@ -1728,6 +1762,29 @@ def jsonrpc_envelope_problem(frame: Any) -> str | None:
     return None
 
 
+NON_OBJECT_RESULT_MESSAGE = "downstream sent a result that is not a JSON object"
+
+
+def answer_for_non_object_result(frame: Any) -> dict[str, Any] | None:
+    """The error response that stands for a response whose only fault is that
+    its `result` is not an object, or None for any other frame.
+
+    Such a frame is a response in every other respect and names its request,
+    so the caller gets an error at once. Dropped like the other malformed
+    frames, it left the caller waiting for the request timeout. The text is
+    fixed; nothing of the result is in it."""
+    if not isinstance(frame, dict) or isinstance(frame.get("result"), dict):
+        return None
+    # The same frame with an object there must be a valid result response.
+    if "result" not in frame or jsonrpc_envelope_problem({**frame, "result": {}}):
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": frame["id"],
+        "error": {"code": INTERNAL_ERROR, "message": NON_OBJECT_RESULT_MESSAGE},
+    }
+
+
 class _StrictMessageAdapter:
     """The SDK client transports' `jsonrpc_message_adapter`, with
     `jsonrpc_envelope_problem` applied first (rev 13, round-12 codex B2).
@@ -1740,8 +1797,9 @@ class _StrictMessageAdapter:
     whose text is the value-free reason, which each transport already
     handles as a frame it could not parse: the SSE readers put it on the
     read stream, where `_read_sse` drops it, and the JSON-response path turns
-    it into a `-32700`, whose message `_downstream_error` replaces.
-    Everything else is the SDK's own adapter.
+    it into a `-32700`, whose message `_downstream_error` replaces. A
+    response whose `result` is not an object becomes the error response of
+    `answer_for_non_object_result`. Everything else is the SDK's own adapter.
     """
 
     def __init__(self, base: Any) -> None:
@@ -1759,6 +1817,9 @@ class _StrictMessageAdapter:
             # the two parsers agreeing (round-13 claude N3).
             problem = "not parseable as JSON"
         else:
+            answer = answer_for_non_object_result(value)
+            if answer is not None:
+                return self._base.validate_python(answer)
             problem = jsonrpc_envelope_problem(value)
         if problem is not None:
             raise ValidationError.from_exception_data(

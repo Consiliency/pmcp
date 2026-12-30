@@ -48,7 +48,21 @@ pip install pmcp
 
 ```
 
+### Upgrading from 4.x
+
+5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
+catalog, `github`, `playwright` and `postgres` among them, stay off until you
+allow each one with `pmcp trust approve-server NAME`. A gateway over HTTP
+without a login serves only the computer it runs on, a policy file that cannot
+be read stops the start, and some catalog servers read a key with another name.
+[MIGRATING.md](MIGRATING.md) has a checklist for before and after the upgrade,
+a section for each change and how to roll back to 4.0.1. To stay on 4.x for
+now, pin `pmcp<5`.
+
 ### Upgrading from 3.x
+
+First read the archived guide below, then the section above: you can install
+5.0.0 in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
 in resource-server mode: an audience that is not a URL now needs
@@ -56,8 +70,8 @@ in resource-server mode: an audience that is not a URL now needs
 `--principal-claim`. Downstream servers must negotiate a supported protocol
 version, a resource URI two servers list must be read in qualified form, and
 `--request-timeout` no longer ends a started HTTP request.
-[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
-breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
+The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md) has an upgrade
+checklist, a section for each breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
 `pmcp<4`.
 
 ### Upgrading from 2.x
@@ -75,12 +89,12 @@ to verify it), and how to roll back. To stay on 2.x for now, pin `pmcp<3`.
 
 ### Configure with `pmcp setup`
 
-PMCP includes a wizard-style helper that can render ready-to-use MCP client config for Claude and OpenCode.
+PMCP includes a helper that renders ready-to-use MCP client config for Claude and OpenCode.
 The generated config only connects your client to the PMCP gateway. Downstream MCP
 servers stay lazy until first use unless you add them to `autoStart` in your
 `.mcp.json`.
 
-Use `pmcp setup` to print the generated config:
+Use `pmcp setup` to print the generated config (default: `--client claude --mode http`):
 
 ```bash
 pmcp setup --client claude --mode stdio    # Claude local stdio
@@ -92,10 +106,10 @@ pmcp setup --client opencode --mode http   # OpenCode shared-service HTTP
 Named profiles cover the common modes:
 
 ```bash
-pmcp setup --profile local-stdio
-pmcp setup --profile shared-local-http
-pmcp setup --profile authenticated-shared-http
-pmcp setup --profile ci
+pmcp setup --profile local-stdio                # stdio
+pmcp setup --profile shared-local-http          # HTTP on 127.0.0.1:3344
+pmcp setup --profile authenticated-shared-http  # HTTP, sends ${PMCP_AUTH_TOKEN} as the bearer token
+pmcp setup --profile ci                         # stdio, log level error
 ```
 
 Write directly into your client config with `--write`:
@@ -109,6 +123,31 @@ Without `--write`, `pmcp setup` prints the config so you can paste it into:
 - OpenCode: `~/.config/opencode/opencode.json`
 
 Use shared-service HTTP mode when running one PMCP service for multiple sessions or clients. Use single-process stdio mode for local testing.
+
+#### What Claude Code loads at the start of a session
+
+Claude Code [defers MCP tools](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search):
+it loads only their names and the server's instructions, and fetches a tool's definition
+with its own tool search when it needs it. PMCP
+[marks four tools](https://code.claude.com/docs/en/mcp#per-tool-alwaysload) to load at the
+start instead, so that finding and calling a downstream tool needs no tool search first:
+`gateway.catalog_search`, `gateway.describe`, `gateway.invoke` and
+`gateway.request_capability`. You can change this with `alwaysLoad` in your `pmcp` entry:
+
+| `alwaysLoad` | Loaded at the start of every session | Size of the definitions |
+|---|---|---|
+| not set (default) | the four tools above | about 7 KB |
+| `true` | all 26 tools | about 24 KB |
+| `false` | none | 0 |
+
+- `true` needs Claude Code 2.1.121 or later. A non-interactive session then also waits up
+  to 5 seconds at startup for PMCP to connect, so that the tools are there for its first
+  request.
+- `false` defers the four marked tools only in Claude Code 2.1.287 or later.
+- `pmcp setup` does not write the field. `pmcp setup --write` keeps a `true` or `false`
+  that is already there, and removes any other value.
+- Do not add the field for other clients: some, such as OpenCode, do not allow unknown
+  fields.
 
 ### Shared Service Mode (Manual)
 
@@ -132,7 +171,7 @@ Shared gateway state:
 - All clients connected to one PMCP HTTP gateway share downstream server connections, pending requests, provisioned tools, and live lifecycle state.
 - `gateway.refresh(force=true)`, `gateway.disconnect_server(force=true)`, and `gateway.restart_server(force=true)` can cancel or interrupt downstream work started by another client using the same gateway.
 - `gateway.health` and live `pmcp status --verbose` show startup policy observations for downstream servers without exposing secret values.
-- `--rate-limit` / `PMCP_RATE_LIMIT` applies per observed source IP on `/mcp`; localhost clients and reverse-proxied clients can share one bucket unless the proxy preserves distinct client IPs.
+- `--rate-limit` / `PMCP_RATE_LIMIT` applies per observed source IP on `/mcp`. Localhost clients share one bucket; so do reverse-proxied clients, unless a proxy on the same host sets `X-Forwarded-For`.
 
 Quick verification:
 
@@ -141,13 +180,15 @@ systemctl --user is-active pmcp
 curl -sS http://127.0.0.1:3344/health
 ```
 
-`/mcp` is POST-only as of 2.0.0 — a bare `curl` against it returns
+`/mcp` accepts only `POST` and `DELETE` as of 2.0.0 — a bare `curl` against it returns
 `405 Method Not Allowed` with `Allow: POST, DELETE`, so use `/health` for a
 liveness check.
 
 ### Security
 
-**HTTP transport is unauthenticated by default.** For any non-localhost exposure,
+**HTTP transport is unauthenticated by default.** Without a login, pmcp serves only
+requests addressed to this computer (`localhost`, `127.0.0.1` or `[::1]`) or to an
+address you list. For any non-localhost exposure,
 choose an HTTP auth mode and terminate TLS in front of PMCP.
 
 `shared-secret` mode is the backward-compatible single-tenant guard. It accepts
@@ -159,7 +200,8 @@ PMCP_AUTH_TOKEN=mysecrettoken pmcp --transport http
 ```
 
 Avoid passing production tokens with `--auth-token`; command-line arguments can
-be visible in process listings on shared hosts.
+be visible in process listings on shared hosts. Use the environment variable or
+`--auth-token-file <path>` instead.
 
 Clients must then include `Authorization: Bearer mysecrettoken` on `/mcp` requests.
 `/health` and `/metrics` remain unauthenticated by design; protect them with
@@ -184,23 +226,25 @@ create_http_app(
 ```
 
 PMCP validates token signature, issuer, expiry, not-before, and audience. The
-audience is bound to the configured `resource_server_audience` (the server's
+`iss`, `exp`, `nbf` and `aud` claims must all be present: a token without `nbf`
+gets `401`. The audience is bound to the configured `resource_server_audience` (the server's
 canonical resource URI, per RFC 8707); it is never derived from the request
 Host header. `resource-server` mode fails closed at startup if the issuer,
 JWKS URL, or audience is missing, and `resource_server_jwks_url` must be an
 `https` URL and is rejected when its host is a non-public IP literal or
-`localhost` (the accepted form is below). Token
+a loopback name such as `localhost` (the accepted form is below). Token
 signatures are only accepted for the operator-configured
 `resource_server_allowed_algorithms` allowlist (default `RS256`/`ES256`); the
 token's own `alg` header is never trusted. JWKS is fetched
 asynchronously and cached, so validation never blocks the event loop; an
 unreachable JWKS endpoint, or a key set with no usable keys, returns `503`
-while an invalid token returns `401`. Each JWKS fetch has a 5 s total timeout,
-and a failed fetch opens a 5 s backoff shared by the requests waiting on it. A
-token with an unknown `kid` forces at most one refresh per 10 s; others in that
-window are checked against the cached keys. The `resource` published at
-`/.well-known/oauth-protected-resource` is the configured
-`resource_server_audience`, or, when that is unset, the origin of the configured
+while an invalid token returns `401`. Each JWKS fetch has a 5 s total timeout
+and refuses redirects and responses over 512 KiB; a failed fetch opens a 5 s
+backoff shared by the requests waiting on it. A token with an unknown `kid` forces at most one refresh per 10 s; others in that
+window are checked against the cached keys. The protected-resource metadata
+document (its path is covered under *Authorization discovery* below) publishes
+as `resource` the configured `resource_server_audience`, or,
+when that is unset, the origin of the configured
 protected-resource metadata URL plus `/mcp`, with a scheme-default port such as
 `:443` dropped. A path prefix in the metadata URL is not carried over: PMCP
 serves MCP at `/mcp` on the address it listens on, and that is the public URL
@@ -218,13 +262,27 @@ for applications that embed PMCP with `create_http_app`. Set
 `resource` names it, and pick a metadata URL whose path reaches PMCP
 unchanged: PMCP serves the metadata at the URL's literal path, so
 `https://<host>/pmcp/.well-known/oauth-protected-resource` behind that proxy
-arrives as `/.well-known/oauth-protected-resource` and returns `404`
-([Consiliency/pmcp#334](https://github.com/Consiliency/pmcp/issues/334)
-tracks that case). Use the
-RFC 9728 form for a resource with a path,
+arrives as `/.well-known/oauth-protected-resource` and returns `404` by default
+([Consiliency/pmcp#334](https://github.com/Consiliency/pmcp/issues/334)).
+
+An application that embeds PMCP can declare what the proxy strips: with
+`protected_resource_metadata_strip_prefix="/pmcp"`, PMCP advertises the same
+URL and serves the metadata at `/.well-known/oauth-protected-resource`
+instead. The same option covers an application that mounts PMCP under the ASGI
+`root_path` `/pmcp`. The prefix comes only from this setting, never from a
+request header. PMCP refuses to start with one that is not whole leading
+segments of the URL's path, or that leaves `/` or a gateway route. The option
+needs an explicit `protected_resource_metadata_url`: a URL derived from the
+audience does not start with the prefix. A parent application that mounts PMCP
+must also run the mounted app's lifespan, which starts MCP sessions;
+Starlette's `Mount` does not run it. The option does not change the published
+`resource`, so set `resource_server_audience` too. The `pmcp` command has no
+flag for it.
+
+Without the option, use the RFC 9728 form for a resource with a path,
 `https://<host>/.well-known/oauth-protected-resource/pmcp/mcp`, and forward
 that path to PMCP unchanged. An application that mounts PMCP under a
-`root_path` must route that path to the mounted app as well: mounted at
+`root_path` must then route that path to the mounted app as well: mounted at
 `/pmcp`, it answers at `/pmcp/.well-known/oauth-protected-resource/pmcp/mcp`,
 not at the URL's own path. The `resource` is never taken from the request
 `Host`. A forged token, including one whose algorithm does not match the
@@ -246,8 +304,8 @@ canonical form -- a DNS name of dot-separated labels of 1 to 63 ASCII
 letters, digits and hyphens, each starting and ending with a letter or
 digit, the last starting with a letter, so never a number (an IDN in its xn-- form); a
 dotted-quad IPv4 address with no leading zeros; or a bracketed IPv6 address
-with no zone id -- and is a public address or a name other than
-`localhost`. An IPv6 address that embeds an IPv4 address (IPv4-mapped,
+with no zone id -- and is a public address or a name that is not a
+loopback name (listed below). An IPv6 address that embeds an IPv4 address (IPv4-mapped,
 IPv4-translated, IPv4-compatible, NAT64, ISATAP, 6to4, Teredo) must be
 public on the embedded address too; the local-use NAT64 prefix
 `64:ff9b:1::/48` is refused. Because ISATAP is recognised by its interface
@@ -262,11 +320,12 @@ and octal forms such as `2130706433` or `0177.0.0.1`, `127.000.0.1`,
 `example.123`, `-a.example.com`, `[v1.fe]` and `[fe80::1%25eth0]` are all
 refused, as are `bücher.example` (write `xn--bcher-kva.example`),
 underscores and empty labels. PMCP strips leading spaces and C0 control
-characters, and trailing tabs, CRs and LFs, and nothing else; any control
-character (U+0000 to U+001F, or DEL) left after that strip is refused, a
-backslash is refused anywhere in the URL, and, for a JWKS or metadata URL,
-so is any whitespace character (anything Python's `str.isspace` matches,
-so a trailing space, a no-break space or U+2028 too). A DNS name is not
+characters, and trailing tabs, CRs and LFs, and nothing else; any
+non-printable character left after that strip is refused (control characters
+including C1 and DEL, zero-width and bidirectional marks, U+2028, and every
+space except the ordinary one), a backslash is refused anywhere in the URL,
+and, for a JWKS or metadata URL, so is an ordinary space, a trailing one
+included. A DNS name is not
 resolved (see below); the names treated as loopback are `localhost`,
 `*.localhost`, `localhost6` and `ip6-localhost`. Port 0 is refused.
 Userinfo such as `user:pass@` is accepted and dropped. Everything else is
@@ -318,8 +377,9 @@ one it checked: a server-supplied URL is **relayed unverified and presented as
 such** — `UrlElicitationInfo.url_verified`, `AuthMetadataInfo.verified_urls`,
 and `AuthChallengeInfo.resource_metadata_url_verified` all default to
 unverified, and the caveat is carried in the `next_step` an agent follows and in
-CLI output. Where PMCP *fetches* a URL itself it fails closed instead, requiring
-a verified public literal
+CLI output. PMCP does not fetch metadata URLs that a server supplies. The one auth
+URL it fetches is the operator's JWKS URL, under the rule above: a DNS name is
+accepted without being resolved
 ([Consiliency/pmcp#211](https://github.com/Consiliency/pmcp/issues/211)). PMCP is still not an
 Authorization Server and does not provide dynamic client registration, SSO,
 RBAC, billing, or a complete multi-tenant identity service.
@@ -338,7 +398,7 @@ is unset):
 | `--principal-claim` | `PMCP_PRINCIPAL_CLAIM` | The one token claim that names the principal each session is bound to (resource-server mode; default `sub`). |
 | `--protected-resource-metadata-url` | `PMCP_PROTECTED_RESOURCE_METADATA_URL` | Public `https` protected-resource metadata URL, advertised in challenges and served at its literal path (default unset: derived from the audience in resource-server mode; required for a non-URL audience). |
 | `--authorization-server-issuer` (repeatable) | `PMCP_AUTHORIZATION_SERVER_ISSUERS` (JSON array of strings) | Issuer identities advertised in `authorization_servers` (default unset: the `--oauth-issuer` in resource-server mode, nothing otherwise). |
-| `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Browser Origins permitted on `/mcp`; also enables Host-header validation. |
+| `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Origins permitted on `/mcp`, such as `https://pmcp.example.com`; their hosts are accepted in the `Host` header too. [Which requests need it](#security). |
 
 **Authorization discovery (resource-server mode).** Normal resource-server startup publishes protected-resource metadata when explicitly configured or derivable under the public-URL rule. Non-public derived URLs keep startup behavior with one warning and no metadata advertisement; explicit invalid URLs fail startup. `authorization_servers` now contains the validating issuer identity, not its metadata-document URL. The deprecated `authorization_server_metadata_url` parameter remains a document hint. Advertisement and validation issuer sets must agree exactly at startup, including trailing slash.
 With `--protected-resource-metadata-url` unset (the default) and an audience
@@ -376,7 +436,7 @@ resource-server mode it is published only when that list is set. The issuer
 URL syntax and agreement checks below apply only when metadata is published:
 without it they are skipped and startup is as before. The variable is read only
 for the HTTP transport, where, when set, it must still be a JSON array of
-strings whether or not metadata is published.
+strings whether or not metadata is published: an empty value stops the start.
 Each issuer must be an absolute http(s) URL with no whitespace, user information, query or
 fragment, and is advertised exactly as written. In resource-server mode the
 advertised set must equal the validating issuer exactly -- compared as strings,
@@ -393,10 +453,7 @@ and `scopes_supported` in the metadata lists the same scopes (or
 `declared_scopes` when an embedding application sets it); `offline_access` is
 never advertised in either, although a token still needs it when it is
 required. Shared-secret and `none` modes derive nothing and publish no issuer
-by default. When PMCP is the client of a downstream server, it now tries that
-server's path-scoped metadata URL first and the root URL second (the root
-only, once, for an endpoint with no path or with a dot segment in it, where a
-backslash, `%2f` or `%5c` counts as `/` and `%3b` as `;`, any case).
+by default.
 
 **Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. `--principal-claim` (default `sub`) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
 A session opened with one principal's token answers another principal's
@@ -417,20 +474,40 @@ surrounding whitespace or a non-printable character, or is one of `iss`, `aud`,
 from a project file. Shared-secret mode keeps one identity for every holder of
 the secret, and `none` mode binds nothing.
 
-**Origin and Host posture (DNS-rebinding defense).** The `Origin` check runs by
-default in every auth mode, even when no `--allowed-origin` is configured: a
-request carrying a browser `Origin` header is rejected with `403` unless the
-origin is loopback, same-origin with the request `Host`, or explicitly
-allow-listed. Requests with no `Origin` header — the normal case for
-non-browser MCP clients — always pass. Configuring `--allowed-origin` (or
-`PMCP_ALLOWED_ORIGINS`) additionally turns on `Host`-header validation: the
-request `Host` must be loopback or one of the hosts derived from the configured
-origins and the gateway's own canonical resource host (`--oauth-audience` /
-protected-resource metadata URL); other Hosts get `403`. Host validation stays
-off by default so that reverse-proxy deployments that forward an arbitrary
-public `Host` keep working; if you enable it behind a proxy, make sure your
-gateway's public hostname is reachable through the configured origins or
-audience so the proxied `Host` is accepted.
+**Origin and Host checks.** pmcp looks at two headers before it serves a
+request on `/mcp`, and answers `403` if one does not fit:
+
+- **`Host`, without a login:** the request must be addressed to this computer:
+  `localhost`, a name under `localhost`, `127.0.0.0/8` or `[::1]`, with any port.
+  Without a login pmcp cannot tell who sends a request, so one from elsewhere needs
+  a login, or its address in the list below. The answer says so.
+- **`Host`, with a login:** checked only when you set `--allowed-origin`. The host
+  must then be loopback, the host of a listed origin, or the gateway's own
+  resource host (`--oauth-audience` / protected-resource metadata URL).
+- **`Origin`, in every auth mode:** a request that carries this browser header is
+  served only if the origin is loopback, the same as the request's `Host`, or
+  listed. Clients that are not browsers send none, and pass.
+
+`--allowed-origin` (or `PMCP_ALLOWED_ORIGINS`) is the list for both headers.
+Write the address clients use, with `http://` or `https://`; for `Host` its port does not
+matter:
+
+```bash
+pmcp --transport http --host 192.168.1.5 --allowed-origin http://192.168.1.5:3344
+```
+
+The list is not a login: anyone who can reach the port can use a gateway without
+one. Prefer `PMCP_AUTH_TOKEN` for every address but this computer's own. These need one of
+the two:
+
+- a LAN address or host name, a WSL or virtual machine's address, a container name, or
+  `host.docker.internal`. A Docker or WSL port that you reach as `localhost` works as it is;
+- `0.0.0.0` as the client's address: use `127.0.0.1` instead;
+- a proxy or tunnel that passes a public name on, such as Caddy. List that public
+  address.
+
+A gateway without a login that listens beyond this computer (`--host 0.0.0.0`, say)
+logs a warning at the start. `/health` and `/metrics` answer at every address.
 
 **Assumptions and trust model:**
 
@@ -440,8 +517,8 @@ audience so the proxied `Host` is accepted.
 - User-scoped and explicitly configured sources (`~/.mcp.json`, an explicit
   `--config`, an explicit `--policy`) are trusted inputs — treat them like code.
   A project-scoped `.mcp.json`, `.pmcp/manifest.yaml` or
-  `.mcp-gateway-policy.yaml` checked into a repository is **not** trusted until
-  you approve it with `pmcp trust approve <absolute path>`; until then it is
+  `.mcp-gateway-policy.yaml` (or `.json`) checked into a repository is **not**
+  trusted until you approve it with `pmcp trust approve <absolute path>`; until then it is
   ignored, and approval is keyed to the file's exact bytes, so editing an
   approved file revokes the approval. See the *v13 trust boundary* section of
   [`SECURITY.md`](SECURITY.md) for the full model.
@@ -474,14 +551,18 @@ systemctl --user enable --now pmcp
 Or with nohup:
 
 ```bash
-cd ~ && PMCP_AUTH_TOKEN=replace-with-secret-token nohup pmcp --transport http > /dev/null 2>&1 &
+cd ~ && PMCP_AUTH_TOKEN=replace-with-secret-token nohup pmcp --transport http > /dev/null 2> ~/pmcp-stderr.log &
 ```
 
 The gateway writes its own log to `.pmcp/logs/gateway.log` relative to its
 working directory (rotated at 1 MB, 5 backups), so started from `~` as above —
 or as a systemd user service, whose working directory is your home — it lands
-in `~/.pmcp/logs/gateway.log`. Don't redirect stderr onto that same file: every
-line would be written twice.
+in `~/.pmcp/logs/gateway.log`. If pmcp refuses to start, for example because of a
+broken policy file or a setting that is not a number, the reason is there too. A refusal
+before the log is open, such as an option pmcp does not know, goes to stderr only: read
+`~/pmcp-stderr.log`, or `journalctl --user -u pmcp` for the service. Don't redirect stderr onto `gateway.log`
+itself: every line would be written twice. `~/pmcp-stderr.log` is not rotated; each
+start begins it anew.
 
 ### TLS / Reverse Proxy
 
@@ -502,6 +583,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3344;
         proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
     }
@@ -517,6 +599,9 @@ pmcp.example.com {
 ```
 
 Caddy handles TLS automatically via Let's Encrypt.
+
+Set a login behind a proxy: one that sends its upstream address as `Host`, as this Nginx
+example does, counts as this computer, so the `Host` check does not tell its clients apart.
 
 ### Other MCP Clients
 
@@ -549,6 +634,8 @@ Add to `~/.gemini/settings.json` (verify in the Gemini CLI documentation):
 
 > **Note**: Configuration paths and formats vary by client. Verify the exact location and format in each client's official documentation.
 
+If a client refuses the gateway's tools because their names contain a dot, see [Tool Names Without Dots](#tool-names-without-dots).
+
 ### Your First Interaction
 
 ```
@@ -562,6 +649,9 @@ Claude uses: gateway.invoke {
 
 Returns: Screenshot of google.com
 ```
+
+`playwright` is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them). The
+first call answers with the command: `pmcp trust approve-server playwright`.
 
 ## Architecture
 
@@ -608,6 +698,51 @@ reports the JSON Schema dialect as `https://json-schema.org/draft/2020-12/schema
 See [SPEC_COMPLIANCE.md](SPEC_COMPLIANCE.md) for the current MCP specification
 compliance matrix and next-revision tracking checklist.
 
+### Tool Names Without Dots
+
+Some hosts refuse or rewrite a tool name that contains a dot. For such a host,
+export `PMCP_HOST_SAFE_TOOL_NAMES=1` in the gateway's environment, for example
+in the `env` of the host's own entry for pmcp:
+
+```json
+{
+  "mcpServers": {
+    "pmcp": {
+      "command": "pmcp",
+      "args": [],
+      "env": { "PMCP_HOST_SAFE_TOOL_NAMES": "1" }
+    }
+  }
+}
+```
+
+The gateway then lists `gateway_invoke` instead of `gateway.invoke`, and so on
+for every tool below. Only one set is listed.
+
+- The default stays dotted, and pmcp does not detect the host. The dotted names
+  stay, and no removal is planned.
+- A call may use either spelling, whichever is listed.
+- Tool descriptions, startup instructions, error texts, next steps and the code
+  execution guide use the listed names. This README, the command line, the
+  first-party Skills files, `/health`, and text that is not pmcp's (your
+  `custom_instructions`, downstream descriptions and results) do not change. The
+  exception is an error that quotes a downstream server: a gateway tool named in
+  the quote is respelled too.
+- pmcp decides and records with the dotted name only. Write
+  [policy](#policy-file) rules for `gateway.invoke`; they also cover
+  `gateway_invoke`. Audit records, audit events and logs say `gateway.invoke`.
+- **Permission rules in your host name the tools as listed.** Update them when
+  you turn this on: a rule against `gateway.provision` does not match
+  `gateway_provision` there.
+- The value is `0` (default) or `1`, read when the gateway starts; any other
+  value stops it from starting. Like
+  `PMCP_STRICT_TOOL_HINTS`, it is ignored when it comes from a dotenv file or a
+  pmcp store. A shared HTTP gateway lists the same names to every client.
+- Upgrade the `pmcp` command line together with the gateway. An older one looks
+  for the dotted names: against a gateway with this setting on, its `pmcp status`
+  shows no live data and its `pmcp update` and `pmcp auth connect` fail with
+  `Unknown tool`.
+
 ### Core Tools
 
 | Tool | Purpose |
@@ -615,7 +750,7 @@ compliance matrix and next-revision tracking checklist.
 | `gateway.catalog_search` | Search online tools for compact cards with availability, execution hints and schema dialect. A query may also return CLI hints and registry candidates. Set `include_offline=true` to include cached offline cards and, with a query, possible `manifest_candidates` |
 | `gateway.describe` | Get an argument summary and available metadata such as output schema, annotations, task support, icons and schema dialect |
 | `gateway.invoke` | Call a downstream tool with required argument key checking, including task-augmented execution for task-capable tools |
-| `gateway.refresh` | Reload backend configs and reconnect; refuses while requests or active MCP tasks are pending unless `force=true` |
+| `gateway.refresh` | Reload backend configs; unchanged online servers stay connected, and removed, changed or failed ones are stopped or restarted. Refuses while requests or active MCP tasks are pending unless `force=true` |
 | `gateway.health` | Get gateway and server health status |
 | `gateway.config_status` | Read effective config and startup/auth status with source attribution |
 | `gateway.get_startup_policy` | Read persisted `autoStart` and legacy `disableAutoStart` entries by source |
@@ -624,10 +759,43 @@ compliance matrix and next-revision tracking checklist.
 PMCP checks that required downstream argument keys are present; it does not
 fully validate downstream argument or output schemas. Type mismatches are
 forwarded to the downstream tool. Gateway-owned arguments (such as `tool_id`
-and `options`) still pass the gateway's schema validation. Gateway schema
+and `options`) still pass the gateway's schema validation. An argument that a
+gateway tool does not declare is refused, at the top level and inside objects
+such as `options`: the error names the tool and the arguments accepted there,
+and does not repeat what was sent. A downstream tool's own arguments, inside
+`arguments`, are not checked this way. Gateway schema
 derivation only inlines local `#/$defs/` references and rejects other `$ref`
 values locally. Downstream schemas containing external references remain data;
 PMCP does not fetch them.
+
+The policy's redaction patterns apply to a `gateway.invoke` result only when the
+call sets `options.redact_secrets: true`; without `options`, only task results
+get them. Values PMCP resolved from `op://` references are always removed.
+
+Resources in the `content` of a tool result follow the rules of
+[prompts](#prompts), also in a task result and in a task's `raw`:
+
+- A resource link or embedded resource has the URI under which `resources/read`
+  finds it at the server that sent it, so it can be a `pmcp://resource/...` URI.
+  A web address that no server lists stays as it is. Redaction comes first, so a
+  URI with a redacted part cannot be read.
+- If a result does not fit the output limit with these URIs, they arrive as
+  `[REDACTED]` or empty. This can also happen in a result that is cut and
+  redacted. Ask for fewer results, or raise the limit, to get them.
+- An embedded resource that `resources/read` would refuse with
+  `Resource blocked by policy` is replaced by a short text that says it was
+  withheld. The rest of the result is returned, because the tool already ran.
+- `structuredContent` and ordinary text have no fixed place for resources, so
+  neither rule covers them. A server can repeat a resource there. Deny the tool
+  or the server if you must keep its content from clients. In a redacted result
+  that arrives as text, because it was cut or is no longer valid JSON, a `uri` in
+  `structuredContent` can change like the others.
+
+A server that answers with a `result` that is not a JSON object gives an error at
+once: `downstream sent a result that is not a JSON object`.
+
+`task: {"enabled": false}` in `gateway.invoke` means "no task", the same as
+leaving `task` out. A tool that requires tasks runs as one either way.
 
 ### Lifecycle Tools
 
@@ -644,12 +812,12 @@ PMCP does not fetch them.
 | `gateway.request_capability` | Natural language capability matching that can return direct CLI guidance or MCP server candidates |
 | `gateway.sync_environment` | Detect platform and available CLIs |
 | `gateway.provision` | Install and start MCP servers on-demand |
-| `gateway.update_server` | Update an MCP server package and reconnect it |
+| `gateway.update_server` | Fetch the latest version of an MCP server package and restart the server. Refuses a version-pinned or discovered server; pending requests need `force=true` |
 | `gateway.auth_connect` | Store API-key credentials or acknowledge URL-mode elicitation and retry provisioning |
 | `gateway.submit_feedback` | Preview/submit technical PMCP feedback issues to GitHub |
 | `gateway.provision_status` | Check installation progress |
-| `gateway.search_registry` | Search the cached public MCP Registry metadata for external servers |
-| `gateway.register_discovered_server` | Register a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
+| `gateway.search_registry` | Search the MCP Registry for external servers by words that a server's name contains; the words are sent to the registry. Each result names the registry its package is in (`registry_type`), and `truncated` and `note` say when servers can be missing |
+| `gateway.register_discovered_server` | Register an npm package from a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
 
 ### Monitoring Tools
 
@@ -681,7 +849,13 @@ downstream server can affect other clients using the same PMCP gateway.
 MCP task IDs are downstream server identifiers and remain distinct from PMCP
 pending request IDs such as `server::local_id`. Use `gateway.cancel` only for
 PMCP request IDs from `gateway.list_pending`; use `gateway.tasks_cancel` for MCP
-task IDs. Task records are transient in-memory gateway state. PMCP can bind
+task IDs. The number in `server::local_id` is a handle of pmcp's own, not the id
+that was sent to the server. `gateway.tasks_cancel` answers `ok: true` only when
+the task is over. `ok: false` with `status: "unconfirmed"` means the server did
+not confirm the cancel and the task may still be running: check it with
+`gateway.tasks_get`, or cancel it again.
+
+Task records are transient in-memory gateway state. PMCP can bind
 visibility to the server and requestor context it observes, but unauthenticated
 local transports cannot provide cross-user authorization isolation.
 
@@ -705,15 +879,20 @@ Supported flows:
   better for credentials that should follow one operator across projects.
 - Remote bearer headers use env placeholders such as
   `Authorization: Bearer ${REMOTE_API_TOKEN}`. PMCP resolves placeholders from
-  process env, project env-store, and user env-store values, but status, doctor,
-  health, and feedback output only show required or missing env var names, not
-  the resolved header value.
-- A tenant-scoped header resolver exists for applications that embed PMCP: it
-  reads only `<project>/.pmcp/tenants/<tenant_id>/pmcp.env` and reports missing
-  env var names without printing header values. The gateway's own remote
-  connections never select a tenant, and no config key, flag or env var turns
-  tenant mode on (see
-  [Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)).
+  the process environment, then the user env store, then the project env store;
+  `op://` references are refused there. Status, doctor, health, and feedback
+  output only show required or missing env var names, not the resolved header
+  value.
+- The gateway itself has no tenants: its remote connections never read a tenant
+  file, and no config key, flag or env var changes that (see
+  [Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)). For
+  applications that embed PMCP there is
+  `pmcp.remote_auth.resolve_remote_headers_for_tenant`, which reads
+  `<project>/.pmcp/tenants/<tenant_id>/pmcp.env` and reports missing env var
+  names without header values. **By default it also reads the operator's
+  credentials**: the process environment and the user store, which both win over
+  the tenant's file, then the project's credentials loaded at startup. Pass
+  `include_process_env=False` to read the tenant's file alone.
 - Remote authorization discovery is diagnostic-only. PMCP can preserve and report
   OAuth Protected Resource Metadata, Authorization Server Metadata, OpenID
   Connect discovery, Client ID Metadata Document URLs, and declared scopes when a
@@ -732,7 +911,7 @@ URL-mode gateway calls.
 - `gateway.update_server` is the phase-1 update path for subordinate MCPs.
 - `pmcp update <server>` and `pmcp update --all` call the same gateway update workflow.
 - Update information is reported on request by `gateway.update_server`; the gateway does not volunteer unprompted "update available" notices. It cannot observe which package version a running server is actually executing, so a volunteered notice could be wrong in either direction (Consiliency/pmcp#150).
-- **npm package identity comes from npm's own parser, or not at all.** For an `npx`/`npm` server the gateway asks the host npm's own `nopt`, config definitions and `npm-package-arg` which package that command line would run, and **refuses** rather than guess when anything could redirect resolution — a `cwd` inside a node project, an `npm_config_*` variable in the server's env or the gateway's own, or any flag beyond `--yes`/`--package`. A refused server keeps working; it just loses auto-update and version reporting, and refreshes its cached descriptions every cycle. Where node is not installed the gateway falls back to its own flag tables, which is the pre-2.5.2 behaviour (Consiliency/pmcp#195).
+- **npm package identity comes from npm's own parser, or not at all.** For an `npx`/`npm` server the gateway asks the host npm's own `nopt`, config definitions and `npm-package-arg` which package that command line would run, and **refuses** rather than guess when anything could redirect resolution — a `cwd` inside a node project, `NODE_OPTIONS` or an `npm_config_*` variable in the server's env or the gateway's own, `PATH`, `HOME`, `NODE_PATH`, `PREFIX` or an `nvm_*` variable in the server's env, or any flag beyond `--yes`/`--package`. A refused server keeps working; it just loses auto-update and version reporting, and refreshes its cached descriptions every cycle. Where node is not installed the gateway falls back to its own flag tables, which is the pre-2.5.2 behaviour (Consiliency/pmcp#195).
 
 **The environment across the update's probe window.** `gateway.update_server`
 probes for a new package version and then re-resolves the server config before
@@ -833,7 +1012,7 @@ Returns:
     "available": true,
     "help_command": ["git", "--help"],
     "examples": ["git status --short", "git log --oneline -5"],
-    "reason": "Matched query against CLI keywords and examples."
+    "reason": "Available on PATH"
   },
   "recommendation": "Run 'git' directly via Bash/direct CLI. Use gateway.request_capability again only if you need an MCP server."
 }
@@ -843,8 +1022,12 @@ A `use_cli` response is a suggestion. Check that the command is available
 and permitted before running it. For a server candidate, check whether you can use
 an existing connection. Provisioning is a separate decision.
 
-For example, a `candidates` response may list `context7` for library
-documentation. Even when `is_running` is true, confirm that the server
+The documentation request at the start of this step returns
+`status: "pick_from_category"`: every server in the best-matching category that
+your policy allows, `context7` among them. A query that names an allowed server
+returns `candidates`, unless the name is also an available CLI, as with `git`
+above; add "mcp" or "server" to the query to get the server. One that matches nothing returns `not_available` with
+`search_guidance`. Even when `is_running` is true, confirm that the server
 offers the operation you need.
 
 ### Step 2: Search Available Tools
@@ -902,7 +1085,7 @@ Returns:
     "path": "/usr/bin/git",
     "help_command": ["git", "--help"],
     "examples": ["git status --short", "git log --oneline -5"],
-    "reason": "Matched query against CLI name."
+    "reason": "Available on PATH"
   }]
 }
 ```
@@ -914,13 +1097,30 @@ before choosing a CLI or MCP tool.
 Registry-backed matches can appear as `registry_candidates` in
 `gateway.catalog_search` or as `status="candidates"` from
 `gateway.request_capability`. They are read-only discovery metadata from the
-MCP Registry cache and may include package identifiers, transport, remote
+MCP Registry and may include package identifiers, transport, remote
 (streamable-http/sse) endpoints for hosted servers, server-card URLs,
 protected-resource metadata URLs, authorization-server metadata URLs,
 declared scopes, and placeholder header names. Candidates are deduplicated to
 the latest published version. PMCP does not install, connect, or pass
 credentials for a registry result until you explicitly register and provision
 the selected server.
+
+These two tools look only at the first five pages of the registry's list.
+`gateway.search_registry` searches the whole registry for up to five words of its
+query. The registry looks for them in server names, not in descriptions, and pmcp reads
+at most five pages of matches per call.
+
+**pmcp sends these words, as the agent typed them but in lower case, to the MCP
+Registry** (`registry.modelcontextprotocol.io`, or your
+[private registry](#private-registry-debugging-opt-in)), and nothing else about you, your
+keys or your project; no other tool sends its query there. A word is letters a-z, digits
+and hyphens inside it: at least 3 characters, and at most 32, or 12 if a digit is in it.
+Common words such as "server" or "for" are left out. Shorter words, numbers and words with
+other letters or an apostrophe are passed over. At the first other thing in the query that
+is not an ordinary word, such as a path, `NAME=value`, an address or most keys, pmcp stops
+and sends nothing of it or after it. This is no filter for secrets: an ordinary word, such
+as a name or a password made of letters, is sent as typed. To switch the search off,
+[deny the tool](MIGRATING.md#gatewaysearch_registry-sends-its-search-words-to-the-registry).
 
 ### Step 3: Check the Argument Summary if Needed
 
@@ -974,11 +1174,13 @@ A query with `include_offline=true` may also return `manifest_candidates`
 separately from tool cards. Check `provisionable`, `provision_tool`,
 `requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
-The MCP Registry cache is stored separately, at
-`$XDG_CACHE_HOME/pmcp/registry-cache.json` (`~/.cache/pmcp/registry-cache.json`
-when `XDG_CACHE_HOME` is unset); PMCP uses the cache when the public registry is
-unavailable. Registry candidates can coexist with cached offline tool cards
-without changing `total_available`.
+PMCP fetches the first pages of the MCP Registry live and keeps them in memory for five
+minutes; a search is sent each time.
+A non-empty `$XDG_CACHE_HOME/pmcp/registry-cache.json`
+(`~/.cache/pmcp/registry-cache.json` when `XDG_CACHE_HOME` is unset) is used
+instead of any live registry, public or private; PMCP neither writes nor expires
+that file. A search then sends nothing. Registry candidates can coexist with cached
+offline tool cards without changing `total_available`.
 
 #### Private registry (debugging, opt-in)
 
@@ -992,11 +1194,13 @@ export PMCP_REGISTRY_PRIVATE_ENDPOINT=https://registry.internal.example/v0/serve
 ```
 
 The opt-in can also be set with a top-level `"allowPrivateRegistry": true` in
-`.mcp.json` (project, then user, then `--config`; first one that states it
-wins). `PMCP_REGISTRY_ALLOW_PRIVATE` overrides the config value only when it is
+`.mcp.json` (project if approved, then user, then `--config`; first one that
+states it wins). `PMCP_REGISTRY_ALLOW_PRIVATE` overrides the config value only when it is
 set. The endpoint must be `https://` (plain `http://` only for `localhost` or a
-loopback address) and must not be a link-local, multicast or unspecified address; otherwise
-PMCP logs a warning and uses the public registry.
+loopback address) and must not be a link-local, multicast or unspecified address. While it
+is missing or not such an address, PMCP asks no registry at all, not the public one either:
+`gateway.search_registry` refuses and names the setting, the other tools show no registry
+servers, and a registration says that it could not check the package's name.
 
 When enabled, PMCP fetches from the configured private endpoint and tolerates
 draft/non-GA `server.json` schema fields, surfacing all versions (including
@@ -1025,19 +1229,29 @@ Returns (if not already configured):
     "is_running": false,
     "requires_api_key": true,
     "env_var": "GITHUB_PERSONAL_ACCESS_TOKEN",
-    "env_instructions": "Create at https://github.com/settings/tokens with repo scope"
+    "env_instructions": "Create at https://github.com/settings/tokens with repo scope",
+    "needs_user_approval": true,
+    "approve_command": "pmcp trust approve-server github"
   }]
 }
 ```
 
 `requires_api_key` here reflects the **effective** requirement, not merely
-whether the entry declares one — a server whose manifest entry carries
-`api_key_optional_when` and whose named variable is set reports
-`requires_api_key: false` and no `auth_connect` recommendation, even though
+whether the entry declares one — a local server whose manifest entry carries
+`api_key_optional_when` and whose own `env` (from `.mcp.json` or a manifest
+overlay) sets the named variable reports `requires_api_key: false`
+and no `auth_connect` recommendation, even though
 the underlying entry still has `requires_api_key: true`. See
 [Private manifest overlay](#private-manifest-overlay) below.
 
 ### Provisioning
+
+`github` is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them).
+Run this once in your own terminal:
+
+```bash
+pmcp trust approve-server github
+```
 
 If the operation needs a new server and you have approval to install and
 start it, use `gateway.provision` as a separate step.
@@ -1054,6 +1268,67 @@ Then call the gateway tool from your MCP client.
 gateway.provision({ server_name: "github" })
 ```
 
+If the result has `status: "started"`, poll `gateway.provision_status` with its
+`job_id`. To store the key without restarting PMCP, use `gateway.auth_connect`.
+
+A server that runs with `npx` is ready when it answers pmcp, whether or not it prints a
+start message. pmcp stops the installation if there is no answer and no output for 2 minutes,
+or no answer after 10 minutes. If a large package was still being downloaded, try again.
+
+## Some Catalog Servers Are Off Until You Allow Them
+
+pmcp's catalog marks the servers that can send something in your name, spend money, change
+or delete your data, or reach widely into your computer: for example `playwright`, `github`,
+`slack` and `stripe`. Each of them stays off until you allow it once:
+
+```bash
+pmcp trust list-servers                       # those you seem to use, and what is on
+pmcp trust approve-server playwright github   # one or more names
+pmcp trust revoke-server github               # then gateway.refresh, or restart pmcp
+```
+
+`approve-server` prints what each server can do. It works at once, without a restart, and for
+every version of the server. The other catalog servers, such as `context7`, need no approval.
+
+`list-servers` shows the servers that are off and that you seem to use, with one finished command.
+It finds them by what `gateway.provision` installed, by `autoStart`, and by the keys in pmcp's
+store, `~/.env` and the environment; it prints names, never values. A key only in the project's
+files, or one that could also be for something else, such as `POSTGRES_URL`, is shown apart. It
+also shows the project files and packages you approved that let such a server start, with the
+command that withdraws each. `--all` lists every server that is off. The log at start and `pmcp
+doctor` show the same command.
+
+- **Agents:** when an agent asks for a server that is off, the answer says what the server can
+  do and which command turns it on, and tells the agent not to run it. It also has the fields
+  `refusal_reason: "server_not_allowed"` and `approve_command`. `gateway.catalog_search` still
+  lists the server, with `needs_user_approval: true`.
+- **Your own entries are on.** A server with a `command` or `url`, or other settings, in your
+  user MCP config or `-c` file, or with a whole entry in your own manifest overlay, needs no
+  approval. An empty entry (`{}`), or an overlay that only sets a variable or a version, does
+  not turn a server on.
+- **Project files** turn a server on only once you approve the file with `pmcp trust approve`,
+  which prints the servers of this kind that it finds in the file.
+  The list can be incomplete: it knows the packages and addresses in pmcp's catalog. After
+  a `pmcp trust revoke` of the file, call `gateway.refresh`: until then its servers can start.
+- **What does not turn a server on:** `autoStart`, a `servers.allowlist` or
+  `packages.allowlist`, a key that pmcp finds, or a server that was provisioned before. A
+  `servers.denylist` or `packages.denylist` wins over an approval.
+- **A server that runs,** or that `gateway.provision` still installs, when you revoke it stops
+  at the next `gateway.refresh` or restart.
+- **What this does not stop.** Whoever can write your files can also write the approval file.
+  That is an agent with a shell of its own under your account, and also a server you allowed if
+  it can write files or run scripts, such as `filesystem`, `playwright` or `serena`: it could
+  allow the others too. pmcp also knows only the names, addresses and packages in its catalog.
+  The same software under another package name is not recognised, for example when a
+  `packages.allowlist` of yours permits it.
+
+The answers are in `~/.config/pmcp/server_approvals.json`. There is one such file for each
+account on the computer, and it counts for every client of a gateway that runs as this account.
+If pmcp cannot use the file, because it is damaged, lies in a project checkout, or belongs to
+or can be written by another user, all these servers are off, and `pmcp trust list-servers`
+says why. In a container or in CI, run the command during setup with the `HOME` the gateway
+has. [SECURITY.md](SECURITY.md) lists the limits.
+
 ## Optional Eager Startup
 
 Packaged manifest servers do not start automatically. They are lazy by default:
@@ -1068,6 +1343,10 @@ To eagerly start a server every time PMCP starts, list it in top-level
   "mcpServers": {}
 }
 ```
+
+`playwright` also needs your approval, `pmcp trust approve-server playwright`
+([why](#some-catalog-servers-are-off-until-you-allow-them)). Without it pmcp skips the server
+with the reason `not_allowed`.
 
 Common opt-in choices:
 
@@ -1084,7 +1363,7 @@ Startup policy decisions are visible through `gateway.health` and live
 |-------|---------|
 | `startup_policy` | `eager`, `lazy`, `skipped`, or `unknown` |
 | `startup_source` | Resolver source such as `project`, `user`, `manifest`, `configured`, or `auto_start` |
-| `startup_skip_reason` | Machine-readable skip reason such as `policy_denied`, `missing_auth`, or `unknown_auto_start` |
+| `startup_skip_reason` | Machine-readable skip reason such as `policy_denied`, `not_allowed`, `missing_auth`, or `unknown_auto_start` |
 | `startup_env_var` | Required environment variable name for missing-auth skips |
 | `auth_state` | Machine-readable downstream auth state such as `missing_auth`, `credential_rejected`, `insufficient_scope`, `elicitation_required`, or `policy_denied` |
 | `next_step` | Non-secret suggested next action when an auth state needs operator action |
@@ -1096,7 +1375,7 @@ gateway.config_status({})
 gateway.get_startup_policy({})
 gateway.set_startup_policy({
   "operation": "add",
-  "names": ["playwright"],
+  "names": ["context7"],
   "source": "project"
 })
 ```
@@ -1109,8 +1388,8 @@ instead of silently reconnecting servers. Diagnostics report stale `autoStart`,
 legacy `disableAutoStart` conflicts, policy-denied rows, and missing-auth rows
 without printing secret values.
 
-PMCP advertises its installed package identity (`pmcp` and `pmcp.__version__`)
-and accepts downstream selections of `2025-11-25`, `2025-06-18`, `2025-03-26`
+To downstream servers, PMCP advertises its installed package identity (`pmcp`
+and `pmcp.__version__`), and it accepts their selection of `2025-11-25`, `2025-06-18`, `2025-03-26`
 and `2024-11-05`. Every other selected string now fails with
 `UnsupportedProtocolVersion`, before initialized or capability listing;
 previously any string was accepted. Missing/non-string selections retain the
@@ -1147,6 +1426,7 @@ companion tenant server remains the execution authority.
 Gateway observability is local and structured. `gateway.invoke` accepts trace
 context through `_meta.traceparent`, `_meta.tracestate`, and `_meta.baggage` and
 preserves those string values on PMCP-owned downstream request metadata. The
+spellings `meta`, `trace_context` and `traceContext` are accepted too. The
 same keys are tolerated on HTTP requests. PMCP does not require or configure an
 OpenTelemetry exporter.
 
@@ -1170,12 +1450,13 @@ by those headers. The modern era has no server-initiated **request**
 back-channel, so `sampling/createMessage` and `elicitation/create` do not
 exist at `2026-07-28` — PMCP does not proxy either today, so this is a
 protocol-era limitation, not a PMCP gap. (Server-initiated *notifications*
-are a separate mechanism — `subscriptions/listen`, below.) Downstream, PMCP's
-connections to the servers it proxies are negotiated only at the handshake
-era described above (`2025-11-25` preferred) — no downstream server is ever
-reached at `2026-07-28`. A modern-era client's `tools/call` is still proxied
-live over that handshake-era downstream connection; only the upstream
-envelope differs.
+are a separate mechanism — `subscriptions/listen`, below.) Downstream, PMCP
+negotiates the handshake era described above (`2025-11-25` preferred) with
+every server, except that an operator can opt one HTTP server in to
+`2026-07-28` (see
+[Modern downstream peer](#modern-downstream-peer-operator-opt-in)). For all
+others, a modern-era client's `tools/call` is proxied live over the
+handshake-era connection; only the upstream envelope differs.
 
 **`GET /mcp` is retired.** It now answers `405 Method Not Allowed` with
 `Allow: POST, DELETE` instead of accepting a standing connection; there is no
@@ -1223,7 +1504,9 @@ Example missing-auth health row:
   "startup_policy": "skipped",
   "startup_source": "manifest",
   "startup_skip_reason": "missing_auth",
-  "startup_env_var": "GITHUB_PERSONAL_ACCESS_TOKEN"
+  "startup_env_var": "GITHUB_PERSONAL_ACCESS_TOKEN",
+  "auth_state": "missing_auth",
+  "next_step": "gateway.auth_connect(server_name='github')"
 }
 ```
 
@@ -1275,22 +1558,31 @@ even when the `resources` policy alone would allow it, and every resource the
 server lists it. A resource being absent from `resources/list` does not stop
 it being read; the server decides what it returns for the URI. To restrict
 resource reads, deny the server in `servers`, or give `resources` an allowlist
-of exact `server::uri` IDs.
+of exact `server::uri` IDs. A `resources` deny pattern also closes unlisted
+reads, as described next.
 
 Resource allow and deny patterns are globs matched against the `server::uri`
 text exactly as the read spells the URI. The gateway does not normalize a URI
 before matching it. So:
 
-- a denylist entry for one spelling does not cover another spelling the
-  server treats as the same resource. With `A::file:///secret.txt` denied,
-  `file:///./secret.txt`, `file:////secret.txt`, `file://localhost/secret.txt`
-  and `file:///%73ecret.txt` can still be read from `A` through a qualified
-  URI;
+- a deny pattern in the operator's or the project's policy also refuses every
+  read of a resource the server does **not** list, on each server the pattern
+  could match. With `A::file:///secret.txt` denied, `file:///./secret.txt`,
+  `file:////secret.txt`, `file://localhost/secret.txt` and
+  `file:///%73ecret.txt` are refused with `Resource blocked by policy`, and so
+  is any other URI that `A` does not list. What `A` lists and no pattern
+  matches still reads. A pattern whose server part is not literal text
+  (`*::*.env`, `git*::file:///x`) or is missing (`file:///x`, `file:///x::y`)
+  counts for every server. Text with a `:` before the first `::` is read as a
+  URI, so a pattern for a server whose name has a colon counts for every server
+  too;
+- if the server itself *lists* a second spelling of a denied resource, that
+  spelling needs its own deny pattern;
 - a `*` in an allowlist entry also matches `..` segments:
   `A::file:///public/*` admits `file:///public/../private.txt`.
 
 Denying the server, or allowlisting exact IDs without a wildcard, are the
-reliable controls.
+strictest controls.
 
 **What is preserved.** A listed resource keeps its `title`, `mimeType`,
 declared `size`, `icons`, `annotations` and `_meta`; a returned content item
@@ -1319,7 +1611,8 @@ output. If redaction expands the text past the limit, only the marker is
 returned. If the marker itself cannot fit, the resource read fails.
 The patterns listed under the policy's `redaction.patterns` (in the
 user policy or an approved project policy) are applied to it, each match
-replaced as it is in tool output. The built-in rules of tool-output redaction
+replaced as it is in tool output, also where the text is JSON-escaped. The
+built-in rules of tool-output redaction
 are not applied to resource text: neither the default patterns that stand in
 for an empty `redaction.patterns`, nor the redactor's fixed credential rules.
 Those rewrite ordinary prose, and a resource read has no option to turn them
@@ -1359,7 +1652,8 @@ A transport limit applies before any of these (see
   limit's own error and the connection to that server is closed. Raise the
   setting to read larger blobs from a remote server.
 - A stdio server's response line longer than `PMCP_STDIO_READ_LIMIT` (10 MiB
-  by default) is dropped and the read fails with a transport error.
+  by default) is dropped and the read fails with that limit's own error. The
+  server stays connected.
 
 Neither is a `Resource read refused` reason.
 
@@ -1380,18 +1674,55 @@ content or a secret value.
 
 One refused blob refuses the whole response, including its text items.
 
-Two failures are not `Resource read refused` reasons. A URI no server lists,
-or a qualified URI naming a server the gateway does not know, fails with
+Other failures are not `Resource read refused` reasons. A URI no server lists,
+an unqualified URI that policy hides on every server listing it when there are
+several, or a qualified URI naming a server the gateway does not know fails with
 `Unknown resource: <uri>`: that message repeats the URI the caller sent, and
-nothing else. A read that either policy denies fails with the fixed text
-`Resource blocked by policy`.
+nothing else. Any other read that either policy denies fails with the fixed text
+`Resource blocked by policy`. The
+[modern peer](#modern-downstream-peer-operator-opt-in) differs: a denied
+unqualified URI answers `Unknown resource`, and a denied qualified one gets
+error `-31004`. Text whose truncation marker cannot fit fails with
+`Resource text exceeds output limit`; the guide fails with
+`Code execution guidance resource is disabled` when `level` is `off`.
+
+## Prompts
+
+`prompts/list` names each downstream prompt `server::name`. `prompts/get` passes
+on every content type of the protocol: text, images, audio, resource links and
+embedded resources.
+
+- Registered secret values are redacted in all text, the text of an embedded
+  resource included. The patterns listed under the policy's `redaction.patterns`
+  are applied, as for [resource text](#resources), to message text, embedded
+  text, the prompt's description, and the name, title and description of a link.
+  They are not applied to URIs, MIME types, annotations or `_meta`.
+- An embedded resource must be one that the policy lets a client read. If
+  `resources/read` would refuse it with `Resource blocked by policy`, the whole
+  prompt is refused. This includes a resource that the server does not list,
+  under the same rule as a read. A resource link is passed on; reading it is
+  checked by `resources/read`.
+- Binary data (an image, audio, or an embedded `blob`) follows the rules for
+  [resource blobs](#resources): it arrives byte-identical, or the whole prompt is
+  refused. A prompt may hold up to 64 such items, with 8 MiB of base64 text and
+  6 MiB of decoded data in total. The policy's `limits.max_output_bytes` does not
+  apply. The transport limits for a server's answer do, by default 1 MiB from a
+  remote server and 10 MiB from a local one.
+- The URI of a resource link or an embedded resource is the one under which
+  `resources/read` finds it at that server, so it can be a `pmcp://resource/...`
+  URI. A web address that no server lists stays as it is.
+- Content that is not valid is an error that starts with
+  `The server's prompt cannot be passed on:` and says what is wrong and in which
+  message. It never contains what the server sent.
 
 ## First-party Skills (opt-in)
 
 PMCP can serve one packaged, digest-pinned skill over the
 [MCP Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
 (`io.modelcontextprotocol/skills`): `gateway-health`, static instructions that
-tell the host to call the existing `gateway.health` tool. Publishing a skill
+tell the host to call the existing `gateway.health` tool. It publishes
+`skill://pmcp/gateway-health/SKILL.md` and
+`skill://pmcp/gateway-health/references/health-fields.md`. Publishing a skill
 creates no tool, prompt or permission: the host still asks for each tool call
 under its usual rules. The contract is [`specs/mcp-skills.md`](specs/mcp-skills.md).
 
@@ -1407,14 +1738,14 @@ store, package manifests and downstream servers cannot turn it on.
 
    ```bash
    export PMCP_SKILLS_FIRST_PARTY=1
-   export PMCP_SKILLS_FIRST_PARTY_SHA256=<the 64 hex digit pin>
+   export PMCP_SKILLS_FIRST_PARTY_SHA256=<the 64 lowercase hex digit pin>
    ```
 
 What changes when it is on:
 
 - Only modern streamable HTTP at protocol revision `2026-07-28` is a
   qualified route. There `server/discover` declares
-  `extensions["io.modelcontextprotocol/skills"] = {}`, `skills/list` returns
+  `capabilities.extensions["io.modelcontextprotocol/skills"] = {}`, `skills/list` returns
   one complete page (`ttlMs: 0`, `cacheScope: "private"`, never a cursor),
   `skills/get` takes the `SKILL.md` URI, and `resources/read` of
   `skill://pmcp/...` returns the verified bytes of one approved file. A legacy
@@ -1426,9 +1757,10 @@ What changes when it is on:
   manifest (size, `sha256:` digest, MIME type, frontmatter). A changed file is
   refused (`digest_mismatch`, `size_mismatch`, ...) and the whole skill then
   answers `approval_changed` until the gateway restarts with a matching pin.
-- A pin or installed-version mismatch (for example after an upgrade) keeps
-  the route published, lists no skills and answers `approval_changed`; review
-  the new content and update the pin.
+- A missing or malformed pin stops the gateway from starting. A well-formed pin
+  that does not match, or an installed-version mismatch (for example after an
+  upgrade), keeps the route published, lists no skills and answers
+  `approval_changed`; review the new content and update the pin.
 - The `skill://pmcp` authority is reserved: downstream resources imitating it,
   in any spelling, are not listed or read. A downstream server named `pmcp`
   (in any letter case) is refused at load and at connection while the switch
@@ -1438,8 +1770,9 @@ What changes when it is on:
   `invalid_cursor`, `-31001` (`Skills request refused`) otherwise.
   `resources/directory/read` is not offered (`-32601`).
 - If the installed MCP SDK lacks a facility the route needs, the route is
-  disabled whole (no declaration, no reservation, `-32601` for the methods)
-  and the gateway logs a warning; ordinary gateway calls are unaffected.
+  disabled whole (no declaration, no `skill://pmcp` reservation, `-32601` for
+  the methods; the server name `pmcp` stays refused) and the gateway logs a
+  warning; ordinary gateway calls are unaffected.
 
 Host support for MCP skills varies and is not qualified by this release.
 
@@ -1474,15 +1807,29 @@ These examples illustrate the servers available through the manifest.
 | `google-drive` | Google Drive files | `GDRIVE_CREDENTIALS` |
 | `sentry` | Error tracking | `SENTRY_AUTH_TOKEN` |
 | `stripe` | Payments and billing | `STRIPE_SECRET_KEY` |
-| `datadog` | Monitoring and observability | `DATADOG_API_KEY` |
+| `datadog` | Monitoring and observability (site US1) | `DATADOG_US1_ACCESS_TOKEN` |
 | `cloudflare` | Edge network and Workers | `CLOUDFLARE_API_TOKEN` |
 | `figma` | Design files and components | `FIGMA_API_KEY` |
 | `jira` | Issue tracking | `ATLASSIAN_API_TOKEN` (also set `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL`) |
 | `airtable` | Spreadsheet database | `AIRTABLE_API_KEY` |
 | `hubspot` | CRM and marketing | `HUBSPOT_ACCESS_TOKEN` |
-| `twilio` | SMS and voice | `TWILIO_ACCOUNT_SID` |
 
-See `.env.example` for all supported environment variables.
+`.env.example` shows common keys; each server's own variable is its `env_var` in
+`src/pmcp/manifest/manifest.yaml`. Export any extra variables in the shell that
+starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
+`puppeteer` packages are deprecated by their publishers.
+`linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
+vendors: pmcp runs no package for them and sends the key to the vendor. A key in
+PMCP's environment, in `~/.env` (if PMCP is installed in your home directory), in its
+store or in the project's `.env` or `.env.pmcp` is enough for an agent to start one;
+`servers.denylist` in the policy keeps one off. The table
+shows only some servers. Others that are hosted include `supabase`, `google-maps`,
+`circleci` (`CIRCLECI_CLOUD_TOKEN`), `langfuse` (`LANGFUSE_EU_SECRET_KEY`), `jina`,
+`neon`, `coinmarketcap`, `cloudinary` (`CLOUDINARY_US_URL`), `buildkite`, `digitalocean`,
+`intercom` (`INTERCOM_US_ACCESS_TOKEN`), `monday-com` (`MONDAY_TOKEN`), `motherduck`,
+`posthog` (`POSTHOG_CLOUD_PERSONAL_API_KEY`), `resend-email` (`RESEND_API_KEY`) and
+`semgrep` (`SEMGREP_MULTI_TENANT_TOKEN`). `stripe` needs an agent API key
+from 2027-01-11.
 
 ## Code Execution Guidance
 
@@ -1513,8 +1860,12 @@ guidance:
 
   enable_telemetry: true            # failure feedback hints and issue previews
   enable_feedback_submission: false # let PMCP POST feedback to GitHub (default: off)
+  max_hint_length: 8                # L1, characters
+  max_snippet_lines: 4              # L2, lines
   # custom_instructions: "..."     # optional: replaces the default L0 workflow text
 ```
+
+If the file is invalid, PMCP warns in its log and on stderr, and uses the defaults for every setting. With `-q` or `-l error` you do not see the warning.
 
 The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
 The `off` preset clears all four layer flags. In ordinary profiles the
@@ -1711,7 +2062,8 @@ entries replace whole entries before `server_version` patches apply.
 `server_version: {name: null}` sets nothing; to remove a pin, delete its line.
 
 Only npx servers whose package slot is a plain registry name (`pkg`, `pkg@1.2.3`,
-`pkg@tag`) can be pinned this way, and only if the entry's own env cannot redirect npm:
+`pkg@tag`; the slot may be the value of a single `-p` or `--package`) can be pinned this
+way, and only if the entry's own env cannot redirect npm:
 locale and terminal keys, npm's logging/timing settings and the keys pmcp ships for that
 server are fine; anything else (such as `npm_config_registry` or `NODE_OPTIONS`) makes pmcp
 ignore the pin. Only a bare `npx` launcher is pinned (not a path such as `./npx` or
@@ -1738,6 +2090,10 @@ configuration is set where pmcp cannot see past it. That happens in three cases:
 In each case it prints `[FAILED] … Could not determine a registry package`, and still moves
 nothing: the pin is still in every argv.
 
+A server whose entry sets `cwd` is never shown as `[PINNED]`: it prints
+`[FAILED]` with the pinned version, or the message above if that directory or
+one above it has a `package.json` or `node_modules`. It is not moved either.
+
 ### Adding Custom Servers
 
 For MCP servers not in the manifest, add them to `~/.mcp.json`:
@@ -1758,6 +2114,46 @@ For MCP servers not in the manifest, add them to `~/.mcp.json`:
 ```
 
 PMCP supports both local command-based and remote URL-based downstream entries from discovered config files. Entries in `mcpServers` make downstream servers available lazily/on demand; they do not by themselves mean the server should be eagerly started.
+
+A local entry needs a `command`; its `type` can be left out or be `"stdio"`. If the
+catalog has a local server of the same name, the entry may leave the `command` out and
+only add `env`, `args` or `cwd`. If the catalog's server of that name is hosted, such as
+`stripe`, `linear` or `cloudflare`, there is no command to add to, and pmcp starts nothing
+under the name: the server reports `credential_unavailable` with the reason
+`command_required`. The same happens, with `entry_unusable`, for an entry of a hosted
+server's name that pmcp cannot use, and with `config_unreadable`, for the hosted servers that send a key, while a config file
+cannot be read or parsed. `overlay_reference_unused` is for `square` and `line`: your overlay
+opts in to resolving an `op://` key, and the MCP config entry of that name does not.
+`url_not_set` is for a server whose `url` has a `${NAME}` in it, such as the catalog's
+`databricks`: pmcp fills in `headers` from a variable, but no address. Each answer
+says what to write; so does `pmcp doctor`, for a catalog server only if you use it (it is in
+`autoStart`, was set up before, or its key is set). An empty
+entry (`{}`) leaves the name to the catalog's server.
+
+**Where a local server starts.** A server without `cwd` starts in the gateway's
+own working directory, wherever its entry comes from: your user config, the
+project's `.mcp.json`, `-c` or the manifest. `--project` does not change that:
+`pmcp --project B` started from A starts such a server in A, where it sees A's
+`./.env`, `.npmrc` and `node_modules`. To choose the directory, set `cwd` in the
+server's entry; a relative path counts from the folder of the config file it is
+in:
+
+```json
+{
+  "mcpServers": {
+    "my-custom-server": {
+      "command": "node",
+      "args": ["./my-server.js"],
+      "cwd": "/path/to/my-custom-server"
+    }
+  }
+}
+```
+
+A local manifest server takes a `cwd` the same way: give it an entry in your
+`~/.mcp.json` that has its name and only `"cwd"`. The files in that directory can
+influence the server, so do not point a server that holds your credentials at a
+checkout you do not trust.
 
 #### `index-it-mcp` code-index pilot
 
@@ -1797,10 +2193,25 @@ Notes:
   OpenAI-compatible endpoint (e.g. a vLLM embedding server at
   `SEMANTIC_EMBEDDING_BASE_URL`); it is not an api.openai.com secret.
 - **Env must go via `.mcp.json`.** An `env:` key in a shipped-manifest or
-  private-overlay entry is ignored. Manifest entries take non-secret variables
-  only through `extra_env:` (or an overlay `server_env:` patch), which cannot
-  carry a credential; for a server like this one, put its env in the
-  `.mcp.json` `mcpServers` entry.
+  private-overlay entry is ignored. Manifest entries take variables only through
+  `extra_env:` (or an overlay `server_env:` patch), which are meant for
+  non-secret values. Do not rely on them for a key: if your own overlay's
+  `server_env:` sets the variable that a local server reads its key from (its
+  `env_var`), and only the manifest defines the server, a stored key takes its
+  place. If that server requires a key and none it accepts is stored, only a
+  tool call or `gateway.describe` starts it with the overlay's value (after a
+  crash, pmcp restarts it itself), and neither does if it is in `autoStart`:
+  `gateway.connect_server` and
+  `gateway.restart_server` answer `missing_auth` and stop the server if it runs,
+  and `gateway.provision` answers `missing_auth` if it is not running. For a
+  server like this one, put its env in the `.mcp.json` `mcpServers` entry.
+  The exception is a server whose manifest entry has `env_var_generic: true` (in
+  the catalog `square` and `line`): a key in your own overlay, under its
+  `env_var` or its `secret_key`, wins over the store and is enough for all of
+  these, as it is in an MCP config entry. For `square` and `line`, a project's
+  overlay cannot give or choose the key, also when it is approved. A key in the
+  project's own `.env` or `.env.pmcp` is used if you have set none, as for every
+  server.
 - **Pin the Python interpreter** with `"args": ["--python", "3.12", "--from", …]`.
   `index-it-mcp==1.2.0` depends on `tree-sitter-languages`, which has no wheel for
   CPython 3.13; without the pin, `uvx` may pick 3.13 and fail to launch.
@@ -1846,8 +2257,8 @@ The same policy is available locally from the CLI:
 ```bash
 pmcp config status --json
 pmcp config startup-policy
-pmcp config set-startup-policy add playwright --source project
-pmcp config set-startup-policy add playwright --source project --apply
+pmcp config set-startup-policy add context7 --source project
+pmcp config set-startup-policy add context7 --source project --apply
 ```
 
 CLI mutation previews by default. `--apply` is required before writing.
@@ -1884,7 +2295,7 @@ Eager Excalidraw example:
 
 #### Remote Downstream Servers
 
-You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.json` using `type: "sse"` or `type: "http"` (or `type: "remote"` for generic remote transport):
+You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.json` using `type: "sse"` or `type: "http"` (also spelled `"streamable-http"`; or `type: "remote"` for generic remote transport):
 
 ```json
 {
@@ -1910,7 +2321,9 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 
 - `url` should be the full remote endpoint for that server.
 - `headers` values support `${ENV_VAR}` interpolation (Consiliency/pmcp#40).
-- Resolve those environment variables from your shell environment or `~/.config/pmcp/pmcp.env`.
+- They are looked up in PMCP's environment and `~/.env` (if PMCP is installed in your home directory), then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
+- `env` is not used for a remote server. Put its key in `headers`.
+- An entry with the name and exactly the URL of a hosted server in the manifest, and no field but `type`, `url`, `headers` and `trust_tool_hints`, also gets the manifest's header with the key from your store. An entry with another header, or another value for that one, does not, nor does one with any other field or one that the file has twice.
 
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
@@ -2025,8 +2438,8 @@ refused), no cookies, no MCP session, no resume and no retry, no proxy or
 `.netrc` from the environment, and no compressed responses. An `http`
 origin named `localhost` must connect to a loopback address. Responses are
 bounded (1 MiB per JSON body or SSE event, 4 MiB per response, depth 64,
-65,536 JSON nodes, 32 requests in flight), tool input schemas are checked
-offline (2020-12 or draft-07, same-document references only, at most
+65,536 JSON nodes, 32 requests in flight, at most 8 per caller), tool input and
+output schemas are checked offline (2020-12 or draft-07, same-document references only, at most
 256 KiB), and catalogs are bounded (256 entries, 32 pages, 4 MiB). A result
 must be `resultType: "complete"`; anything else is refused before success.
 A refusal answers `gateway.invoke` with the JSON-RPC error `-31004`, the
@@ -2129,7 +2542,7 @@ downstream in milliseconds, which is the unit MCP 2025-11-25 uses (`ttl: 300`
 reaches the server as `ttl: 300000`). The `ttl` and `poll_interval` of every
 task PMCP returns are converted back from the server's milliseconds to seconds,
 and may be fractional (`1500` ms is reported as `1.5`). A task's `raw` object
-keeps the values exactly as the server sent them. The returned downstream MCP
+keeps the server's own units; secrets in it are redacted. The returned downstream MCP
 task ID is then used with `gateway.tasks_list`, `gateway.tasks_get`,
 `gateway.tasks_result`, and `gateway.tasks_cancel`. Do not use PMCP request IDs
 from `gateway.list_pending` or `gateway.cancel` for tenant task operations.
@@ -2175,8 +2588,13 @@ is listed under `"refused"`; the other keys still sync. Set one yourself with
 Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
+Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
+entry sets in its own `env` is not listed, unless it is empty, a `${NAME}`, or an
+`op://` reference that the entry does not ask pmcp to resolve.
+Servers that cannot start because of a config entry or file are listed under
+`unavailable_servers`, with what to write, and `ok` is then `false`.
 
-Use scope-appropriate values such as `API_TOKEN` and keep the values in the generated `.env` files; PMCP and downstream MCP servers read from these files according to your active mode.
+PMCP reads these files itself; a downstream server is given only the credentials its own entry needs.
 
 For service users, `~/.config/pmcp/pmcp.env` is ideal for shared tokens used by all sessions.
 
@@ -2225,9 +2643,11 @@ at the next restart of the server, without restarting the gateway.
   gateway-only vault. Its token is read from a file, never from the
   environment: `$CREDENTIALS_DIRECTORY/op-service-account-token` (systemd
   `LoadCredential=op-service-account-token`; rotating it needs a unit
-  restart), then `~/.config/credstore/op-service-account-token`, then
-  `~/.config/pmcp/op-service-account-token`. The file must be yours, mode
-  `0600` or `0400`, a regular file (no symlink), starting `ops_`.
+  restart), then `~/.config/credstore/op-service-account-token` (under
+  `$XDG_CONFIG_HOME` instead of `~/.config` if you export it), then
+  `~/.config/pmcp/op-service-account-token`. The file must be yours, a regular
+  file (no symlink) with no group or other permissions (such as `0600`),
+  starting `ops_`.
 - **`op`**: `/usr/bin/op`, `/usr/local/bin/op`, `/opt/homebrew/bin/op`, then
   `~/.local/bin/op`; or `"op_path": "/path/to/op"` at the top level of your
   user `.mcp.json` or `-c` config. The binary and every directory above it
@@ -2249,21 +2669,30 @@ at the next restart of the server, without restarting the gateway.
   `OP_SERVICE_ACCOUNT_TOKEN`) are passed to it exactly as before.
 - **Supported form**: `op://<vault>/<item>/<field>` or
   `op://<vault>/<item>/<section>/<field>`, each part 1-64 of
-  `[A-Za-z0-9 _.-]`; no query (`?attribute=`), `%`, `@`, `:` or `$`. Prefer
+  `[A-Za-z0-9 _.-]`, with no space at either end and not `.` or `..`;
+  no query (`?attribute=`), `%`, `@`, `:` or `$`. Prefer
   item IDs (fewer 1Password reads).
 - **Failures** are typed and fail closed: the server reports `auth_state`
   `credential_unavailable` with a `credential_reason` (`op_not_configured`,
   `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
   `rate_limited`, `network`, `timeout`, `output_invalid`,
   `reference_unsupported`, `reference_not_allowed_here`,
-  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`), is not started, and a running instance
-  is left running by a failed restart or refresh. Never a stale value, an
-  empty one, or the literal reference.
+  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`,
+  `config_changed`, and on Windows `platform_unsupported`),
+  is not started, and a running instance is left running by a
+  failed restart or refresh. Never a stale value, an empty one, or the literal
+  reference. One exception: for a manifest server that requires a key, runs with
+  a stored key that is now deleted from every layer, and has no other key it
+  accepts stored, `gateway.connect_server` and `gateway.restart_server` stop it
+  also when the overlay's reference that would replace the key cannot be
+  resolved. `gateway.refresh` leaves it running only if that failure shows before
+  pmcp looks for `op` (such as an unsupported form or no usable token file);
+  otherwise, also when `op` is missing, it stops it.
 - **Remote servers**: a reference in a remote header is refused in this
   release.
 - **Agent-registered servers** (`gateway.register_discovered_server`) never
-  receive a resolved reference: their credential lookup refuses it
-  (`reference_not_allowed_here`). Plain values behave as before.
+  receive a resolved reference. They get only plain values that are
+  [stored for their package](#discovered-packages-need-an-operators-approval).
 - **Values**: a resolved value must be at least 8 characters, a single line
   (no newline or NUL) and not itself a reference; anything else is
   `output_invalid`. Multi-line secrets (PEM keys, JSON documents) cannot be
@@ -2279,7 +2708,8 @@ at the next restart of the server, without restarting the gateway.
   once the serving HTTP gateway's `/health` reports the `secret_refs`
   capability (a token is usable and the gateway does not load `pmcp.env`
   into its environment) and does not answer `NAME` from its environment or
-  `~/.env`. `gateway.health` and `/health` report the token's state and
+  `~/.env`. The answer names the gateway it asked (`gateway_url`), and so does
+  a refusal. `gateway.health` and `/health` report the token's state and
   source, never its value.
 - `pmcp doctor` also lists, per server, the layer its credential comes from and
   what it is (a plain value, an id-based or name-based reference, a refusal),
@@ -2312,19 +2742,32 @@ pmcp secrets migrate-op --backup \
   the token file. A gateway whose config or manifest overlay could not be loaded
   lists no such names, and one that dropped a remote server lists its names until
   it restarts; `migrate-op` refuses in both cases. `/health` lists names
-  only while HTTP auth is off. The gate believes whatever answers `/health` at
+  only while HTTP auth is off, and only for a request sent to this computer's own
+  address or a listed one. The gate believes whatever answers `/health` at
   the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
-  authenticate that answer (Consiliency/pmcp#501).
+  authenticate that answer (Consiliency/pmcp#501). On a shared host that can be
+  another user's gateway, so check the URL that both commands report as
+  `gateway_url` and in a refusal: scheme, host, port and `/health`, never a user
+  name, password, query or token. They send it no credential, not even one
+  written into `PMCP_GATEWAY_URL`, and neither does `pmcp doctor`. If a proxy in
+  front of the gateway wants a login for `/health`, set `PMCP_GATEWAY_URL` to the
+  gateway's own address, or let `/health` through without one.
 - Refused: a name the gateway answers from its environment or `~/.env`, or that
-  `~/.env` sets now; a name a remote server's headers use, by the gateway's own
-  report and by the configs and manifest this command reads (also pass the
+  `~/.env` sets now; a name that a remote server in use sends in a header, by the
+  gateway's own report and by what this command reads: the configs, the manifest
+  overlays, `autoStart` and the list of provisioned servers (also pass the
   `--project` and `pmcp -c FILE` your gateway uses; a config that is missing or
-  cannot be read refuses the run); a name another
+  cannot be read refuses the run, and so does an invalid
+  `~/.config/pmcp/provisioned.json`); a name another
   store entry expands as `${NAME}`; `OP_*` and other names pmcp never loads, and
   names that are not credentials; an unsupported reference; a name given twice;
   a name that is not in the store, is there twice, or already holds a reference;
   project scope; and Windows (`platform_unsupported`). Use `pmcp secrets set` to
   add a reference for a name the store does not have.
+- A hosted server of the shipped manifest that you do not use refuses nothing. The
+  key's `notes` name it under `unused_catalog_servers`, or under
+  `blocked_catalog_servers` if a config entry keeps it from starting: it cannot use the key
+  once that is a reference.
 - Only the replaced values change: comments, order, quoting, line endings and
   every other line keep their bytes, and the file is replaced atomically at mode
   0600. The backup, `pmcp.env.backup-<time>-<id>`, is created beside the store,
@@ -2428,7 +2871,7 @@ tools:
     - "*::delete_*"
     - "*::drop_*"
 
-packages:  # npm packages; globs match the package NAME only
+packages:  # npm and Python packages; globs match the package NAME only
   allowlist:
     - "@acme/*"  # Discovered servers provision without a per-version approval
   denylist:
@@ -2437,7 +2880,6 @@ packages:  # npm packages; globs match the package NAME only
 limits:
   max_tools_per_server: 100
   max_output_bytes: 50000
-  max_output_tokens: 4000
 
 redaction:
   patterns:
@@ -2445,14 +2887,31 @@ redaction:
     - "(password|secret)[\\s]*[:=][\\s]*[\"']?([^\\s\"']+)"
 ```
 
-Every section has an `allowlist` and a `denylist` of glob patterns; a denylist
-match always refuses, and a non-empty allowlist admits only what it matches.
+Every section except `limits` and `redaction` has an `allowlist` and a
+`denylist` of glob patterns; a denylist match always refuses, and a non-empty
+allowlist admits only what it matches. In `packages`, a name the allowlist does
+not match is not refused outright: a discovered server's package then needs an
+approval (see [below](#discovered-packages-need-an-operators-approval)). A
+`packages.allowlist` therefore keeps no manifest server from starting, whether it
+runs `npx` or `uvx`.
+
+`limits.max_tools_per_server` cuts a longer tool list. `gateway.connect_server`,
+and `gateway.provision` for a hosted server, then say how many tools were left out.
+
+A non-empty `redaction.patterns` replaces pmcp's default patterns for that
+policy file, so repeat any default you want to keep. PMCP's built-in credential
+rules still apply.
+
 Besides `servers`, `tools` (`server::tool`), `packages`, `limits` and
 `redaction` shown above, three sections are available:
 
 - `gateway_tools` — which `gateway.*` tools are advertised and callable (for
   example, allowlist only `gateway.health`, `gateway.catalog_search`,
-  `gateway.describe` and `gateway.invoke`).
+  `gateway.describe` and `gateway.invoke`). Use the dotted names, also with
+  `PMCP_HOST_SAFE_TOOL_NAMES=1`. A denylist entry that starts with `gateway_`
+  is honored too; such an allowlist entry admits nothing. pmcp warns when it
+  loads a policy whose `gateway_tools` denylist has an entry that matches no
+  tool, such as `*_provision`.
 - `resources` — downstream resources, matched as `server::uri`.
 - `prompts` — downstream prompts, matched as `server::name`.
 
@@ -2468,22 +2927,23 @@ An explicitly requested policy (`--policy` or `PMCP_POLICY`) is a fail-closed
 boundary: a missing, unreadable, malformed, or schema-invalid file terminates
 startup.
 
-An automatically discovered policy at a default location is fail-closed too,
-with one deliberate exception. A discovered file that **parses but is not a valid
-policy** terminates startup exactly like an explicit one, because falling back
-would replace it with the default allow-all policy and silently unrestrict the
-gateway. Best-effort fallback now covers only a file that cannot be read, or that
-the parser **rejects outright** — which could be anything rather than a policy;
-that case warns, says that no policy is in effect, and continues.
+Your own policy at a default location is fail-closed too. If the file is there but
+cannot be read, does not parse, or is not a valid policy, pmcp does not start and
+names the file and, for a parse error, the line. An empty file and a
+`redaction.patterns` entry that is not a valid regular expression count as broken. So
+does a link that leads nowhere, whether it is the file or a folder above it, such as
+`~/.claude`. Only a file that is not there means "no policy". To run without one, move
+the file away.
 
-The line between the two is drawn by the parser, not by the file's shape, so it
-falls in different places for the two formats. In a `.yaml` file a list root, a
-scalar root and an **empty file** all load cleanly — `yaml.safe_load` returns a
-`list`, a `str` and `None` — and so all three are fatal. In a `.json` file, a
-document whose root is valid JSON but not an object (`[]`, `42`, `null`) is
-likewise fatal, but an **empty `.json` file is not valid JSON at all**, so it
-takes the warn-and-continue path. If you are testing this behaviour, use an empty
-`.yaml` file to see the refusal.
+A project policy you approved can only narrow yours, so one that cannot be read or
+parsed does not stop pmcp: it is ignored with a warning, and your own policy stays in
+force. One that parses but is not a valid policy, such as a list or an empty `.yaml`
+file, does stop the start. An invalid `redaction.patterns` entry in it is ignored with a
+warning; the other entries, and the default patterns, count as if it were not there.
+
+pmcp reads the policy when it starts. A change, or a mistake, in the file takes effect
+at the next start; `gateway.refresh` does not read it again. `pmcp doctor` reports the
+policy a start would use, or why it would fail. Run it after each edit.
 
 #### Discovered packages need an operator's approval
 
@@ -2492,51 +2952,143 @@ package an agent chose, so it does not start until an operator opts that package
 in. Registration resolves the package in the npm registry and pins the resolved
 version into the server's install command and its `args` (`npx -y
 name@version`); a package that does not resolve to one exact version is refused
-at registration. After that, `gateway.provision`, `gateway.connect_server` and
-`gateway.restart_server` refuse the server until one of these holds:
+at registration.
+
+Only npm packages can be registered. `gateway.search_registry` shows the registry of
+each package as `registry_type`, for example `npm`, `pypi` or `oci`. Before pmcp looks a
+name up on npm, it checks how the MCP Registry lists it:
+
+- Listed as an npm package: it is registered.
+- Listed as anything else, or without a type: it is refused, and pmcp does not ask npm.
+  To use such a server, add its own command, such as `uvx`, to your `.mcp.json`. This
+  includes an npm package that the registry lists on another npm server
+  (`registryBaseUrl`), or with an address that is empty or not text: pmcp takes packages from
+  `registry.npmjs.org` only, and shows `npm on another server` as the type.
+- Listed as an npm package in other upper or lower case letters: it is refused. Use the
+  name as the registry writes it.
+- Listed for several servers, for one as npm and for another as something else: the
+  agent must pass `registry_type="npm"` to say that it chose the npm one, and the answer then names the other listing. Any other
+  `registry_type` is always refused.
+- Not listed, for example because the agent typed the name itself: it is taken as an npm
+  name, and the answer says that the registry does not list it. For this check pmcp reads
+  only the first pages of the MCP Registry, without sending the package's name, and npm
+  packages need not be in it.
+- The registry cannot be read: the name is taken as an npm name, and the answer says that
+  pmcp could not check it.
+
+Every listing that pmcp has read since it started counts, also from an earlier search.
+
+After registration, pmcp refuses every start of the server
+(`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call
+or an automatic reconnect) until one of these holds:
 
 - **The exact version is approved.** The refusal message prints the command to
   run, for example:
 
   ```bash
-  pmcp trust approve-package @acme/example-server@1.4.2
+  pmcp trust approve-package @acme/example-server@1.4.2 --keys EXAMPLE_TOKEN
   ```
 
   Then provision again. The approval covers that one version: a registration that
-  resolves to a newer version needs a new approval.
+  resolves to a newer version needs a new approval. `--keys` names the keys
+  that the server asks for (without any, it is left out), and the approval covers only
+  those: a registration that asks for another one needs a new approval.
 - **The operator's policy allowlists the package name** under
-  `packages.allowlist`, as in the example above.
+  `packages.allowlist`, as in the example above. That does not cover a package that
+  pmcp's catalog lists for a server that is
+  [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them): allow that
+  server, or approve the exact version. 12 of these servers are hosted and have no package
+  in the catalog, so for a package of the same vendor the allowlist decides.
 
 A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
 every other package refusal reports `auth_state="unknown"`. Package globs match the
-name alone. A version-bearing entry such as `pkg@1.2.3` is rejected when the
-policy loads, because it could never match. A project `.mcp-gateway-policy.yaml`
+name alone. A version-bearing entry such as `pkg@1.2.3` or `pkg==1.2.3` is rejected
+when the policy loads, because it could never match; the message says which entry it is,
+such as `entry 2 of packages.denylist`. A project `.mcp-gateway-policy.yaml`
 can deny a package but cannot allow one the operator's policy does not.
+
+`gateway.refresh` stops a discovered server when its approval is withdrawn, the policy denies
+it, or a key it was started with is deleted. With a new value for a key, or a new version, it
+stops too, and an allowed one starts again on its next use. Otherwise it keeps running. If
+your MCP config or the catalog also has a server of that name, the name stands for that one.
+A registration lasts until the gateway restarts.
 
 `gateway.update_server` never updates a discovered server, approved or not. To move
 one to a newer version, call `gateway.register_discovered_server` again with the
 same `server_name` and `package`, approve the version it resolves, then connect it.
 
-A discovered server may declare, in `env_vars` or through `gateway.auth_connect`,
-only credential-shaped variable names: names ending in `_TOKEN`, `_KEY`, `_SECRET`,
+**A discovered server gets only keys that are stored for its npm package.** Store each
+one yourself; the command asks for the value:
+
+```bash
+pmcp secrets set EXAMPLE_TOKEN --package @acme/example-server
+```
+
+An agent can store one with `gateway.auth_connect`, if you give it the value. The server
+starts when all the keys in its `env_vars` are stored, and gets all of them. They go to
+every discovered server that runs this package, whatever its name and version, and to no
+other server. A key that is stored for another server, stands in `~/.env` or a project's
+`.env`, or is exported does not count, and pmcp does not pass it on. `pmcp secrets check`
+lists the package and the name of each stored key, never its value. Such keys are kept in
+your user store only and cannot be `op://` references.
+
+Of the variables in pmcp's own environment, a discovered server does not get those that
+look like a key by their name (`..._TOKEN`, `..._KEY`, `SSH_AUTH_SOCK`), hold a URL with a
+login (proxy settings excepted), start with `PMCP_`, are the name of a catalog server's key,
+or have the same value in `~/.env` or a project's file. It gets the others, so a secret under
+an ordinary name can reach it. It also runs under your account and can read your files: this
+is not a sandbox.
+
+A discovered server may declare in `env_vars` up to 20 names of up to 100 characters each,
+and only credential-shaped ones: names ending in `_TOKEN`, `_KEY`, `_SECRET`,
 `_SECRETS`, `_PASSWORD`, `_CREDENTIAL`, `_CREDENTIALS`, `_PAT`, `_DSN` or `_AUTH`.
 Names that start with `NPM_CONFIG_`, `NODE_`, `COREPACK_`, `YARN_`, `PNPM_` or
 `BUN_` (in any case) and names that affect code loading are refused even when
-credential-shaped, because they change what `npx` fetches or how it runs. Configure
+credential-shaped, because they change what `npx` fetches or how it runs. So are names
+that start with `PMCP_`, and those that control the 1Password CLI. Configure
 a server that needs any other variable in `.mcp.json` instead.
 
-Manifest-backed and `.mcp.json` servers need no approval and keep their env var
-rules. The one exception is the denylist: a `packages.denylist` entry also refuses
-a **manifest-backed** server whose npm package it names (its `package` field, or a
-package its `npx` command or install command runs, including one chosen with `-p` or
-`--package`), at `gateway.provision`,
-`gateway.connect_server`, `gateway.restart_server` and `gateway.update_server`.
-While any `packages.denylist` is in force, a manifest entry whose npx packages pmcp
-cannot determine (an unrecognised npx option such as `--registry` or `-c`, or a
-package selected as `github:owner/repo` or `./dir`) is refused too, and the refusal
-names the argument; without a denylist it starts as before. `.mcp.json` servers
-are not checked against the package lists.
+`.mcp.json` servers need no package approval and keep their env var rules. Neither do
+manifest-backed servers, though [some of them](#some-catalog-servers-are-off-until-you-allow-them)
+are off until you allow them. Beside that there is the denylist: a `packages.denylist` entry also refuses
+a **manifest-backed** server whose package it names: in its `package` field, or in its
+command or install command. pmcp reads these commands:
+
+- `npx` and `npm exec` (or `npm x`): the package it runs, and those chosen with `--package`
+  (for `npx` also `-p`). For an alias such as `short@npm:pkg@1.0` that is the package behind
+  it, `pkg`.
+- `uvx` and `uv tool run`: the package it runs (`name`, `name@version`, `name==version`),
+  or the one in `--from` (`--from name[extra]==version command`), and those in `--with`.
+  These names are compared as PyPI compares them: `Mcp_Server.Git` and `mcp-server-git`
+  are one name, and `mcp[_.]server-git` matches it too. npm names stay case-sensitive.
+
+An entry applies to npm and Python packages alike. Write the name without a version or
+extras. Other commands, such as `uv run`, `uv tool install`, `python -m uv`, `env uvx`,
+`pipx`, `bunx` or `docker`, are not read; give
+such an entry in your overlay a `package` field, or deny it under `servers`. The denylist
+is checked at `gateway.update_server`, in `pmcp refresh` and at
+every start: at launch, `gateway.refresh`, `gateway.provision`,
+`gateway.connect_server`, `gateway.restart_server`, a tool call that starts the
+server, and an automatic reconnect. A server refused at launch or by
+`gateway.refresh` is skipped with `policy_denied`, `gateway.health` shows the
+remedy, and `gateway.refresh` stops one that is already running.
+While any `packages.denylist` is in force, a manifest entry whose npm or uvx packages
+pmcp cannot determine is refused too, and the refusal names the argument; without a denylist
+it starts as before. These cannot be determined:
+
+- an option pmcp does not know there. Before the package, `npx` may have `-y`, `--yes`, `-q`,
+  `--quiet`, `-s`, `--silent`, `--no-install`, `--offline`, `--prefer-offline`,
+  `--prefer-online`, `--ignore-scripts`, `--loglevel`, `-p` and `--package`, but not, for
+  example, `--registry` or `-c`. `npm exec` may have the same without `-p`;
+  write `--` before the server's own options, as in `npm exec -y pkg -- --port 80`. For uvx,
+  `--with-requirements` and `--with-editable` are refused;
+- a package given as a URL, a git repository, a file or a folder, such as `github:owner/repo`,
+  `pkg@https://...`, `name @ https://...` or `./dir`;
+- a command that starts `npm`, `npx`, `uv` or `uvx` through `npx` or `uvx`, such as
+  `uvx uv tool run pkg`. Write the inner command alone.
+
+`.mcp.json` servers are not checked against the package lists.
 
 Approvals live in `~/.config/pmcp/package_approvals.json`, beside the trust
 store. Review and remove them with:
@@ -2569,7 +3121,8 @@ pmcp \
 
 The profile exposes only `gateway.health`, `gateway.catalog_search`,
 `gateway.describe`, and `gateway.invoke`; downstream invocation is limited to
-the policy's Firecrawl and Bright Data research patterns. MCP resource and
+the policy's Firecrawl and Bright Data research patterns. Both servers are off until
+you run `pmcp trust approve-server firecrawl brightdata`. MCP resource and
 prompt surfaces are denied, and scoped catalog results omit native-CLI,
 registry, and provision candidates. Every invoke must
 supply `run_correlation_id`, `seat_correlation_id`, and a SHA-256
@@ -2597,9 +3150,9 @@ advisor policy and audit sink are both present. Concurrent seats must use unique
 `--lock-dir` and `--audit-jsonl` paths.
 
 Tenant code-mode hosting uses the same policy fields. This example allows only
-the tenant server, blocks a high-risk submission tool, bounds output, and adds a
-tenant artifact redaction pattern without granting access to unrelated MCP
-servers:
+the tenant server, blocks a high-risk submission tool, bounds output, and sets
+tenant artifact redaction patterns (in place of the default ones) without
+granting access to unrelated MCP servers:
 
 ```yaml
 servers:
@@ -2615,7 +3168,6 @@ tools:
 
 limits:
   max_output_bytes: 50000
-  max_output_tokens: 4000
 
 redaction:
   patterns:
@@ -2623,13 +3175,13 @@ redaction:
     - "artifact_token=[^\\s]+"
 ```
 
-For hosted tenant auth, keep credentials in PMCP env storage or tenant-scoped
-project storage and reference only placeholders from config:
+For hosted tenant auth, keep credentials in PMCP's user or project env store
+and reference only placeholders from config:
 `${TENANT_CODE_MODE_MCP_TOKEN}` and `${TENANT_CODE_MODE_TENANT_ID}`. Use
 `pmcp secrets set ... --scope project` or `gateway.auth_connect` to populate
 env-store values (a key also in your user store wins over the project's; see
 [the 2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md#a-project-file-supplies-credentials-only)); the
-gateway does not select a per-tenant env file itself
+gateway itself has no tenants and never reads a per-tenant env file
 (see [Auth And Elicitation](#auth-and-elicitation)). PMCP diagnostics report missing
 field or env-var names such as
 `TENANT_CODE_MODE_MCP_TOKEN`; they must not print token values.
@@ -2637,8 +3189,9 @@ field or env-var names such as
 Hosted operators should require Bearer auth on `/mcp`, tune `--rate-limit` or
 `PMCP_RATE_LIMIT` for the deployment, and keep `/health` and `/metrics` behind
 network controls. `gateway.refresh`, `gateway.disconnect_server`, and
-`gateway.restart_server` can disrupt in-flight downstream work unless forced by
-policy; use downstream task IDs with `gateway.tasks_cancel` for tenant run
+`gateway.restart_server` refuse while downstream requests or tasks are pending,
+unless called with `force=true`, which cancels that work;
+use downstream task IDs with `gateway.tasks_cancel` for tenant run
 cancellation. PMCP task records are transient, and bounded: at most 100 per
 server and 1000 in total. To cancel a task pmcp no longer tracks, call
 `gateway.tasks_get` first, which tracks it again. A forced disconnect,
@@ -2661,9 +3214,11 @@ pmcp status --json              # JSON output
 pmcp status --verbose           # Include startup policy details when available
 pmcp status --server playwright # Filter by server
 pmcp status --pending           # Include pending requests
-pmcp status --probe             # Actively connect to each configured server
+pmcp status --probe             # Connect to each configured server; if an HTTP gateway
+                                # answers, its live status is shown instead
 
-# View logs (reads .pmcp/logs/gateway.log in the current directory)
+# View logs (reads .pmcp/logs/gateway.log in the current directory, after its
+# rotated files gateway.log.5 to gateway.log.1)
 pmcp logs
 pmcp logs --follow              # Live tail
 pmcp logs --tail 100            # Last 100 matching lines (default 50)
@@ -2674,14 +3229,15 @@ pmcp logs --server github       # Filter by server name
 # Regenerate the cached tool descriptions the gateway uses for offline discovery
 # (default cache dir: .mcp-gateway, relative to the current directory)
 pmcp refresh
-pmcp refresh --server github    # Refresh specific server
+pmcp refresh --server context7  # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
-pmcp refresh --check-versions   # Report stale cached descriptions without refreshing
-                                # (honours --cache-dir; a local server whose package
-                                #  cannot be classified reports stale on every run)
+pmcp refresh --check-versions   # Report newer package versions without refreshing
+                                # (honours --cache-dir; a server whose package cannot
+                                #  be looked up is listed as not confirmed;
+                                #  --server NAME checks only that one)
 
 # Update subordinate MCP server packages (needs a running HTTP gateway at PMCP_GATEWAY_URL)
-pmcp update github
+pmcp update context7
 pmcp update --all --json
 
 # Upgrade pmcp itself (detects uv tool vs pip --user)
@@ -2691,13 +3247,20 @@ pmcp upgrade --restart-service
 # Machine-readable capability/version metadata
 pmcp capabilities --json
 
-# Initialize config (interactive)
+# Write a project .mcp.json (interactive). pmcp ignores it until you run
+# `pmcp trust approve <path>/.mcp.json`
 pmcp init
 
 # Render client setup snippets
 pmcp setup
 pmcp setup --client claude --mode stdio
 pmcp setup --client opencode --mode http --write
+
+# Show the effective config, startup policy and guidance settings
+pmcp config status --json
+pmcp config startup-policy
+pmcp -c FILE config status      # with the gateway's own -c file, if it has one
+pmcp guidance
 
 # Run diagnostics for lock/mode/http checks
 pmcp doctor
@@ -2707,12 +3270,23 @@ pmcp doctor --probe github     # Isolated protocol report for one eligible serve
 
 # Manage project/user secrets
 pmcp secrets set API_TOKEN --scope user   # prompts for the value
+pmcp secrets set API_TOKEN --package @acme/example-server   # for a discovered package only
 pmcp secrets sync --from-scope user --to-scope project --overwrite
 pmcp secrets check              # JSON: keys required by configured servers, present/missing
 
 # Store a credential for a server and retry provisioning through the running
 # HTTP gateway (CLI form of gateway.auth_connect)
-pmcp auth connect github --scope user     # prompts for the credential
+pmcp auth connect github --scope user     # prompts for the credential, if one is missing
+# --credential stores the key, also a new one for a server that works. Exit 0 means
+# stored, also if the server then does not start (--json: read provision.ok); exit 1
+# means not stored. Like a value given to `secrets set`, it is visible in `ps` output.
+# A server that runs uses the new key after gateway.restart_server. With --scope project,
+# a key of the same name in your user store wins again once the gateway restarts.
+pmcp auth connect github --credential "$NEW_KEY"
+# A catalog server that is off needs `pmcp trust approve-server` before it starts. Its key
+# is stored with --credential also before that; without --credential the command exits 1.
+# A remote server of your own: name the variable that its header uses.
+pmcp auth connect my-remote --env-var MY_REMOTE_TOKEN --credential "$KEY"
 pmcp auth acknowledge my-remote --elicitation-id <id>
 
 # Approve, list and revoke trust decisions
@@ -2720,8 +3294,12 @@ pmcp trust approve /abs/path/to/project/.mcp.json   # a project config file's cu
 pmcp trust list
 pmcp trust revoke /abs/path/to/project/.mcp.json
 pmcp trust approve-package @acme/example-server@1.4.2  # a discovered package, one exact version
+pmcp trust approve-package @acme/example-server@1.4.2 --keys API_TOKEN  # which may ask for this key
 pmcp trust list-packages
 pmcp trust revoke-package @acme/example-server         # every version, or name@version for one
+pmcp trust approve-server playwright                   # a catalog server that is off until you allow it
+pmcp trust list-servers                                # those off that you seem to use; --all for all
+pmcp trust revoke-server playwright
 ```
 
 ### Gateway options and environment variables
@@ -2730,8 +3308,8 @@ Options for the gateway itself (`pmcp` with no subcommand):
 
 | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- |
-| `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. |
-| `--host` | `PMCP_HOST` | `127.0.0.1` | HTTP bind address. |
+| `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. Empty counts as unset; pmcp does not start with any other value. |
+| `--host` | `PMCP_HOST` | `127.0.0.1` | HTTP bind address. Any other than this computer's own needs [a login](#security). |
 | `--port` | `PMCP_PORT` | `3344` | HTTP port. |
 | `-l`, `--log-level` | `PMCP_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; `--debug` and `-q` are shorthands. |
 | `--log-format {text,json}` | — | `text` | `json` emits one JSON object per line. |
@@ -2740,8 +3318,8 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | `--policy` | `PMCP_POLICY` | discovered | Policy file (YAML or JSON). |
 | `--lock-dir` | `PMCP_LOCK_DIR` | `~/.pmcp` | Singleton lock directory. |
 | `--audit-jsonl` | `PMCP_AUDIT_JSONL` | — | Scoped-advisor audit sink. |
-| `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). |
-| `--auth-token-file` | — | — | Read the token from a file (whitespace stripped); cannot be combined with `--auth-token`. |
+| `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). Over HTTP, pmcp does not start with an empty `--auth-token` or a variable that has only white space in it. An empty `PMCP_AUTH_TOKEN` means no login, and pmcp logs a warning. |
+| `--auth-token-file` | — | — | Read the token from a file (whitespace stripped; over HTTP, pmcp does not start with an empty file); cannot be combined with `--auth-token`. |
 | `--max-concurrent-spawns` | `PMCP_MAX_SPAWNS` | `8` | Child MCP server processes spawned at once. |
 | `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`. |
 | `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP control timeout, in seconds: bounds reading a request body and then the wait for the request to start being served. It does not cut a request that has started; that is bounded by the cap under [Downstream call tunables](#downstream-call-tunables), which is 600 seconds by default. |
@@ -2750,17 +3328,18 @@ The auth and OAuth flags are listed under [Security](#security). Precedence is
 not uniform: `PMCP_TRANSPORT`, `PMCP_HOST`, `PMCP_PORT` and `PMCP_LOG_LEVEL`
 override the flag whenever they are set (for the log level, `--debug` and `-q`
 still win over `PMCP_LOG_LEVEL`), while every other variable above is read only
-when its flag is absent. `--auth-token-file` wins over `--auth-token`,
-which wins over `PMCP_AUTH_TOKEN`.
+when its flag is absent. `--auth-token` and `--auth-token-file` cannot be
+combined; either one wins over `PMCP_AUTH_TOKEN`.
 
 Other environment variables:
 
 | Env var | Purpose |
 | --- | --- |
-| `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
+| `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth`, `pmcp doctor`, `pmcp secrets set NAME op://...` and `pmcp secrets migrate-op` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
 | `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
 | `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
+| `PMCP_HOST_SAFE_TOOL_NAMES` | Operator-exported `0` (default) or `1`; `1` lists the gateway's tools as `gateway_invoke` instead of `gateway.invoke` ([Tool Names Without Dots](#tool-names-without-dots)). |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
 | `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |
@@ -2774,9 +3353,13 @@ Use `pmcp doctor` to diagnose common PMCP startup and connectivity issues. It ch
 - `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it). If the gateway runs with `--lock-dir` or `PMCP_LOCK_DIR`, give doctor the same one: `pmcp doctor --lock-dir /custom/path`
 - `mode`: detects local command-mode MCP config conflicts when a shared PMCP system service is running
 - `http`: probes the unauthenticated `/health` endpoint derived from `PMCP_GATEWAY_URL` or `http://127.0.0.1:3344/mcp`
+- `policy`: names the policy files a gateway started here would use, or the file and line that would stop it. It reads the default files and an exported `PMCP_POLICY`, not the options of a running service
 - `trust`: names each project file pmcp is ignoring because you have not approved its current content (`.mcp.json`, `.pmcp/manifest.yaml`, `.mcp-gateway-policy.yaml` or `.json`), with the `pmcp trust approve` command to run once you have read it
+- `config`: names each config file that cannot be read or parsed, a missing file that `PMCP_CONFIG` names, and each entry pmcp cannot use
 - `remote`: detects unresolved remote downstream header environment references
 - `install`: detects conflicting `uv tool` and `pip --user` installs
+- `credentials`, `credential-source`: an unreadable user store, refused or duplicate credentials, and the layer each server's credential comes from
+- `secret_refs`: the 1Password token files searched and what the running gateway reports; `--resolve` also looks up each reference (see [1Password secret references](#1password-secret-references-op))
 
 Example:
 
@@ -2785,6 +3368,7 @@ pmcp doctor
 ```
 
 If any checks fail, follow the command in the output and rerun `pmcp doctor`.
+Only a failed check makes it exit 1; warnings exit 0.
 
 To observe one downstream server's protocol support, run:
 
@@ -2882,7 +3466,8 @@ pmcp --lock-dir ./.mcp-gateway
 ```bash
 # Per-line stdout read limit for downstream stdio servers (default 10 MiB).
 # A single response line larger than this is dropped (failing only that call,
-# with the server kept connected) rather than disconnecting the server.
+# with the server kept connected) rather than disconnecting the server. The
+# error's suggestion names this variable.
 export PMCP_STDIO_READ_LIMIT=$((20 * 1024 * 1024))
 
 # Absolute backstop for a single downstream tool call (default 600000ms / 10 min).
@@ -3004,16 +3589,32 @@ In more detail:
 
 ## Docker
 
+Build the image from a clone. The published `latest` tag is no longer updated.
+
 ```bash
-# Using Docker
-docker run -it --rm \
+docker build -t pmcp .
+
+# Serves stdio: run it from your MCP client, with -i and without -t
+docker run -i --rm \
   -v ~/.mcp.json:/home/appuser/.mcp.json:ro \
   -v ~/.env:/app/.env:ro \
-  ghcr.io/consiliency/pmcp:latest
-
-# Using Docker Compose
-docker-compose up -d
+  pmcp
 ```
+
+From `/app/.env` pmcp takes credentials only, not `PMCP_*` settings. The image
+has no Node or uv, so servers started with `npx` or `uvx` need an image you
+extend; remote servers work as they are.
+
+To serve HTTP from a container, pmcp must listen on `0.0.0.0` inside it. Publish the
+port on this computer only, and reach it as `http://127.0.0.1:3344/mcp`:
+
+```bash
+docker run --rm -p 127.0.0.1:3344:3344 -v ~/.mcp.json:/home/appuser/.mcp.json:ro \
+  pmcp --transport http --host 0.0.0.0
+```
+
+The warning about the missing login at the start is expected here. Other containers and
+computers use another address, so they need [a login](#security).
 
 ## Development
 
@@ -3023,10 +3624,10 @@ git clone https://github.com/Consiliency/pmcp
 cd pmcp
 
 # Install with uv (recommended)
-uv sync --all-extras
+uv sync --all-extras -p 3.12
 
 # Run tests
-uv run pytest
+uv run --locked python scripts/pytest_temp.py --
 
 # Run with debug logging
 uv run pmcp --debug
@@ -3036,13 +3637,13 @@ uv run pmcp --debug
 
 ```bash
 # Run all tests
-uv run pytest
+uv run --locked python scripts/pytest_temp.py --
 
 # Run with coverage
-uv run pytest --cov=pmcp
+uv run --locked python scripts/pytest_temp.py -- --cov=pmcp
 
 # Run specific test file
-uv run pytest tests/test_policy.py -v
+uv run --locked python scripts/pytest_temp.py -- tests/test_policy.py -v
 ```
 
 ### Project Structure
@@ -3070,7 +3671,7 @@ pmcp/
 │       ├── loader.py         # Manifest loading and overlays
 │       ├── installer.py      # Server provisioning
 │       └── environment.py    # Platform/CLI detection
-├── tests/                    # 8000+ tests
+├── tests/                    # Test suite
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
@@ -3083,9 +3684,15 @@ pmcp/
 ### Server Won't Connect
 
 ```bash
-pmcp status --probe             # actively connect to each configured server
+pmcp status --probe             # connects to each configured server; if an HTTP gateway
+                                # answers, shows its live status instead
 pmcp logs --level error
 ```
+
+If a hosted server refuses the connection with HTTP 400, 401 or 403, the answer
+of `gateway.connect_server` or `gateway.provision`, and `gateway.health`, name the
+status and the variable whose key to check. For an entry without such a variable
+they say to check the login in its headers or URL.
 
 Then reconnect it with `gateway.restart_server` or `gateway.connect_server`.
 (`pmcp refresh` regenerates cached tool descriptions; it does not reconnect a
@@ -3101,7 +3708,8 @@ lists the keys your configured servers require and which are missing.
 # Set the key in the shell that starts pmcp...
 export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
 
-# ...or store it through a running HTTP gateway (prompts for the value)
+# ...or store it through a running HTTP gateway (prompts for the value). `github` is off
+# until you allow it, so run this first: pmcp trust approve-server github
 pmcp auth connect github --scope user
 ```
 

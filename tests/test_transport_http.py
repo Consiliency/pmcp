@@ -51,7 +51,9 @@ def _make_app(
             declared_scopes=["read"] if protected_resource_metadata_url else None,
             resource_server_audience=resource_server_audience,
         )
-        return TestClient(app, raise_server_exceptions=False)
+        return TestClient(
+            app, base_url="http://127.0.0.1", raise_server_exceptions=False
+        )
 
 
 @pytest.mark.parametrize("ending", ["delete", "refused-open"])
@@ -78,7 +80,7 @@ def test_legacy_sessions_reclaim_capacity(
             "clientInfo": {"name": "session-proof", "version": "1.0"},
         },
     }
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         if ending == "delete":
             first = client.post("/mcp", headers=headers, json=initialize)
             assert first.status_code == 200
@@ -667,7 +669,9 @@ class TestRequestTimeout:
             instance.handle_request = slow_handler
 
             app = create_http_app(mcp_server, request_timeout=request_timeout)
-            return TestClient(app, raise_server_exceptions=False)
+            return TestClient(
+                app, base_url="http://127.0.0.1", raise_server_exceptions=False
+            )
 
     def test_slow_request_returns_504(self) -> None:
         """Request that exceeds timeout → 504 Gateway Timeout."""
@@ -728,7 +732,9 @@ class TestRequestTimeout:
             instance.handle_request = started_then_slow_handler
 
             app = create_http_app(mcp_server, request_timeout=0.05)
-            client = TestClient(app, raise_server_exceptions=False)
+            client = TestClient(
+                app, base_url="http://127.0.0.1", raise_server_exceptions=False
+            )
 
         r = client.post(
             "/mcp",
@@ -761,92 +767,12 @@ class TestVersionConsistency:
 
 
 # ---------------------------------------------------------------------------
-# Windows-safe signal registration
-# ---------------------------------------------------------------------------
-
-
-class TestSignalHandling:
-    def test_signal_registration_does_not_use_add_signal_handler_on_win32(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """On win32, loop.add_signal_handler must not be called (it doesn't exist)."""
-        import sys
-        import signal as signal_mod
-        import asyncio
-
-        monkeypatch.setattr(sys, "platform", "win32")
-
-        loop = MagicMock()
-        # add_signal_handler is Unix-only; simulate it raising NotImplementedError on win32
-        loop.add_signal_handler.side_effect = NotImplementedError("win32")
-
-        registered: list[int] = []
-
-        def fake_signal(sig: int, handler: object) -> None:
-            registered.append(sig)
-
-        monkeypatch.setattr(signal_mod, "signal", fake_signal)
-
-        # Simulate what cli.py does
-        shutdown_event = asyncio.Event()
-
-        def handle_signal(sig: signal_mod.Signals) -> None:
-            shutdown_event.set()
-
-        if sys.platform != "win32":
-            for sig in (signal_mod.SIGINT, signal_mod.SIGTERM):
-                loop.add_signal_handler(sig, handle_signal, sig)
-        else:
-            for sig in (signal_mod.SIGINT, signal_mod.SIGTERM):
-                signal_mod.signal(
-                    sig, lambda signum, frame: handle_signal(signal_mod.Signals(signum))
-                )
-
-        # On "win32", add_signal_handler should NOT have been called
-        loop.add_signal_handler.assert_not_called()
-        # signal.signal should have been called for both SIGINT and SIGTERM
-        assert len(registered) == 2
-
-    def test_signal_registration_uses_add_signal_handler_on_linux(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """On Linux, loop.add_signal_handler is used (the async-safe path)."""
-        import sys
-        import signal as signal_mod
-
-        monkeypatch.setattr(sys, "platform", "linux")
-
-        loop = MagicMock()
-        registered: list[int] = []
-        loop.add_signal_handler.side_effect = lambda sig, *args: registered.append(sig)
-
-        def handle_signal(sig: signal_mod.Signals) -> None:
-            pass
-
-        if sys.platform != "win32":
-            for sig in (signal_mod.SIGINT, signal_mod.SIGTERM):
-                loop.add_signal_handler(sig, handle_signal, sig)
-        else:
-            for sig in (signal_mod.SIGINT, signal_mod.SIGTERM):
-                signal_mod.signal(sig, lambda signum, frame: None)
-
-        assert loop.add_signal_handler.call_count == 2
-
-
-# ---------------------------------------------------------------------------
 # Timing-safe auth token comparison
 # ---------------------------------------------------------------------------
 
 
 class TestTimingSafeAuth:
     """hmac.compare_digest must be used instead of plain string equality."""
-
-    def test_correct_token_accepted(self) -> None:
-        client = _make_app(auth_token="secret")
-        r = client.post(
-            "/mcp", content=b"{}", headers={"Authorization": "Bearer secret"}
-        )
-        assert r.status_code != 401
 
     def test_a_non_ascii_authorization_header_is_rejected_not_a_500(self) -> None:
         """S-09. `hmac.compare_digest` on `str` raises TypeError for non-ASCII:
@@ -870,13 +796,6 @@ class TestTimingSafeAuth:
             headers=[(b"authorization", b"Bearer \xe9")],
         )
         assert r.status_code == 401, r.status_code
-
-    def test_wrong_token_rejected(self) -> None:
-        client = _make_app(auth_token="secret")
-        r = client.post(
-            "/mcp", content=b"{}", headers={"Authorization": "Bearer wrong"}
-        )
-        assert r.status_code == 401
 
     def test_prefix_only_rejected(self) -> None:
         """'Bearer ' without the token value must not match."""

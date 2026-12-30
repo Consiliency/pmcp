@@ -1143,10 +1143,9 @@ def test_issue_417_negative_controls_equal_main(text: str) -> None:
 # ================================================ F: depth consistency ==== #
 
 #: Excluded from this property (named, review B-N9): the context-free shapes
-#: (`_shape_spans`, which read the base output), the default and operator
-#: policy patterns and their rev-10 forms (owner decision,
-#: Consiliency/pmcp#482), escape depth 5 and more, and non-JSON escape
-#: dialects.
+#: (`_shape_spans`, which read the base output), escape depth 5 and more, and
+#: non-JSON escape dialects. The policy patterns are read in the views too:
+#: `tests/test_redaction_482_patterns.py`.
 _SWALLOWED = [
     "GET https://a.test/x?q=1\nAuthorization: {v}\nHost: a",
     "GET https://a.test/x#frag\nAuthorization: {v}",
@@ -1437,8 +1436,7 @@ def test_base_output_spans_only_when_a_pattern_changed_something(
 
 def test_operator_pattern_that_changes_length_before_a_view_span() -> None:
     """An operator pattern rewrites text before the escaped pair: the span is
-    shifted exactly (owner decision Q1 keeps operator patterns out of the
-    views; their edits are still carried, Consiliency/pmcp#482)."""
+    shifted exactly."""
     policy = PolicyManager()
     policy._redaction_regexes = [
         *policy._redaction_regexes,
@@ -1463,10 +1461,10 @@ def test_operator_pattern_that_overlaps_a_view_span() -> None:
 
 
 def test_operator_patterns_are_consulted_on_a_query_value_in_a_view() -> None:
-    """Operator patterns are not matched against the decoded views, but, as
-    at depth 0, they are asked about a percent-decoded query value of a URL
-    found in a view (`_url_spans` -> `covers`; review of f706ab5, B-S1,
-    Consiliency/pmcp#482)."""
+    """As at depth 0, operator patterns are asked about a percent-decoded
+    query value of a URL found in a view (`_url_spans` -> `covers`; review of
+    f706ab5, B-S1). Matching them against the view itself does not find this
+    one (Consiliency/pmcp#482)."""
     text = '{"u":"https:\\/\\/a.test\\/cb?q=%71uokka1"}'
     assert P(text) == text
     assert A.escape_view_spans(text, _policy()._pattern_matches) == []
@@ -1538,6 +1536,8 @@ def test_recorded_pattern_edits_replay_every_pattern(
     class _Logged:
         def __init__(self, regex: re.Pattern[str]) -> None:
             self.regex = regex
+            self.pattern = regex.pattern
+            self.finditer = regex.finditer
 
         def sub(self, repl: Callable[[re.Match[str]], str], text: str) -> str:
             out = self.regex.sub(repl, text)

@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import socket
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from importlib.metadata import version as dist_version
@@ -3822,6 +3823,28 @@ async def _p2_resource_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) 
     assert [c.text for c in result.contents] == ["doc-body"]
 
 
+async def _p2_unlisted_resource_deny(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # Another spelling of a denied resource is not listed, so the deny rule
+    # refuses it before the read is sent (Consiliency/pmcp#522).
+    from pmcp.resource_routing import qualify_resource_uri
+
+    await enabled(gw, peer, ("resources/read",))
+    denylist = gw.server._policy_manager._policy.resources.denylist
+    denylist.append("peer::mem://secret")
+    for spelling in ("mem://./secret", "mem://no-such-resource"):
+        assert await _read_wire(gw, qualify_resource_uri("peer", spelling)) == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "access_denied"},
+        )
+    assert peer.calls("resources/read") == []
+    # What the peer lists still reads by its qualified URI.
+    result = await _read_wire(gw, qualify_resource_uri("peer", "mem://doc"))
+    assert [c.text for c in result.contents] == ["doc-body"]
+
+
 async def _p2_prompt_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
     await enabled(gw, peer, ("prompts/get",))
     gw.server._policy_manager._policy.prompts.denylist.append("peer::greet")
@@ -3885,6 +3908,7 @@ PART2 = {
     "new_schema": _p2_new_schema,
     "subscriptions": _p2_subscriptions,
     "resource_policy": _p2_resource_policy,
+    "unlisted_resource_deny": _p2_unlisted_resource_deny,
     "prompt_policy": _p2_prompt_policy,
     "audit_policy": _p2_audit_policy,
     "audit_route": _p2_audit_route,
@@ -6946,6 +6970,69 @@ async def test_resource_prompt_mirrors(
             wire.close()
 
 
+@pytest.mark.parametrize("setting", ["0", "1"])
+@pytest.mark.parametrize("name", ["gateway.invoke", "gateway_invoke"])
+async def test_both_spellings_take_the_modern_route(
+    setting: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Consiliency/pmcp#368: the admission checks before dispatch apply to
+    `gateway_invoke` too, `Mcp-Name` mirrors the spelling the caller sent, and
+    the audit names `gateway.invoke`."""
+    from pmcp.scoped_advisor_audit import (
+        ScopedAdvisorAudit,
+        validate_scoped_advisor_audit,
+    )
+    from tests.test_mcp_skills_upstream import _message, _modern
+
+    monkeypatch.setenv("PMCP_HOST_SAFE_TOOL_NAMES", setting)
+    other = "gateway_invoke" if name == "gateway.invoke" else "gateway.invoke"
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        wire = _HttpGateway(gw, "shared-secret")
+        audit = ScopedAdvisorAudit(tmp_path / "audit.jsonl", policy_digest="test")
+        gw.server._scoped_advisor_audit = audit
+        try:
+
+            def send(**extra: str) -> Any:
+                headers, body = _modern(
+                    "tools/call",
+                    name=name,
+                    arguments={
+                        "tool_id": "peer::echo",
+                        "arguments": {"text": "hi"},
+                        "run_correlation_id": "run",
+                        "seat_correlation_id": "seat",
+                        "evidence_label_digest": "a" * 64,
+                    },
+                )
+                headers["Authorization"] = "Bearer shared-secret-value"
+                headers.update(extra)
+                return wire.client.post("/mcp", headers=headers, json=body)
+
+            wire_ok(_message(send()))
+            assert len(peer.calls("tools/call")) == 1
+            # Only the pre-dispatch check sees an undeclared mirrored header.
+            _header_refused(send(**{"Mcp-Param-extra": SENTINEL}))
+            assert send(**{"Mcp-Name": other}).status_code == 400
+            assert len(peer.calls("tools/call")) == 1
+            audit.complete()
+            rows = [
+                (record["gateway_tool"], record["terminal_status"])
+                for record in validate_scoped_advisor_audit(audit.path)
+                if record["event"] == "audit.invocation"
+            ]
+            assert rows == [
+                ("gateway.invoke", "success"),
+                ("gateway.invoke", "failure"),
+                ("gateway.invoke", "failure"),
+            ]
+        finally:
+            gw.server._scoped_advisor_audit = None
+            audit.complete()
+            wire.close()
+
+
 def test_mirror_version_matches_body() -> None:
     from pmcp.client.modern_adapter import validate_incoming_mirrors
 
@@ -7011,6 +7098,37 @@ async def _m1d_lifecycle(
     from pmcp.client import modern_adapter as adapter_module
     from pmcp.client import manager as manager_module
 
+    # In the timeout cases the peer moves the clock of the event loop, and only
+    # once the client has read what was sent: a slow host cannot use up a limit.
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    read = 0
+    parse = adapter_module.parse_bounded_json
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal read
+        read += 1
+        return parse(*args, **kwargs)
+
+    async def pass_time(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        for _ in range(2):  # a timer that is due runs before the next bytes
+            await asyncio.sleep(0)
+
+    async def was_read(before: int) -> bool:
+        """False once the call has ended, or if the client stopped reading."""
+        give_up = time.monotonic() + 5
+        while read == before:
+            if not gw.manager.get_pending_requests() or time.monotonic() > give_up:
+                return False
+            await asyncio.sleep(0)
+        return True
+
+    if case in ("control_deadline", "inactivity", "unrelated_progress", "absolute"):
+        monkeypatch.setattr(adapter_module, "parse_bounded_json", counted)
+        monkeypatch.setattr(loop, "time", lambda: now)
+
     if case == "control_deadline":
         gw.manager._modern_limits = dataclasses.replace(
             AdapterLimits(), control_seconds=0.06
@@ -7019,8 +7137,11 @@ async def _m1d_lifecycle(
         async def endless(seen: Seen) -> AsyncIterator[bytes]:
             yield sse_head()
             for _ in range(100):
+                before = read
                 yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}\n\n'
-                await asyncio.sleep(0.01)
+                if not await was_read(before):
+                    return
+                await pass_time(0.01)
             yield (
                 b"data: "
                 + rpc(
@@ -7036,10 +7157,9 @@ async def _m1d_lifecycle(
 
         peer.override["server/discover"] = endless
         gw.opt_in(peer.url)
-        started = asyncio.get_running_loop().time()
+        started = now
         await not_applied(gw)
-        elapsed = asyncio.get_running_loop().time() - started
-        assert 0.04 <= elapsed < 0.7
+        assert 0.055 <= now - started < 0.075
         assert len(peer.calls("server/discover")) == 1
         assert peer.calls("tools/list") == []
         del peer.override["server/discover"]
@@ -7128,20 +7248,23 @@ async def _m1d_lifecycle(
                             "progress": i,
                         },
                     }
+                    before = read
                     yield b"data: " + json.dumps(note).encode() + b"\n\n"
-                    await asyncio.sleep(0.015)
+                    if not await was_read(before):
+                        return
+                    await pass_time(0.03)
                 yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
 
             return stream
 
         peer.override["tools/call"] = progress(True)
         if case == "absolute":
-            started = asyncio.get_running_loop().time()
+            started = now
             assert (
                 await refused(gw.manager.call_tool("peer::echo", {}, timeout_ms=50))
                 == "request_timeout"
             )
-            assert asyncio.get_running_loop().time() - started >= 0.08
+            assert 0.095 <= now - started < 0.13
         else:
             assert (await gw.manager.call_tool("peer::echo", {}, timeout_ms=50))[
                 "resultType"
@@ -7149,7 +7272,7 @@ async def _m1d_lifecycle(
 
             async def silent(seen: Seen) -> AsyncIterator[bytes]:
                 yield sse_head()
-                await asyncio.sleep(0.15)
+                await pass_time(0.06)
                 yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
 
             peer.override["tools/call"] = (

@@ -45,6 +45,7 @@ from pmcp.client.manager import ClientManager
 from pmcp.config.loader import load_configs, manifest_server_to_config
 from pmcp.manifest import installer
 from pmcp.manifest.loader import ServerConfig, load_manifest
+from pmcp.package_keys import storage_name
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
@@ -356,6 +357,8 @@ def _discovered(**change: Any) -> ServerConfig:
         command="npx",
         args=["-y", "disc@1.0.0"],
         env_var="DISC_TOKEN",
+        package="disc",
+        package_env_vars=["DISC_TOKEN"],
         entry_origin="discovered",
         **change,
     )
@@ -364,7 +367,7 @@ def _discovered(**change: Any) -> ServerConfig:
 def test_a_discovered_server_auth_check_is_refused(
     host: Host,
 ) -> None:
-    host.write_store("DISC_TOKEN=discovered-value-1\n")
+    host.write_store(f"{storage_name('disc', 'DISC_TOKEN')}=discovered-value-1\n")
     _start(host)
     server = _discovered(auth_check=replace(CHECK, env_var="DISC_TOKEN"))
     with pytest.raises(AuthCheckRefusedError) as raised:
@@ -1254,6 +1257,7 @@ def test_a_disconnect_after_a_failed_handshake_cancels_its_check(
 
 
 @posix
+@pytest.mark.allow_servers("brightdata")
 def test_the_whole_path_is_value_free(
     host: Host,
     npx: Npx,
@@ -1601,6 +1605,7 @@ def test_a_disconnect_reports_no_rejection() -> None:
     assert out.auth_state == "none"
 
 
+@pytest.mark.allow_servers("brightdata")
 def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(
     host: Host,
     monkeypatch: pytest.MonkeyPatch,

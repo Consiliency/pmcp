@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pmcp import credential_state as cs
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.credential_state import URL_NOT_SET, CredentialUnavailableError
 from pmcp.secret_registry import register_secret_value
 from pmcp.waits import bounded_wait
 
@@ -949,6 +949,11 @@ def spawn_plan(config: ResolvedServerConfig) -> SpawnPlan:
     return SpawnPlan(to_resolve)
 
 
+def url_failure(url: str | None) -> str | None:
+    """The typed reason if an address is not filled in, else ``None``."""
+    return URL_NOT_SET if "${" in (url or "") else None
+
+
 def static_failure(config: ResolvedServerConfig) -> str | None:
     """The reason ``config`` cannot be spawned, known WITHOUT calling ``op``.
 
@@ -956,6 +961,8 @@ def static_failure(config: ResolvedServerConfig) -> str | None:
     something is to be resolved -- the platform and the token file. ``None``
     when nothing static stands in the way.
     """
+    if (reason := url_failure(getattr(config.config, "url", None))) is not None:
+        return reason
     try:
         plan = spawn_plan(config)
         if not plan.empty:

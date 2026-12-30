@@ -505,7 +505,13 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     + _WRAPPED
     + "; the in-process branch is reported only because the walk is "
     "flow-insensitive and reuses the names `s` and `p`",
-    ("cli.py", "run_auth_connect", "print"): _GATEWAY_ANSWER + _WRAPPED,
+    ("cli.py", "_store_key", "print"): _GATEWAY_ANSWER + _WRAPPED,
+    ("cli.py", "_store_key", "_print_provision(provision)"): (
+        _GATEWAY_ANSWER + _WRAPPED
+    ),
+    ("cli.py", "_store_key", "raise"): (
+        _GATEWAY_ANSWER + "; `run_auth_connect` renders it with `exception_text`"
+    ),
     ("cli.py", "run_auth_acknowledge", "print"): _GATEWAY_ANSWER + _WRAPPED,
     ("cli.py", "run_update", "print"): _GATEWAY_ANSWER + _WRAPPED,
     ("cli.py", "_run_trust_list", "print"): (
@@ -516,6 +522,10 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     ("cli.py", "_run_trust_list_packages", "print"): (
         "the operator's own package-approval store: names and versions are "
         "re-validated when it is read (`_read_store_and_stale`)" + _WRAPPED
+    ),
+    ("cli.py", "_run_trust_list_servers", "print"): (
+        "the operator's own server-approval store: a date is parsed when it is "
+        "read, and a name is shown through `operator_safe`" + _WRAPPED
     ),
     ("package_approvals.py", "_read_store_and_stale", "logger.warning"): (
         "a stale record of the operator's own package-approval store, which "
@@ -541,9 +551,18 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
         "envelope failure is the fixed `malformed_peer`, a peer error keeps "
         "only its integer code"
     ),
+    ("server.py", "get_prompt", "build_prompt_result(result)"): (
+        "a server's prompt (a downstream frame, not a file): "
+        "`PromptContentError` gives a message number, a content type of the "
+        "protocol and `describe_model_error`'s text, never what the server sent"
+    ),
     ("manifest/loader.py", "_parse_overlay_document", "_checked_entry(kept)"): (
         "`_EntryRejected` names the entry's culprit fields, which are keys of "
         "the schema (`_schema_fields`), never a value or an unknown key"
+    ),
+    ("manifest/installer.py", "_monitor_install", "logger.error"): (
+        "not a file: the message of a server that answered `initialize` with an "
+        "error, redacted and cut by `sanitize_auth_diagnostic`"
     ),
 }
 

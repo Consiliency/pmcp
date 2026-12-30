@@ -187,7 +187,7 @@ servers:
             )
             # The fixture is the ONLY server that reaches eager+lazy — this is
             # what actually proves isolation, NOT "server counts in the
-            # hundreds" (the shipped manifest's 106 entries always
+            # hundreds" (the shipped manifest's 125 entries always
             # contribute, correctly, to skipped/policy_denied).
             assert eager + lazy == 1, (
                 f"expected exactly 1 server in eager+lazy, got "
@@ -195,7 +195,7 @@ servers:
                 f"{log_text}"
             )
             assert skipped >= 1 and policy_denied >= 1, (
-                "expected the shipped 106-server manifest to still "
+                "expected the shipped 125-server manifest to still "
                 f"contribute policy_denied entries: skipped={skipped} "
                 f"policy_denied={policy_denied}"
             )

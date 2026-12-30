@@ -9,24 +9,40 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
-from pmcp.argument_errors import describe_value, exception_text
+from pydantic import SecretStr, ValidationError
+
+from pmcp.argument_errors import (
+    describe_value,
+    exception_text,
+    validation_error_kinds,
+)
 from pmcp.auth_check import (
     AUTH_CHECK_NOT_ALLOWED_HERE,
     AuthCheck,
     AuthCheckRefusedError,
     trusted_auth_check,
 )
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.credential_state import (
+    COMMAND_REQUIRED,
+    CONFIG_UNREADABLE,
+    ENTRY_UNUSABLE,
+    HELD_NAME_REASONS,
+    OVERLAY_REFERENCE_UNUSED,
+    URL_NOT_SET,
+    CredentialUnavailableError,
+    with_next_step,
+)
 from pmcp.display import display_safe
-from pmcp.parsing import load_json
+from pmcp.parsing import load_json, load_json_file
 from pmcp.types import (
     ConfigSourceInfo,
     ConfigSourceName,
+    CredentialFallback,
     CredentialLookup,
     LocalMcpServerConfig,
     McpConfigFile,
@@ -42,6 +58,7 @@ from pmcp.types import (
 )
 from pmcp.home_identity import (
     home_is_unknown,
+    home_path,
     optional_operator_home,
     spelled_home,
 )
@@ -113,6 +130,9 @@ class StartupSkipReason(str, Enum):
     """Reason a server was excluded during startup resolution."""
 
     POLICY_DENIED = "policy_denied"
+    #: The user has not allowed this marked catalog server. It is registered for
+    #: a first use all the same, so that a call after the approval starts it.
+    NOT_ALLOWED = "not_allowed"
     MISSING_AUTH = "missing_auth"
     #: The credential lookup gave a typed failure (Consiliency/pmcp#487); the
     #: value is also the server's auth state.
@@ -132,6 +152,10 @@ class StartupSkip:
     missing_env_vars: list[str] | None = None
     #: For ``CREDENTIAL_UNAVAILABLE``: the typed reason (``store_unreadable``).
     credential_reason: str | None = None
+    #: For a refused package: the gate's remedy. It quotes the entry, so it is
+    #: logged only when ``remedy_loggable``: the entry is pmcp's own.
+    remedy: str | None = None
+    remedy_loggable: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,6 +178,7 @@ class StartupObservation:
     startup_env_var: str | None = None
     missing_env_vars: list[str] | None = None
     credential_reason: str | None = None
+    remedy: str | None = None
 
 
 StartupObservationSnapshot = dict[str, StartupObservation]
@@ -205,6 +230,7 @@ def build_startup_observation_snapshot(
             startup_env_var=skipped.env_var,
             missing_env_vars=skipped.missing_env_vars or [],
             credential_reason=skipped.credential_reason,
+            remedy=skipped.remedy,
         )
     return snapshot
 
@@ -238,28 +264,50 @@ def summarize_startup_resolution(resolution: StartupResolution) -> dict[str, int
     }
 
 
-def _coerce_server_entry(config: object) -> dict[str, Any] | None:
-    """Coerce legacy MCP server entries into typed local/remote records."""
+#: What is wrong with an entry pmcp cannot use. Fixed words: they reach the log
+#: and `pmcp doctor`, and an entry's values may be secrets.
+_EMPTY_ENTRY = "it is empty"
+_REPEATED_ENTRY = "a key that the file has more than once hides it"
+_WRONG_TYPE = "has a value of the wrong type"
+_STARTS_PMCP = "it starts pmcp itself"
+_UNUSABLE_PATH = 'its "command" or "cwd" is not a usable path'
+
+_REMOTE_TYPES = frozenset({"remote", "sse", "http", "streamable-http"})
+
+
+def _coerce_server_entry(config: object) -> dict[str, Any] | str:
+    """Coerce legacy MCP server entries into typed local/remote records.
+
+    An entry that is neither gives what is wrong with it instead, in fixed
+    words.
+    """
+    if config == {}:
+        return _EMPTY_ENTRY
     if not isinstance(config, dict):
-        return None
+        return "it is not a JSON object"
 
     coerced: dict[str, Any] = dict(config)
+    if coerced.get("type") == "stdio":
+        # The MCP name of a local server, which `claude mcp add` writes.
+        coerced["type"] = "local"
     entry_type = coerced.get("type")
     command = coerced.get("command")
     url = coerced.get("url")
 
     if isinstance(entry_type, str):
-        if entry_type in {"local", "remote", "sse", "http", "streamable-http"}:
-            if entry_type == "local":
-                if "command" not in coerced:
-                    coerced["command"] = ""
-                elif not isinstance(coerced.get("command"), str):
-                    return None
-            else:
-                if not (isinstance(url, str) and url):
-                    return None
+        if entry_type == "local":
+            if command is None:
+                coerced["command"] = ""
+            elif not isinstance(command, str):
+                return 'its "command" is not a string'
             return coerced
-        return None
+        if entry_type not in _REMOTE_TYPES:
+            return (
+                'its "type" is not one pmcp knows (stdio, http, streamable-http or sse)'
+            )
+        if not (isinstance(url, str) and url):
+            return 'its "type" is a remote one, and it has no "url"'
+        return coerced
 
     # Legacy explicit local command form.
     if isinstance(command, str) and command:
@@ -271,14 +319,141 @@ def _coerce_server_entry(config: object) -> dict[str, Any] | None:
         coerced["type"] = "remote"
         return coerced
 
+    if command not in (None, ""):
+        return 'its "command" is not a string'
+
     # Partial local override (for manifest default merge).
-    has_local_override = any(key in coerced for key in ("args", "cwd", "env"))
-    if command is None and has_local_override:
+    if any(key in coerced for key in ("args", "cwd", "env")):
         coerced["type"] = "local"
         coerced["command"] = ""
         return coerced
 
-    return None
+    return 'it has neither a "command" nor a "url"'
+
+
+#: The fields of a remote entry that neither are a key nor another way to sign
+#: in. ``headers`` may hold a key, and are judged by themselves.
+_PLAIN_REMOTE_FIELDS = frozenset({"type", "url", "headers", "trust_tool_hints"})
+
+
+def _other_remote_fields(entry: Mapping[str, Any], repeated: bool) -> list[str]:
+    """What else a remote entry has (``RemoteMcpServerConfig.other_fields``).
+
+    Named only when it is a word of pmcp's own: a key of the file is free text.
+    """
+    known = RemoteMcpServerConfig.model_fields
+    others = {
+        key
+        for key, value in entry.items()
+        if key not in _PLAIN_REMOTE_FIELDS
+        # Written out with its default, a field of pmcp's own says nothing.
+        and not (
+            key in known and value == known[key].get_default(call_default_factory=True)
+        )
+    }
+    named = [
+        f'"{field}"' for field in LocalMcpServerConfig.model_fields if field in others
+    ]
+    if len(named) < len(others):
+        named.append("fields that pmcp does not name here")
+    if repeated:
+        named.append("a repeated entry or field")
+    return named
+
+
+def _read_server_entry(config: object, repeated: bool = False) -> McpServerConfig | str:
+    """One entry of ``mcpServers``, or what is wrong with it, in fixed words.
+    ``repeated``: the file has it, or one of its fields, more than once."""
+    coerced = _coerce_server_entry(config)
+    if isinstance(coerced, str):
+        return coerced
+    try:
+        if coerced["type"] == "local":
+            return LocalMcpServerConfig.model_validate(coerced)
+        others = _other_remote_fields(coerced, repeated)
+        return RemoteMcpServerConfig.model_validate({**coerced, "other_fields": others})
+    except ValidationError as exc:
+        kinds = validation_error_kinds(exc) or []
+    fields = {field for field, _kind in kinds} - {"entry"}
+    wrong = ", ".join(f'"{field}"' for field in sorted(fields))
+    return f"{wrong or 'one of its fields'} {_WRONG_TYPE}"
+
+
+def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
+    """A config file's JSON, the names that a repeated key hides in it, and
+    those of the entries that the file has more than once, whole or in a field.
+    An empty entry says nothing, so nothing is hidden with it.
+
+    JSON keeps the last of two equal keys, so an entry before it is gone
+    without a trace: one under its own name, or in a repeated ``mcpServers``.
+    """
+    earlier: dict[int, list[tuple[str, Any]]] = {}
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        repeated: list[tuple[str, Any]] = []
+        for key, value in items:
+            if key in found:
+                repeated.append((key, found[key]))
+            found[key] = value
+        if repeated:
+            kept.append(found)  # so that its id stays its own
+            earlier[id(found)] = repeated
+        return found
+
+    kept: list[dict[str, Any]] = []
+    data = load_json(content, source="config file", object_pairs_hook=pairs)
+    hidden: set[str] = set()
+    repeats: set[str] = set()
+    if isinstance(data, dict):
+        sections = [data.get("mcpServers")]
+        for key, value in earlier.get(id(data), ()):
+            if key == "mcpServers":
+                sections.append(value)
+                hidden.update(value if isinstance(value, dict) else ())
+        for section in sections:
+            again = earlier.get(id(section), ())
+            repeats.update(name for name, _ in again)
+            hidden.update(name for name, value in again if value)
+        if isinstance(sections[0], dict):
+            repeats |= {n for n, entry in sections[0].items() if id(entry) in earlier}
+    return data, hidden, repeats | hidden
+
+
+def _names_in_unusable_config(content: bytes, hosted: Mapping[str, bool]) -> set[str]:
+    """Which ``hosted`` servers may a config file that cannot be used name?
+
+    ``hosted``: the manifest's hosted servers, and whether each sends a key. A
+    file that is not JSON may name any of them; only those that would send the
+    store's key are worth holding for it.
+    """
+    any_of_them = {name for name, sends_key in hosted.items() if sends_key}
+    if not content.strip():
+        return set()
+    try:
+        data, hidden, _ = _load_config_document(content)
+    except Exception:  # noqa: BLE001 - not JSON: what it names is unknown
+        return any_of_them
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if servers and not isinstance(servers, dict):
+        return any_of_them
+    return {name for name in hosted if name in (servers or ()) or name in hidden}
+
+
+#: The unusable entries and files that were logged since the last launch or
+#: refresh began: many readers load the config, and one warning is enough.
+_reported_unusable: set[tuple[str, ...]] = set()
+
+
+def begin_config_report_cycle() -> None:
+    """A launch or a refresh begins: what is still wrong is logged again."""
+    _reported_unusable.clear()
+
+
+def _report_unusable(text: str, *about: str) -> None:
+    if about not in _reported_unusable:
+        _reported_unusable.add(about)
+        logger.warning(text)
 
 
 def find_project_root(start_dir: Path) -> Path | None:
@@ -325,9 +500,15 @@ def parse_json_file(file_path: Path) -> McpConfigFile | None:
             return None
         content = file_path.read_bytes()
     except Exception as e:
-        logger.warning(f"Failed to parse config file {file_path}: {exception_text(e)}")
+        _warn_unparsed(file_path, exception_text(e))
         return None
     return parse_config_bytes(content, file_path)
+
+
+def _warn_unparsed(file_path: Path, reason: str) -> None:
+    """Once for each file and reason: one command reads a file several times."""
+    text = f"Failed to parse config file {file_path}: {reason}"
+    _report_unusable(text, text)
 
 
 def parse_config_bytes(content: bytes, file_path: Path) -> McpConfigFile | None:
@@ -341,28 +522,25 @@ def parse_config_bytes(content: bytes, file_path: Path) -> McpConfigFile | None:
     for diagnostics only; nothing here touches the filesystem.
     """
     try:
-        data = load_json(content, source="config file")
+        data, hidden, repeats = _load_config_document(content)
 
         raw_servers = data.get("mcpServers")
+        unusable: dict[str, str] = {}
         if isinstance(raw_servers, dict):
-            filtered_servers: dict[str, dict[str, object]] = {}
-            skipped_count = 0
-            for name, config in raw_servers.items():
-                coerced = _coerce_server_entry(config)
-                if coerced is None:
-                    skipped_count += 1
-                    continue
-                filtered_servers[name] = coerced
+            servers: dict[str, McpServerConfig] = {}
+            for name, raw in raw_servers.items():
+                entry = _read_server_entry(raw, name in repeats)
+                if isinstance(entry, str):
+                    unusable[name] = entry
+                else:
+                    servers[name] = entry
+            # `load_configs` says what is wrong, once; this has many callers.
+            unusable.update(dict.fromkeys(hidden - set(servers), _REPEATED_ENTRY))
+            data["mcpServers"] = servers
 
-            if skipped_count > 0:
-                logger.info(
-                    f"Skipping {skipped_count} invalid MCP server entries in {file_path}"
-                )
-            data["mcpServers"] = filtered_servers
-
-        return McpConfigFile.model_validate(data)
+        return McpConfigFile.model_validate(data, context={"unusable": unusable})
     except Exception as e:
-        logger.warning(f"Failed to parse config file {file_path}: {exception_text(e)}")
+        _warn_unparsed(file_path, exception_text(e))
         return None
 
 
@@ -396,9 +574,30 @@ def _iter_config_source_paths(
     return paths
 
 
+def _config_presence(path: Path) -> tuple[bool, str | None]:
+    """Is there a file at ``path``? Never raises.
+
+    ``(False, None)`` only when the kernel says there is none. When it cannot
+    say (a folder that may not be searched, a link loop) the answer is
+    ``(False, "unreadable: ...")``, and a caller must not take that for absent.
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False, None
+    except OSError as exc:
+        return False, f"{_UNREADABLE}{exception_text(exc)}"
+    return True, None
+
+
+#: Starts the error of a config path that could not be looked up.
+_UNREADABLE = "unreadable: "
+
+
 def _read_config_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    if not path.exists():
-        return None, None
+    present, unreadable = _config_presence(path)
+    if not present:
+        return None, unreadable
     try:
         content = path.read_bytes()
     except Exception as exc:
@@ -441,22 +640,29 @@ def _gate_project_config(path: Path) -> tuple[bytes | None, ConsentDecision | No
     bytes, and ``(None, decision)`` otherwise. A refusal is logged once, here,
     so every reader produces the same actionable message.
 
-    The ``exists`` pre-check keeps the common case quiet: most checkouts have no
+    The presence pre-check keeps the common case quiet: most checkouts have no
     ``.mcp.json``, and the gate reports a missing file as ``unreadable`` -- a
     refusal the operator can do nothing about and should not be warned about on
     every startup. It is not a trust decision and cannot widen one: a file that
     appears after the check is still read and gated exactly once, and one that
     vanishes is simply absent. The returned decision is ``None`` for that absent
-    case, distinguishing "nothing to consent to" from "consent withheld".
+    case, distinguishing "nothing to consent to" from "consent withheld". A path
+    that cannot be looked up is not absent: it goes on to the gate, which refuses
+    it as ``unreadable``.
     """
-    if not path.exists():
+    present, unreadable = _config_presence(path)
+    if not present and unreadable is None:
         return None, None
     # The project is the directory holding the .mcp.json being judged.
     content, decision = read_and_gate(
         path, "project_mcp_json", project_root=path.parent
     )
     if not decision.allowed:
-        log_refusal(decision, logger)
+        # Once for each file and reason: one command reads a file several times.
+        about = ("refused", str(path), str(decision.reason))
+        if about not in _reported_unusable:
+            _reported_unusable.add(about)
+            log_refusal(decision, logger)
         return None, decision
     return content, decision
 
@@ -533,6 +739,10 @@ def registry_allow_private_from_config(
                     path,
                     error,
                 )
+                if error.startswith(_UNREADABLE):
+                    # The operator's file may say ``false``: a file of lower
+                    # precedence must not turn the opt-in on in its place.
+                    return False
             continue
         if REGISTRY_ALLOW_PRIVATE_CONFIG_KEY not in raw:
             continue
@@ -617,6 +827,9 @@ def _parse_operator_config_or_warn(
         modern_claims.add((key, None))
         # Value-free: nothing derived from the file's bytes reaches the log.
         logger.warning(f"Ignoring malformed config {path}; its servers are disabled")
+    elif any(p.endswith(_WRONG_TYPE) for p in config.unusable_entries.values()):
+        # Only that entry is dropped, but what it says is as unclear.
+        modern_claims.add((key, None))
     return config
 
 
@@ -648,8 +861,30 @@ def may_hide_op_path(path: Path, config: McpConfigFile | None) -> bool:
     return isinstance(data, dict) and ("op_path" in data or "opPath" in data)
 
 
-def _parse_project_config_or_warn(path: Path) -> McpConfigFile | None:
+def _names_hidden_by(
+    path: Path, config: McpConfigFile | None, hosted: Mapping[str, bool]
+) -> set[str]:
+    """:func:`_names_in_unusable_config` for the operator config at ``path``,
+    parsed as ``config``. An absent file names no server."""
+    if config is not None:
+        return set()
+    try:
+        content = path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    except (OSError, ValueError):
+        content = b"unreadable"  # not JSON either
+    return _names_in_unusable_config(content, hosted)
+
+
+def _parse_project_config_or_warn(
+    path: Path, hosted: Mapping[str, bool]
+) -> tuple[McpConfigFile | None, set[str]]:
     """``_parse_config_or_warn`` for the project file: gated, and read once.
+
+    Also the ``hosted`` servers it may name when it cannot be used
+    (:func:`_names_in_unusable_config`). One that is not approved names none:
+    it is ignored, as if it were not there.
 
     An unapproved file gets the consent refusal and nothing else. Reporting it
     as *malformed* as well would be two warnings for one file, and the wrong one
@@ -659,15 +894,16 @@ def _parse_project_config_or_warn(path: Path) -> McpConfigFile | None:
     """
     content, _decision = _gate_project_config(path)
     if content is None:
-        return None
+        return None, set()
     config = parse_config_bytes(content, path)
-    if config is None:
-        _raw, error = _config_object_from_bytes(content)
-        logger.warning(
-            f"Ignoring malformed config {path} "
-            f"({error or 'invalid_mcp_config'}); its servers are disabled"
-        )
-    return config
+    if config is not None:
+        return config, set()
+    _raw, error = _config_object_from_bytes(content)
+    logger.warning(
+        f"Ignoring malformed config {path} "
+        f"({error or 'invalid_mcp_config'}); its servers are disabled"
+    )
+    return None, _names_in_unusable_config(content, hosted)
 
 
 def _load_project_source(path: Path) -> LoadedConfigSource:
@@ -681,18 +917,20 @@ def _load_project_source(path: Path) -> LoadedConfigSource:
     see *which* file was ignored, and ``exists`` stays truthful rather than
     pretending the file is absent. What it loses is all of its content --
     ``config`` and ``raw_data`` are ``None``, so every consumer of this row
-    behaves as if the file were not there.
+    behaves as if the file were not there. A file that cannot be looked up is
+    refused too, and its row says why.
     """
-    exists = path.exists()
+    exists, unreadable = _config_presence(path)
     content, decision = _gate_project_config(path)
     if content is None:
+        refused = PROJECT_SOURCE_NOT_APPROVED if decision is not None else None
         return LoadedConfigSource(
             source="project",
             path=path,
             exists=exists,
             config=None,
             raw_data=None,
-            error=PROJECT_SOURCE_NOT_APPROVED if decision is not None else None,
+            error=unreadable or refused,
         )
 
     raw_data, error = _config_object_from_bytes(content)
@@ -736,7 +974,7 @@ def load_config_sources(
             LoadedConfigSource(
                 source=source,
                 path=path,
-                exists=path.exists(),
+                exists=_config_presence(path)[0],
                 config=config,
                 raw_data=raw_data,
                 error=error,
@@ -760,6 +998,16 @@ def config_source_unusable(source: LoadedConfigSource) -> bool:
     except OSError:
         return True
     return source.error not in (None, PROJECT_SOURCE_NOT_APPROVED)
+
+
+def config_file_says_nothing(path: Path) -> bool:
+    """Is it absent or empty? Then it names no server that is missing."""
+    try:
+        return not path.read_bytes().strip()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def config_sources_usable(
@@ -864,14 +1112,15 @@ def _select_policy_source(
         return LoadedConfigSource(
             source=operation.source or "custom",
             path=target,
-            exists=target.exists(),
+            exists=_config_presence(target)[0],
             config=None,
             raw_data=None,
         )
     if not operation.source:
         return None
     candidates = [source for source in sources if source.source == operation.source]
-    existing = [source for source in candidates if source.exists]
+    # One that cannot be looked up (it has an error) may exist, so it counts.
+    existing = [source for source in candidates if source.exists or source.error]
     if len(existing) == 1:
         return existing[0]
     if len(candidates) == 1:
@@ -906,6 +1155,18 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> bytes:
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+def _refused_policy_path(path: Path) -> Path:
+    """The path that goes with a refusal: resolved, or only made absolute when it
+    cannot be (``resolve`` raises for a link loop before Python 3.13).
+
+    For refusals alone. A key to approve or write is always a resolved path.
+    """
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
 def _pin_and_read_policy_target(
     path: Path,
 ) -> tuple[Path, bytes | None, str | None, str | None]:
@@ -925,29 +1186,38 @@ def _pin_and_read_policy_target(
       different file), and re-following it reopens the very race this closes.
     - **file absent** (first-time create) -> ``(path.resolve(), None, None, None)``:
       nothing to approve; the caller will create the file.
-    - **refused** -> ``(path.resolve(), None, code, message)``: a symlinked final
+    - **refused** -> ``(a path to show, None, code, message)``: a symlinked final
       component (``invalid_source``, POSIX only), an unreadable file
       (``invalid_source``), or a descriptor whose path no longer canonicalises to
       the opened file -- swapped or unlinked mid-operation (``unpinnable_config``).
       The identity check is what turns the between-syscall open->resolve window
-      from a mis-binding into a refusal.
+      from a mis-binding into a refusal. The path is for display
+      (``_refused_policy_path``), never a key.
     """
     try:
         fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             # No file yet: a first-time create. Nothing was approved.
-            return path.resolve(), None, None, None
+            try:
+                return path.resolve(), None, None, None
+            except (OSError, RuntimeError) as unresolved:
+                return (
+                    _refused_policy_path(path),
+                    None,
+                    "unpinnable_config",
+                    f"the target path cannot be resolved: {exception_text(unresolved)}",
+                )
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             # O_NOFOLLOW refuses a symlinked final component with ELOOP.
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "invalid_source",
                 f"symlinked_config: refusing to edit a symlinked .mcp.json at {path}",
             )
         return (
-            path.resolve(),
+            _refused_policy_path(path),
             None,
             "invalid_source",
             f"unreadable_config: {exception_text(exc)}",
@@ -959,7 +1229,7 @@ def _pin_and_read_policy_target(
             fd_stat = os.fstat(fd)
         except OSError as exc:
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "unpinnable_config",
                 f"cannot stat the opened descriptor: {exception_text(exc)}",
@@ -977,12 +1247,13 @@ def _pin_and_read_policy_target(
         # `(st_dev, st_ino)` identity check against the descriptor is what makes
         # that re-follow safe -- a swap or unlink is detected and refused rather
         # than binding the key, the write, and the approval to another file.
-        candidate = Path(path).resolve()
+        # A path that no longer resolves gives no key at all, so it is refused.
         try:
+            candidate = Path(path).resolve()
             candidate_stat = os.stat(candidate)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "unpinnable_config",
                 f"the target path no longer resolves to a live file: {exception_text(exc)}",
@@ -992,7 +1263,7 @@ def _pin_and_read_policy_target(
             fd_stat.st_ino,
         ):
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "unpinnable_config",
                 "the target path no longer names the opened file "
@@ -1185,12 +1456,101 @@ def set_startup_policy(
     )
 
 
+class _OwnKey(NamedTuple):
+    """A configured entry and the manifest's server for it, each with only the
+    keys that count, and which variables get the key that is looked up."""
+
+    config: LocalMcpServerConfig
+    server: "ManifestServerConfig | None"
+    #: ``None`` for a server without a generic variable: nothing is changed.
+    fills: tuple[str, ...] | None = None
+
+
+def _settle_own_key(
+    config: LocalMcpServerConfig,
+    listed: "ManifestServerConfig | None",
+    opted_in: bool,
+    project_root: Path | None,
+) -> _OwnKey:
+    """Which key a configured entry of a server with a generic variable gets.
+
+    The entry's values and those of the operator's overlay go through the one
+    rule (``manifest.loader.usable_key_env``). The merge then takes the entry's,
+    else the overlay's, else what the store has.
+
+    An entry that runs another program may read either name, so each is filled
+    only where it has no value: an exported value of the generic variable is
+    meant for that program, and the server's key is not.
+    ``project_root``: the project the entry is loaded for (``None``: the served
+    one), as for its credential lookups.
+    """
+    from pmcp.env_store import resolve_project_root, sanitized_subprocess_env
+    from pmcp.manifest.loader import (
+        generic_env_var,
+        is_usable_credential_value,
+        reads_references,
+        shipped_marking,
+        usable_key_env,
+        with_usable_key,
+        withheld_env_vars,
+    )
+
+    generic = generic_env_var(listed)
+    if listed is None or not generic:
+        return _OwnKey(config, listed)
+    specific = listed.secret_key or ""
+    # Where pmcp cannot tell, the answer is yes.
+    catalogs = not config.command or generic in withheld_env_vars(
+        listed, config.command, config.args
+    )
+    # A stored name of the operator's own says which key that variable gets.
+    pmcps = shipped_marking(listed)
+    exported = (
+        not catalogs
+        and (pmcps is None or pmcps.specific == specific)
+        and is_usable_credential_value(
+            sanitized_subprocess_env(None, resolve_project_root(project_root)).get(
+                generic
+            ),
+            generic,
+        )
+    )
+    # Another program may resolve a reference itself: that is its own value.
+    line = [config.command, *config.args]
+    if not config.command:
+        line = [listed.command, *listed.args]
+    resolves = opted_in or not catalogs or reads_references(line)
+    given = config.env or {}
+    env = usable_key_env(listed, given, resolves=resolves, fill_generic=not exported)
+    server = with_usable_key(listed, resolves=resolves, fill_generic=not exported)
+    if exported and generic in given and generic not in {**server.extra_env, **env}:
+        env[generic] = given[generic]  # as written: it hides the exported one
+    has = {**server.extra_env, **env}
+    fills: tuple[str, ...]
+    if catalogs:
+        fills = (generic, specific) if config.command else (generic,)
+        if generic in has:
+            fills = ()
+    else:
+        fills = tuple(
+            name
+            for name in (generic, specific)
+            if name not in has and not (exported and name == generic)
+        )
+    if env != given:
+        config = config.model_copy()
+        config.env = env or None
+    return _OwnKey(config, server, fills)
+
+
 def _merge_manifest_defaults(
     name: str,
     config: LocalMcpServerConfig,
     manifest_servers: dict[str, "ManifestServerConfig"] | None,
     env_lookup: Callable[[str], str | None],
     sources: dict[str, str] | None = None,
+    *,
+    fills: tuple[str, ...] | None = None,
 ) -> LocalMcpServerConfig | None:
     """Merge a partial config with manifest defaults when possible.
 
@@ -1204,6 +1564,9 @@ def _merge_manifest_defaults(
     ``secret_key`` would inherit only the storage key from ``os.environ`` and
     start the downstream server without its runtime ``env_var``. A credential
     the config already sets for that var is preserved (genuine user override).
+
+    ``fills``: the variables that get the credential, for a server with a generic
+    variable (:func:`_settle_own_key`); ``None``: its ``env_var``, if unset.
     """
     manifest_server = manifest_servers.get(name) if manifest_servers else None
 
@@ -1250,7 +1613,7 @@ def _merge_manifest_defaults(
     if manifest_server and manifest_server.env_var:
         from pmcp.manifest.loader import (
             credential_lookup_keys,
-            is_usable_credential_value,
+            is_usable_config_value,
         )
 
         env_var = manifest_server.env_var
@@ -1264,7 +1627,14 @@ def _merge_manifest_defaults(
         # value in a config, this is one rule with the credential gates and
         # `_configured_credential_lookup`, or the child gets a value here that
         # they count as none.
-        if not is_usable_credential_value(existing):
+        if fills is None:
+            fills = () if is_usable_config_value(existing) else (env_var,)
+            if fills and existing is not None:  # no key: the child gets none of it
+                merged = merged.model_copy()
+                merged.env = {
+                    k: v for k, v in (merged.env or {}).items() if k != env_var
+                }
+        if fills:
             for lookup_key in credential_lookup_keys(manifest_server):
                 # ``env_lookup``: the credential lookup of the project this
                 # config is loaded for (Consiliency/pmcp#372 round 9), as
@@ -1273,12 +1643,28 @@ def _merge_manifest_defaults(
                 if value:
                     if merged is config:
                         merged = config.model_copy(deep=True)
-                    merged.env = {**(merged.env or {}), env_var: str(value)}
+                    merged.env = {
+                        **(merged.env or {}),
+                        **{variable: str(value) for variable in fills},
+                    }
                     if sources is not None:
-                        sources[env_var] = getattr(value, "source", "unknown")
+                        for variable in fills:
+                            sources[variable] = getattr(value, "source", "unknown")
                     break
 
     return merged
+
+
+def _hosted_servers(
+    servers: Mapping[str, "ManifestServerConfig"],
+) -> dict[str, bool]:
+    """The servers at a URL, for which pmcp runs no program, and whether each
+    sends a key."""
+    return {
+        name: bool(server.headers)
+        for name, server in servers.items()
+        if server.url and not server.command
+    }
 
 
 def normalize_server_config(
@@ -1323,9 +1709,23 @@ def load_configs(
 
     Precedence: project > user > custom (project overrides user on name collision)
     """
+    from pmcp.identity import is_self_reference
+    from pmcp.manifest.loader import (
+        generic_env_var,
+        own_overlay_key,
+        usable_key_env,
+        with_declared_names,
+        withheld_env_vars,
+    )
+    from pmcp.secret_refs import is_reference_shaped
+
     configs: list[ResolvedServerConfig] = []
     seen_servers: set[str] = set()
     manifest_servers: dict[str, ManifestServerConfig] | None = None
+    #: Names in config files that cannot be used, with the file's source.
+    lost: dict[str, ConfigSourceName] = {}
+    #: Entries that cannot be used: name, source, file, and what is wrong.
+    unused: list[tuple[str, ConfigSourceName, Path, str]] = []
 
     try:
         from pmcp.manifest.loader import load_manifest
@@ -1344,28 +1744,112 @@ def load_configs(
             f"Manifest defaults unavailable during config load: {type(e).__name__}"
         )
 
+    hosted = _hosted_servers(manifest_servers or {})
+
+    def held(
+        name: str,
+        source: ConfigSourceName,
+        reason: str,
+        config: LocalMcpServerConfig | None = None,
+    ) -> ResolvedServerConfig:
+        """An entry that holds its name, and is never started: it, or the
+        manifest's server in its place, would run with the store's key."""
+        return ResolvedServerConfig(
+            name=name,
+            source=source,
+            config=config or LocalMcpServerConfig(),
+            credential_unavailable=reason,
+        )
+
+    def note_unusable(
+        source: ConfigSourceName,
+        path: Path,
+        config: McpConfigFile | None,
+        names: set[str],
+    ) -> None:
+        """After a file's own entries: those in it that cannot be used, and the
+        ``names`` that a file which cannot be used may hold."""
+        for name, problem in (config.unusable_entries if config else {}).items():
+            unused.append((name, source, path, problem))
+        for name in names:
+            lost.setdefault(name, source)
+
+    def note_hidden_key(name: str, config: McpServerConfig, path: Path) -> None:
+        """An entry not used because an earlier file has the name: said aloud if
+        it holds the key of a server that acts on a live account."""
+        listed = manifest_servers.get(name) if manifest_servers else None
+        generic = generic_env_var(listed)
+        if not generic or not isinstance(config, LocalMcpServerConfig):
+            return
+        env = with_declared_names(listed, config.env or {})
+        if generic in usable_key_env(listed, env, resolves=True):
+            used = next((c.source for c in configs if c.name == name), "other")
+            _report_unusable(
+                f"The entry '{display_safe(name)}' in {path} sets a key and is not "
+                f"used: the entry of that name in your {used} config takes its place, "
+                "and gets the key it sets, else your overlay's, else the stored one",
+                str(path),
+                name,
+                "hidden key",
+            )
+
     def build_resolved_config(
         name: str,
         config: McpServerConfig,
-        source: Literal["project", "user", "custom"],
+        source: ConfigSourceName,
+        path: Path,
         base_path: Path,
     ) -> ResolvedServerConfig | None:
         trusted_hints = source in ("user", "custom") and config.trust_tool_hints
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
-            normalized = normalize_server_config(config, base_path)
+            try:
+                normalized = normalize_server_config(config, base_path)
+            except (OSError, RuntimeError, ValueError):
+                unused.append((name, source, path, _UNUSABLE_PATH))
+                return None
+            if name in hosted:
+                if not config.command:
+                    # Startup and refresh log it (`startup_skip_message`).
+                    entry = held(name, source, COMMAND_REQUIRED, normalized)
+                    entry.auth_check_refused = _refused_auth_check(name, config)
+                    return entry
+                if is_self_reference(
+                    ResolvedServerConfig(name=name, source=source, config=normalized)
+                ):
+                    # Dropped later, to prevent recursion.
+                    unused.append((name, source, path, _STARTS_PMCP))
+                    return None
             # One manifest entry must never abort loading every other config
             # (Consiliency/pmcp#342 rev 4). If inheriting its defaults fails,
             # this configured entry loads without them, exactly as when the
             # manifest is unavailable; the overlay check normally skips such an
             # entry long before this point.
             unavailable: str | None = None
+            listed = manifest_servers.get(name) if manifest_servers else None
+            if normalized.env:
+                normalized = normalized.model_copy()
+                normalized.env = with_declared_names(listed, normalized.env or {})
+            opted_in = _opted_in(name, normalized, source)
+            overlay_key = None if opted_in else own_overlay_key(listed)
+            normalized, listed, fills = _settle_own_key(
+                normalized, listed, opted_in, project_root
+            )
+            if is_reference_shaped(overlay_key) and generic_env_var(listed) in (
+                fills or ()
+            ):
+                entry = held(name, source, OVERLAY_REFERENCE_UNUSED, normalized)
+                entry.auth_check_refused = _refused_auth_check(name, config)
+                return entry
+            defaults = manifest_servers
+            if listed is not None and fills is not None:
+                defaults = {name: listed}
             merge_sources: dict[str, str] = {}
             defaults_merged = True
             try:
                 local_merged = _merge_manifest_defaults(
-                    name, normalized, manifest_servers, credentials, merge_sources
+                    name, normalized, defaults, credentials, merge_sources, fills=fills
                 )
             except CredentialUnavailableError as exc:
                 # A typed credential failure is contained to THIS entry
@@ -1379,7 +1863,7 @@ def load_configs(
                     f"credential_unavailable ({exc.reason}); not started"
                 )
                 local_merged = _merge_manifest_defaults(
-                    name, normalized, manifest_servers, _no_credentials
+                    name, normalized, defaults, _no_credentials, fills=fills
                 )
             except Exception as exc:
                 logger.warning(
@@ -1399,7 +1883,6 @@ def load_configs(
             if not local_merged:
                 return None
             resolved_config = local_merged
-            opted_in = _opted_in(name, normalized, source)
             credential_sources = _configured_credential_sources(
                 normalized, local_merged, merge_sources, source, opted_in
             )
@@ -1411,18 +1894,24 @@ def load_configs(
                 credential_sources=credential_sources,
                 resolve_secret_refs=opted_in,
                 trust_tool_hints=trusted_hints,
+                withheld_env=withheld_env_vars(
+                    listed, local_merged.command, local_merged.args, normalized.env
+                )
+                if listed is not None
+                else (),
+                key_argument=_key_argument(listed, local_merged.args),
             )
             if entry.credential_unavailable is None:
                 entry.credential_unavailable = _static_reference_failure(entry)
             entry.auth_check_refused = _refused_auth_check(name, config)
             entry.auth_check = _configured_auth_check(
-                manifest_servers.get(name) if manifest_servers else None,
+                listed,
                 local_merged,
                 merge_sources,
             )
             if defaults_merged and manifest_servers:
                 entry.credential_lookup = _configured_credential_lookup(
-                    manifest_servers.get(name), normalized, entry, merge_sources
+                    listed, normalized, entry, merge_sources, fills
                 )
             return entry
         entry = ResolvedServerConfig(
@@ -1432,9 +1921,18 @@ def load_configs(
             auth_check_refused=_refused_auth_check(name, config),
             trust_tool_hints=trusted_hints,
         )
-        entry.credential_lookup = _configured_credential_lookup(
-            manifest_servers.get(name) if manifest_servers else None, config, entry
-        )
+        entry.credential_unavailable = _static_reference_failure(entry)
+        listed = manifest_servers.get(name) if manifest_servers else None
+        if listed is not None:
+            _add_manifest_headers(listed, entry)
+            env_is_ignored = '"env"' in config.other_fields and any(
+                "${" in value for value in (config.headers or {}).values()
+            )
+            if config.url == listed.url and (
+                env_is_ignored if config.headers else config.other_fields
+            ):
+                _report_unusable(_own_server_text(name, path, config), str(path), name)
+        entry.credential_lookup = _configured_credential_lookup(listed, config, entry)
         return entry
 
     # 1. Load project config (highest priority)
@@ -1452,7 +1950,9 @@ def load_configs(
     credentials = _credential_value_for(project_root)
     if resolved_project_root:
         project_config_path = resolved_project_root / ".mcp.json"
-        project_config = _parse_project_config_or_warn(project_config_path)
+        project_config, names = _parse_project_config_or_warn(
+            project_config_path, hosted
+        )
 
         if project_config and project_config.mcpServers:
             logger.info(f"Loaded project config from {project_config_path}")
@@ -1462,11 +1962,13 @@ def load_configs(
                         name,
                         config,
                         "project",
+                        project_config_path,
                         resolved_project_root,
                     )
                     if resolved:
                         configs.append(resolved)
                         seen_servers.add(name)
+        note_unusable("project", project_config_path, project_config, names)
 
     # 2. Load user configs
     user_paths = (
@@ -1498,6 +2000,7 @@ def load_configs(
                         name,
                         config,
                         "user",
+                        user_path,
                         user_path.parent,
                     )
                     if resolved:
@@ -1508,6 +2011,9 @@ def load_configs(
                     logger.debug(
                         f"Skipping user server '{name}' - already defined in project config"
                     )
+                    note_hidden_key(name, config, user_path)
+        hidden = _names_hidden_by(user_path, user_config, hosted)
+        note_unusable("user", user_path, user_config, hidden)
 
     # 3. Load custom config (if specified via env or option)
     resolved_custom_path = custom_config_path
@@ -1535,12 +2041,39 @@ def load_configs(
                         name,
                         config,
                         "custom",
+                        resolved_custom_path,
                         resolved_custom_path.parent,
                     )
                     if resolved:
                         _note_modern_claim(resolved, config)
                         configs.append(resolved)
                         seen_servers.add(name)
+                else:
+                    note_hidden_key(name, config, resolved_custom_path)
+        hidden = _names_hidden_by(resolved_custom_path, custom_config, hosted)
+        note_unusable("custom", resolved_custom_path, custom_config, hidden)
+
+    # Last: an entry that can be used, in any file, decides about its name.
+    # Without one, an entry that cannot holds it, so that no hosted server of
+    # the manifest takes it. ``{}`` leaves the name to that server.
+    usable = frozenset(seen_servers)
+    for name, source, path, problem in unused:
+        text = f"The entry '{display_safe(name)}' in {path} is not used: {problem}"
+        if name in hosted and problem != _EMPTY_ENTRY and name not in usable:
+            text = with_next_step(f"{text}; {ENTRY_UNUSABLE}", ENTRY_UNUSABLE)
+            if name not in seen_servers:
+                configs.append(held(name, source, ENTRY_UNUSABLE))
+                seen_servers.add(name)
+        _report_unusable(text, str(path), name, problem)
+    unsure = sorted(lost.keys() - seen_servers)
+    configs.extend(held(n, lost[n], CONFIG_UNREADABLE) for n in unsure)
+    seen_servers.update(unsure)
+    if unsure:
+        _report_unusable(
+            f"{len(unsure)} hosted server(s) of the catalog are not started while a "
+            "config file cannot be used: it may hold your own entry of the name",
+            CONFIG_UNREADABLE,
+        )
 
     malformed_source = any(name is None for _key, name in modern_claims)
     if len(modern_claims) > 1 or malformed_source:
@@ -1737,6 +2270,84 @@ def is_legacy_manifest_auto_start_enabled(
     return values.get("PMCP_LEGACY_MANIFEST_AUTOSTART") == "1"
 
 
+def provisioned_registry_path() -> Path:
+    """Where the gateway keeps the servers ``gateway.provision`` installed.
+
+    Home-scoped: only while HOME is the operator's (Consiliency/pmcp#372
+    round 22); otherwise reading it fails like an unreadable file.
+    """
+    return home_path(".config", "pmcp", "provisioned.json")
+
+
+def _read_provisioned_registry() -> dict[str, str | None]:
+    """The registry as its file holds it; raises when it is there and is not a
+    JSON object that can be read."""
+    try:
+        with open(provisioned_registry_path()) as f:
+            data = load_json_file(f, source="provisioned registry")
+    except FileNotFoundError:
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str)}
+
+
+def load_provisioned_registry() -> dict[str, str | None]:
+    """The provisioned servers, by name, with their credential variable."""
+    try:
+        provisioned_registry_path()
+    except OSError:
+        return {}  # a home a checkout controls: no registry (round 22)
+    try:
+        return _read_provisioned_registry()
+    except Exception as e:
+        logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
+        return {}
+
+
+def provisioned_registry_usable() -> bool:
+    """Does the registry say which servers were provisioned? Never raises.
+
+    An absent file says "none". One that cannot be read, or does not map names
+    to a variable name or ``null``, says nothing; :func:`load_provisioned_registry`
+    then answers "none" as well, which is a guess.
+    """
+    try:
+        return all(
+            value is None or isinstance(value, str)
+            for value in _read_provisioned_registry().values()
+        )
+    except Exception:  # noqa: BLE001 - unknown is "no"
+        return False
+
+
+def startup_skip_level(skipped: StartupSkip) -> int:
+    """The level of that line: a warning when only an edit of the entry helps
+    and nothing else would tell the operator why the server stopped working."""
+    # The load warned about an unusable entry or file, with what is wrong.
+    held = skipped.credential_reason in (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED)
+    return logging.WARNING if held else logging.INFO
+
+
+def log_startup_skips(
+    log: logging.Logger,
+    phase: str,
+    skipped: Iterable[StartupSkip],
+    in_use: Collection[str] = (),
+) -> None:
+    """One line for each skipped entry, and one for all the servers that the user
+    has not allowed: those skipped, and those ``in_use`` that nothing starts now."""
+    from pmcp.servers_off import servers_off_message
+
+    off: set[str] = set()
+    for skip in skipped:
+        if skip.reason == StartupSkipReason.NOT_ALLOWED:
+            off.add(skip.name)
+        else:
+            log.log(startup_skip_level(skip), startup_skip_message(phase, skip))
+    if off or in_use:
+        level = logging.WARNING if off else logging.INFO
+        log.log(level, servers_off_message(off.union(in_use)))
+
+
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     """The log line for one skipped startup/refresh entry.
 
@@ -1745,7 +2356,12 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     credential variable is named only when pmcp's own entry declares it: an
     overlay's key and ``env_var`` are free text (Consiliency/pmcp#342, D9).
     """
-    from pmcp.manifest.loader import entry_log_name, shipped_env_var
+    from pmcp.manifest.loader import (
+        REMOVED_ENTRY_NAMES,
+        _shipped_manifest_entries,
+        entry_log_name,
+        shipped_env_var,
+    )
 
     manifest_derived = skipped.source in ("manifest", "provisioned")
     who = entry_log_name(skipped.name, manifest_derived=manifest_derived)
@@ -1767,7 +2383,32 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         )
     if skipped.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
         reason = skipped.credential_reason or "unknown"
-        return f"{head}credential_unavailable ({reason}); not started"
+        return with_next_step(
+            f"{head}credential_unavailable ({reason}); not started", reason
+        )
+    if skipped.remedy is not None:
+        shown = (
+            skipped.remedy
+            if skipped.remedy_loggable
+            else "gateway.health shows the server and the remedy"
+        )
+        return f"{head}{skipped.reason.value}; {shown}"
+    if (
+        skipped.reason == StartupSkipReason.UNKNOWN_PROVISIONED
+        and skipped.name not in _shipped_manifest_entries()
+    ):
+        if skipped.name in REMOVED_ENTRY_NAMES:
+            return (
+                f"{head}{skipped.reason.value}; pmcp's catalog no longer has it. "
+                "See MIGRATING.md for what to do"
+            )
+        # From an overlay, or registered by an agent: the list does not say.
+        return (
+            f"Skipping {phase} entry (name not shown) from {skipped.source}: "
+            f"{skipped.reason.value}; ~/.config/pmcp/provisioned.json has a server "
+            "that is not in pmcp's catalog. To use it, add an entry of your own to "
+            "your MCP config; if not, ignore this line"
+        )
     return f"{head}{skipped.reason.value}"
 
 
@@ -1820,11 +2461,31 @@ def _manifest_server_to_config(
     server: "ManifestServerConfig",
     env_lookup: Callable[[str], str | None],
 ) -> ResolvedServerConfig:
+    from pmcp.env_store import package_key_values
+    from pmcp.manifest.loader import (
+        found_server_keys,
+        own_overlay_key,
+        with_usable_key,
+        withheld_env_vars,
+    )
+
+    server = with_usable_key(server)
     lookup: CredentialLookup | None = None
-    if server.env_var:
+    fallback: CredentialFallback | None = None
+    found_keys = found_server_keys(server)
+    if found_keys:
+        lookup = CredentialLookup(
+            tuple(found_keys.values()),
+            required=True,
+            env_vars=tuple(found_keys),
+            package=server.package or "",
+        )
+    # The key in the operator's own overlay wins: nothing is looked up.
+    elif server.env_var and own_overlay_key(server) is None:
         from pmcp.manifest.loader import (
             credential_lookup_keys,
-            is_usable_credential_value,
+            generic_env_var,
+            is_usable_config_value,
             requires_credential,
         )
 
@@ -1833,17 +2494,22 @@ def _manifest_server_to_config(
         lookup = CredentialLookup(
             tuple(credential_lookup_keys(server)),
             required=requires_credential(server)
-            and (bool(server.url) or not is_usable_credential_value(own)),
-            discovered=getattr(server, "entry_origin", None) == "discovered",
+            and (bool(server.url) or not is_usable_config_value(own)),
             auth_check=None if server.url else manifest_auth_check(server),
+            env_vars=(server.env_var,) if generic_env_var(server) else (),
         )
+        # Kept for when a stored key, which wins over it, is deleted.
+        set_by = (getattr(server, "extra_env_sources", None) or {}).get(server.env_var)
+        if set_by in _OPERATOR_MANIFEST_ORIGINS and is_usable_config_value(own):
+            fallback = CredentialFallback(SecretStr(str(own)), set_by)
     if server.url:
         remote_type = server.transport
         if remote_type == "local":
             remote_type = "streamable-http"
-        return ResolvedServerConfig(
+        remote = ResolvedServerConfig(
             name=server.name,
             source="manifest",
+            risk=server.risk,
             credential_lookup=lookup if lookup and lookup.required else None,
             config=RemoteMcpServerConfig(
                 type=cast(
@@ -1861,6 +2527,8 @@ def _manifest_server_to_config(
                 supports_url_elicitation=server.supports_url_elicitation,
             ),
         )
+        remote.credential_unavailable = _static_reference_failure(remote)
+        return remote
 
     # Declared non-secret vars first (e.g. a self-hosted base URL from the
     # manifest or an overlay `server_env` patch), then the credential on top so
@@ -1873,7 +2541,8 @@ def _manifest_server_to_config(
 
     # The credential is looked up under its (optionally namespaced) storage key,
     # with the runtime env_var as a legacy fallback, but is always injected into
-    # the subprocess under the runtime env_var the downstream server reads.
+    # the subprocess under the runtime env_var the downstream server reads. (A
+    # generic env_var is no fallback: ``credential_lookup_keys``.)
     credential_sources: dict[str, str] = {}
     looked_up = False
     opted_in = bool(getattr(server, "resolve_secret_refs", False)) and (
@@ -1883,7 +2552,11 @@ def _manifest_server_to_config(
         extra_sources = getattr(server, "extra_env_sources", {}) or {}
         for key in env:
             credential_sources[key] = extra_sources.get(key, "unknown")
-    if server.env_var and lookup is not None:
+    if lookup is not None and lookup.package is not None:
+        values = package_key_values(lookup.package, lookup.env_vars)
+        env.update(values)
+        credential_sources.update(dict.fromkeys(values, "discovered"))
+    elif server.env_var and lookup is not None:
         for lookup_key in lookup.keys:
             env_value = env_lookup(lookup_key)
             if env_value:
@@ -1897,6 +2570,7 @@ def _manifest_server_to_config(
     resolved = ResolvedServerConfig(
         name=server.name,
         source="manifest",
+        risk=server.risk,
         config=LocalMcpServerConfig(
             command=server.command,
             args=server.args,
@@ -1905,7 +2579,11 @@ def _manifest_server_to_config(
         ),
         credential_sources=credential_sources,
         credential_lookup=lookup,
+        credential_fallback=fallback,
         resolve_secret_refs=opted_in,
+        withheld_env=withheld_env_vars(server, server.command, server.args),
+        found=found_keys is not None,
+        key_argument=_key_argument(server, server.args),
     )
     if looked_up and lookup is not None:
         resolved.auth_check = lookup.auth_check
@@ -1977,6 +2655,7 @@ def _configured_credential_lookup(
     own: McpServerConfig,
     entry: ResolvedServerConfig,
     merge_sources: Mapping[str, str] | None = None,
+    fills: tuple[str, ...] | None = None,
 ) -> CredentialLookup | None:
     """The credential lookup a configured entry gets from the manifest's
     same-named server (:func:`_merge_manifest_defaults`), if it gets one.
@@ -1984,12 +2663,13 @@ def _configured_credential_lookup(
     ``own`` is the entry as its file has it, ``entry`` as it was resolved. The
     key is required only if the entry is the manifest's server and has no key
     of its own; one set for the variable the server reads is never looked up.
+    ``fills``: as for the merge.
     """
     if manifest_server is None or not manifest_server.env_var:
         return None
     from pmcp.manifest.loader import (
         credential_lookup_keys,
-        is_usable_credential_value,
+        is_usable_config_value,
     )
 
     env_var = manifest_server.env_var
@@ -2002,11 +2682,11 @@ def _configured_credential_lookup(
         if f"extra_env:{env_var}" in (merge_sources or {})
         else own_env.get(env_var)
     )
-    if is_usable_credential_value(value):
+    if is_usable_config_value(value) if fills is None else not fills:
         return None
     required = (
-        _eager_requires_credential(manifest_server, entry)
-        and not any(is_usable_credential_value(own_env.get(key)) for key in keys)
+        configured_requires_credential(manifest_server, entry, own_key_counts=False)
+        and not any(is_usable_config_value(own_env.get(key)) for key in keys)
         and _runs_the_manifests_server(manifest_server, entry)
     )
     if not isinstance(entry.config, LocalMcpServerConfig):
@@ -2018,6 +2698,7 @@ def _configured_credential_lookup(
         auth_check=_configured_auth_check(
             manifest_server, entry.config, {env_var: "unknown"}
         ),
+        env_vars=fills or (),
     )
 
 
@@ -2035,12 +2716,17 @@ def _args_without_pin(command: str, args: Sequence[str]) -> list[str]:
     """
     unpinned = list(args)
     if command == "npx":
-        name = _run_package(unpinned)
+        from pmcp.provision_gate import npx_single_package
+
+        found = npx_single_package(unpinned)
         for index, arg in enumerate(unpinned):
-            if name is not None and arg.startswith(f"{name}@"):
+            if found is None:
+                break
+            spec, name = found
+            if arg in (spec, f"--package={spec}"):
                 # Not an alias, a URL or a path: those run something else.
-                if not re.search(r"[:/]", arg[len(name) :]):
-                    unpinned[index] = name
+                if not re.search(r"[:/]", spec[len(name) :]):
+                    unpinned[index] = arg[: len(arg) - len(spec)] + name
                 break
     elif command == "uvx" and unpinned:
         index = 1 if unpinned[0] == "--from" and len(unpinned) > 1 else 0
@@ -2060,16 +2746,20 @@ def _runs_the_manifests_server(
     the same URL, and sets nothing itself that may be a credential: no header,
     and no usable ``env`` value, that the manifest does not declare. Its name
     alone says nothing: ``linear`` may be ``npx mcp-remote ...`` with OAuth.
-    Whatever cannot be told is "no".
+    Whatever cannot be told is "no". A server with a generic variable is known
+    to read its key only from that one, so another value (``SANDBOX``) is not it.
     """
     from pmcp.manifest.loader import (
         credential_lookup_keys,
-        is_usable_credential_value,
+        generic_env_var,
+        is_usable_config_value,
     )
 
     entry = configured.config
     if isinstance(entry, RemoteMcpServerConfig):
         declared = manifest_server.headers or {}
+        if entry.other_fields:  # one of them may be its own key
+            return False
         return entry.url == manifest_server.url and all(
             declared.get(name) == value for name, value in (entry.headers or {}).items()
         )
@@ -2079,13 +2769,55 @@ def _runs_the_manifests_server(
         manifest_server.command, manifest_server.args
     ):
         return False
+    if generic_env_var(manifest_server):
+        return True
     # The manifest's own values are merged into the entry's env at load.
     known = credential_lookup_keys(manifest_server)
     return not any(
-        is_usable_credential_value(value)
+        is_usable_config_value(value)
         for key, value in (entry.env or {}).items()
         if key not in known and manifest_server.extra_env.get(key) != value
     )
+
+
+def _own_server_text(name: str, path: Path, entry: RemoteMcpServerConfig) -> str:
+    """Why an entry with the manifest's URL gets no header of the manifest, or
+    that the ``env`` beside its own header does not fill that header."""
+    if entry.headers:
+        return (
+            f"The entry '{display_safe(name)}' in {path} has \"headers\" and "
+            '"env". pmcp does not use "env" for a remote server: a ${NAME} in '
+            '"headers" gets its value from pmcp\'s environment or stores'
+        )
+    return (
+        f"The entry '{display_safe(name)}' in {path} has more than a "
+        f'"type", "url" and "headers": {", ".join(entry.other_fields)}. So it '
+        "counts as your own server, and pmcp adds no key from your store to it. "
+        'A key for a remote server belongs in "headers"; pmcp does not use its '
+        '"env" or "command"'
+    )
+
+
+def _add_manifest_headers(
+    manifest_server: "ManifestServerConfig", configured: ResolvedServerConfig
+) -> None:
+    """Give a configured remote entry that is the manifest's server the headers
+    it leaves out, as a matching local entry gets its credential.
+
+    The gate asks for the manifest's key for such an entry, so it has to be
+    sent. The variables stay unresolved here, so a missing or ``op://`` value
+    is refused, and the names are counted, as for headers the entry wrote.
+    """
+    entry = configured.config
+    if (
+        manifest_server.headers
+        and isinstance(entry, RemoteMcpServerConfig)
+        and _runs_the_manifests_server(manifest_server, configured)
+    ):
+        # A copy: the entry as its file has it is still in use.
+        run = entry.model_copy()
+        run.headers = {**manifest_server.headers, **(entry.headers or {})}
+        configured.config = run
 
 
 #: ``credential_sources`` kinds of a value that is part of the definition, not
@@ -2110,28 +2842,54 @@ def with_current_credential(
 
     Nothing else about it changes, and no config file or manifest is read: the
     same keys, in the same stores and order. A credential that is gone is taken
-    out. Raises :class:`CredentialUnavailableError` when a store cannot be read.
+    out, and the operator's overlay value it had replaced, if any, is put back.
+    A server that an agent found has one only if every key it asks for is stored.
+    Raises :class:`CredentialUnavailableError` when a store cannot be read.
     """
     lookup = config.credential_lookup
     config = config.model_copy()  # shallow: only replace its attributes
     value: str | None = None
+    if (
+        lookup is not None
+        and lookup.package is not None
+        and isinstance(config.config, LocalMcpServerConfig)
+    ):
+        from pmcp.env_store import package_key_values
+
+        values = package_key_values(lookup.package, lookup.env_vars)
+        run = config.config.model_copy()
+        others = {k: v for k, v in (run.env or {}).items() if k not in lookup.env_vars}
+        run.env = {**others, **values} or None
+        config.config = run
+        config.credential_sources = dict.fromkeys(values, "discovered")
+        config.credential_unavailable = _static_reference_failure(config)
+        return config, len(values) == len(lookup.env_vars)
     if lookup is not None:
         find = _credential_value_for(project_root)
-        value = next((found for key in lookup.keys if (found := find(key))), None)
+        for key in lookup.keys:
+            value = find(key) or None
+            if value:
+                break
         if isinstance(config.config, LocalMcpServerConfig):
-            env_var = lookup.keys[-1]
+            env_var = lookup.fills[0]
             env = {**(config.config.env or {})}
             sources = {**config.credential_sources}
+            for variable in lookup.fills[1:]:
+                if sources.get(variable, "shipped_manifest") not in _DEFINITION_KINDS:
+                    del sources[variable]
+                    env.pop(variable, None)
             if sources.get(env_var, "shipped_manifest") not in _DEFINITION_KINDS:
                 del sources[env_var]
                 env.pop(env_var, None)
+                fallback = config.credential_fallback
+                if fallback is not None:
+                    env[env_var] = fallback.value.get_secret_value()
+                    if config.resolve_secret_refs:
+                        sources[env_var] = fallback.source
             if value:
-                env[env_var] = str(value)
-                sources[env_var] = (
-                    "discovered"
-                    if lookup.discovered
-                    else getattr(value, "source", "unknown")
-                )
+                for variable in lookup.fills:
+                    env[variable] = str(value)
+                    sources[variable] = getattr(value, "source", "unknown")
             run = config.config.model_copy()
             run.env = env or None
             config.config = run
@@ -2213,6 +2971,14 @@ def _configured_credential_sources(
     return sources
 
 
+def _key_argument(
+    server: "ManifestServerConfig | None", args: Sequence[str]
+) -> str | None:
+    from pmcp.manifest.loader import key_argument
+
+    return key_argument(server, args)
+
+
 def _static_reference_failure(config: ResolvedServerConfig) -> str | None:
     from pmcp.secret_refs import static_failure
 
@@ -2252,32 +3018,199 @@ def _local_env(config: ResolvedServerConfig) -> dict[str, str] | None:
     return None
 
 
-def _eager_requires_credential(
-    manifest_server: "ManifestServerConfig", config: ResolvedServerConfig
+def configured_requires_credential(
+    manifest_server: "ManifestServerConfig",
+    config: ResolvedServerConfig,
+    *,
+    own_key_counts: bool = True,
 ) -> bool:
-    """Whether *manifest_server* still needs a credential to start eagerly.
+    """Whether *config* must have *manifest_server*'s credential to start.
+
+    The one answer for the start of an entry, eager or on request, and for
+    what health and ``pmcp secrets check`` report as needed.
 
     Local import avoids a circular import: ``pmcp.manifest`` (via its
     ``__init__.py``) transitively imports ``pmcp.env_store``, which imports
     ``find_project_root`` from this module.
 
-    A *configured* entry that is itself remote never relaxes, regardless of
-    the manifest's own transport: extra_env is carried to a spawned local
-    subprocess's env, and a remote connection has no such subprocess. Without
-    this, ``_local_env`` returns ``None`` for a remote ``config``, falling
-    back to the manifest's own (possibly usable) ``extra_env`` and relaxing a
-    credential that can never actually reach the remote connection
-    (Consiliency/pmcp#114 board review finding 1, remote-configured-duplicate
-    variant — the same class as ``credential_requirement``'s own
-    manifest-``url`` clause, but keyed on the CONFIGURED entry's transport,
-    which the predicate cannot see).
-    """
-    from pmcp.manifest.loader import requires_credential
+    A *configured* entry that is itself remote never relaxes: extra_env is
+    carried to a spawned local subprocess's env, and a remote connection has no
+    such subprocess (Consiliency/pmcp#114 board review finding 1,
+    remote-configured-duplicate variant). It needs the key only if it is the
+    manifest's server. One with another URL, or with a header of its own, only
+    shares the name: the variables in its own headers are what it needs, and
+    those are checked separately.
 
+    For a server with a generic variable, a key that the entry or the operator's
+    overlay gives is one: nothing is looked up then, and none is missing.
+    ``own_key_counts``: ``False`` asks before the lookup is known.
+    """
+    from pmcp.manifest.loader import (
+        generic_env_var,
+        is_usable_config_value,
+        requires_credential,
+    )
+
+    generic = generic_env_var(manifest_server)
+    if (
+        own_key_counts
+        and generic
+        and config.credential_lookup is None
+        and is_usable_config_value((_local_env(config) or {}).get(generic))
+    ):
+        return False
     if isinstance(config.config, RemoteMcpServerConfig):
-        return bool(getattr(manifest_server, "requires_api_key", False))
+        return bool(
+            getattr(manifest_server, "requires_api_key", False)
+        ) and _runs_the_manifests_server(manifest_server, config)
 
     return requires_credential(manifest_server, child_env=_local_env(config))
+
+
+def own_key(
+    manifest_server: "ManifestServerConfig", config: ResolvedServerConfig
+) -> str | None:
+    """What a local entry, or the operator's overlay, itself sets for the variable
+    the server reads at run time. It wins over every store. A value under the
+    storage name only is none: the server never reads that one."""
+    from pmcp.manifest.loader import is_usable_config_value
+
+    env_var = manifest_server.env_var or ""
+    value = (_local_env(config) or {}).get(env_var)
+    # A value without a source, or with one of these, was not looked up.
+    source = config.credential_sources.get(env_var, "shipped_manifest")
+    if is_usable_config_value(value) and source in _DEFINITION_KINDS:
+        return value
+    return None
+
+
+def is_unresolved_reference(config: ResolvedServerConfig, value: str) -> bool:
+    """An ``op://`` text in an entry that has not asked pmcp to resolve it: the
+    child gets it as it is."""
+    from pmcp.secret_refs import is_reference_shaped
+
+    return is_reference_shaped(value) and not config.resolve_secret_refs
+
+
+def may_need_stored_key(
+    manifest_server: "ManifestServerConfig",
+    config: ResolvedServerConfig,
+    *,
+    auto_started: bool,
+) -> bool:
+    """Can a local entry need the key of the manifest's server of its name from
+    pmcp's stores? For ``pmcp secrets check``.
+
+    "Yes" unless it is certain: a key reported as needed is a nuisance, one left
+    out is a server that fails. It is certain when the entry sets the key itself,
+    and for a plain ``mcp-remote``, which signs in by OAuth. Launch still skips
+    an auto-started one of those without the key, so for that one it is "yes".
+    """
+    if config.credential_unavailable is not None:
+        return True
+    value = own_key(manifest_server, config)
+    if value is not None and not is_unresolved_reference(config, value):
+        return False
+    return auto_started or not _is_plain_mcp_remote(manifest_server, config)
+
+
+def _is_plain_mcp_remote(
+    manifest_server: "ManifestServerConfig", config: ResolvedServerConfig
+) -> bool:
+    """Does the entry run ``mcp-remote`` with no sign of a key: no header, and
+    the key's name neither in its arguments nor in its ``env``?"""
+    from pmcp.manifest.loader import credential_lookup_keys
+
+    run = config.config
+    if not isinstance(run, LocalMcpServerConfig):
+        return False
+    own_env = [
+        name
+        for name in run.env or {}
+        if config.credential_sources.get(name, "shipped_manifest") in _DEFINITION_KINDS
+    ]
+    own_env += config.withheld_env  # named there, but with text that is no key
+    package = _run_package(run.args) if run.command == "npx" else run.command
+    return package == "mcp-remote" and not any(
+        name in text
+        for name in ("--header", *credential_lookup_keys(manifest_server))
+        for text in (*run.args, *own_env)
+    )
+
+
+def manifest_headers_in_use(
+    server: "ManifestServerConfig",
+    configured: ResolvedServerConfig | None,
+    *,
+    auto_started: Collection[str],
+    provisioned: Collection[str],
+    legacy_auto_start: bool = False,
+) -> bool:
+    """Does the operator use this manifest entry, so that the variables in its
+    ``headers`` are needed?
+
+    As :func:`resolve_startup_configs` starts servers. Every manifest entry is
+    registered for a first use, so being in the manifest says nothing. One is
+    used when it is auto-started or was provisioned. A configured entry of the
+    same name replaces the manifest's and sends its own headers: the manifest's
+    key counts only where the gateway refuses to start that entry without it.
+    A name that ``disableAutoStart`` holds is not in ``auto_started``, and has
+    no ``legacy_auto_start``.
+
+    Only for the entries pmcp ships. One from an overlay is there because
+    somebody added it for this machine or project, so it always counts.
+    """
+    if server.entry_origin != "shipped_manifest":
+        return True
+    if configured is not None:
+        if not isinstance(configured.config, RemoteMcpServerConfig):
+            return False
+        lookup = configured.credential_lookup
+        return lookup is not None and lookup.required
+    return (
+        server.name in auto_started
+        or server.name in provisioned
+        or (legacy_auto_start and bool(server.auto_start))
+    )
+
+
+def manifest_servers_in_use(
+    servers: Iterable["ManifestServerConfig"],
+    configs: Iterable[ResolvedServerConfig],
+    *,
+    project_root: Path | None = None,
+    custom_config_path: Path | None = None,
+) -> set[str]:
+    """The names of the ``servers`` with ``headers`` that the operator uses
+    (:func:`manifest_headers_in_use`), as the config files, the ``configs``
+    loaded from them and the provisioned registry say now."""
+    # The first of a name wins, as at startup.
+    configured: dict[str, ResolvedServerConfig] = {}
+    for config in configs:
+        configured.setdefault(config.name, config)
+    disabled = load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    auto_started = (
+        load_enabled_auto_start(
+            project_root=project_root, custom_config_path=custom_config_path
+        )
+        - disabled
+    )
+    provisioned = load_provisioned_registry()
+    legacy_auto_start = is_legacy_manifest_auto_start_enabled()
+    return {
+        server.name
+        for server in servers
+        if getattr(server, "headers", None)
+        and manifest_headers_in_use(
+            server,
+            configured.get(server.name),
+            auto_started=auto_started,
+            provisioned=provisioned,
+            legacy_auto_start=legacy_auto_start and server.name not in disabled,
+        )
+    }
 
 
 def resolve_startup_configs(
@@ -2292,8 +3225,17 @@ def resolve_startup_configs(
     is_auth_available: Callable[[str], bool] = lambda _env_var: True,
     legacy_manifest_auto_start: bool = False,
     project_root: Path | None = None,
+    package_refusal: Callable[["ManifestServerConfig"], str | None] = lambda _s: None,
+    running: Collection[str] = (),
 ) -> StartupResolution:
-    """Classify already-loaded server definitions into lazy/eager startup groups."""
+    """Classify already-loaded server definitions into lazy/eager startup groups.
+
+    ``package_refusal`` gives the remedy for a manifest entry whose package may
+    not start, else ``None``. It is asked for an entry that would start now and
+    for one that is ``running``; a lazy one is judged when it starts. An entry
+    that is refused is skipped, so a refresh stops it. One that is only waiting
+    for the user's permission (`ServerOff`) is skipped and lazy.
+    """
     manifest_by_name = _coerce_manifest_servers(manifest_servers)
     enabled = set(enabled_auto_start)
     disabled = set(disabled_auto_start)
@@ -2310,6 +3252,9 @@ def resolve_startup_configs(
     from pmcp.env_store import begin_store_read_cycle
 
     begin_store_read_cycle()
+    from pmcp.manifest.loader import credential_name
+    from pmcp.provision_gate import ServerOff
+
     remote_header_env_lookup = build_remote_header_env_lookup(project_root)
 
     from pmcp.env_store import first_party_skills_switch_on
@@ -2365,24 +3310,33 @@ def resolve_startup_configs(
             )
             classified_names.add(config.name)
 
-        if config.credential_unavailable is not None:
+        if config.credential_unavailable is not None and (
+            eager
+            or source == "configured"
+            or config.credential_unavailable != URL_NOT_SET
+        ):  # a catalog server without an address that nobody asked for stays lazy
             skip_unavailable(
                 config.credential_unavailable,
-                manifest_server.env_var if manifest_server else None,
+                # No key helps an entry that has to be edited.
+                credential_name(manifest_server)
+                if manifest_server
+                and config.credential_unavailable not in HELD_NAME_REASONS
+                else None,
             )
             return
 
         if (
             eager
             and manifest_server
-            and _eager_requires_credential(manifest_server, config)
+            and configured_requires_credential(manifest_server, config)
         ):
             from pmcp.manifest.loader import (
+                child_credential_names,
                 credential_lookup_keys,
-                is_usable_credential_value,
+                is_usable_config_value,
             )
 
-            env_var = manifest_server.env_var
+            env_var = credential_name(manifest_server)
             # Auth is available if the credential is present under any of the
             # server's lookup keys (namespaced storage key or legacy env_var);
             # checking only the runtime env_var would skip a namespaced-only
@@ -2408,8 +3362,15 @@ def resolve_startup_configs(
             if source == "configured":
                 own_env = _local_env(config) or {}
                 auth_available = any(
-                    is_usable_credential_value(own_env.get(key)) for key in lookup_keys
+                    is_usable_config_value(own_env.get(key))
+                    for key in child_credential_names(manifest_server)
                 )
+            own = config.credential_lookup
+            if own is not None and own.package is not None:
+                stored = _local_env(config) or {}
+                missing = [name for name in own.env_vars if name not in stored]
+                auth_available = not missing
+                env_var = next(iter(missing), env_var)
             # Stops at the first typed answer: a predicate that raises
             # CredentialUnavailableError (an unreadable user store) is
             # contained to this entry, and the legacy key after it is never
@@ -2501,6 +3462,36 @@ def resolve_startup_configs(
         source: Literal["manifest", "provisioned"] = (
             "provisioned" if name in provisioned else "manifest"
         )
+        # Before the credential lookup, as at gateway.provision: a refused
+        # package is reported as refused, whatever state its key is in.
+        off: StartupSkip | None = None
+        if (eager or name in running) and is_server_allowed(name):
+            try:
+                refusal = package_refusal(server)
+            except Exception as exc:
+                logger.warning(f"Startup: package check failed: {type(exc).__name__}")
+                refusal = "The package check failed, so the server was refused."
+            if isinstance(refusal, ServerOff):
+                eager = False
+                off = StartupSkip(
+                    name=name,
+                    reason=StartupSkipReason.NOT_ALLOWED,
+                    source=source,
+                    remedy=refusal,
+                    remedy_loggable=True,  # only pmcp's own entries are marked
+                )
+            elif refusal is not None:
+                skipped.append(
+                    StartupSkip(
+                        name=name,
+                        reason=StartupSkipReason.POLICY_DENIED,
+                        source=source,
+                        remedy=refusal,
+                        remedy_loggable=server.entry_origin == "shipped_manifest",
+                    )
+                )
+                classified_names.add(name)
+                continue
         # One manifest entry must never abort startup or gateway.refresh for
         # every server (Consiliency/pmcp#342). The loader already skips an
         # overlay entry this conversion would reject; this is the second line.
@@ -2518,7 +3509,7 @@ def resolve_startup_configs(
                         name=name,
                         reason=StartupSkipReason.CREDENTIAL_UNAVAILABLE,
                         source=source,
-                        env_var=server.env_var,
+                        env_var=credential_name(server),
                         credential_reason=exc.reason,
                     )
                 )
@@ -2538,6 +3529,11 @@ def resolve_startup_configs(
                 f"Startup: skipping an unusable manifest entry "
                 f"({_server_label(name)}): {type(exc).__name__}"
             )
+        if off is not None:
+            # Last, so that no key problem hides it. What it is stays known.
+            if skipped and skipped[-1].name == name:
+                off = replace(off, credential_reason=skipped[-1].credential_reason)
+            skipped.append(off)
 
     known_names = configured_names | set(manifest_by_name)
     for name in sorted(enabled - known_names):

@@ -14,7 +14,8 @@ import asyncio
 import contextlib
 import contextvars
 import os
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,7 +31,8 @@ from pmcp.child_output import (
 )
 from pmcp.env_store import child_process_env
 from pmcp.manifest.loader import (
-    credential_lookup_keys,
+    child_credential_names,
+    key_argument,
     load_manifest,
     Manifest,
     ServerConfig,
@@ -47,6 +49,9 @@ from pmcp.types import (
     GeneratedServerDescriptions,
     PrebuiltToolInfo,
 )
+
+if TYPE_CHECKING:
+    from pmcp.policy.policy import PolicyManager
 
 logger = logging.getLogger(__name__)
 
@@ -332,7 +337,7 @@ def _identity_env_overlay(server_config: ServerConfig) -> dict[str, str]:
         for key, value in dict(server_config.extra_env).items()
         if isinstance(key, str)
     }
-    for key in credential_lookup_keys(server_config):
+    for key in child_credential_names(server_config):
         if isinstance(key, str):
             overlay.setdefault(key, "")
     return overlay
@@ -401,6 +406,11 @@ async def refresh_server(
                 f"Server {server_name} is up to date (v{existing_cache.version})"
             )
             return existing_cache
+
+    if key := key_argument(server_config, server_config.args):
+        # A refresh gives a server no key, and this one starts only with it.
+        logger.info(f"Not refreshing {server_name}: it is started with {key}")
+        return None
 
     logger.info(f"Refreshing descriptions for {server_name}...")
 
@@ -530,20 +540,46 @@ async def _generate_capability_summary(
     return f"• {server_name.title()} ({len(tools)} tools): {cap_str}"
 
 
+def refused_targets(
+    manifest: Manifest, names: Iterable[str], policy: PolicyManager
+) -> dict[str, str]:
+    """The servers of *names* a refresh may not start, each with the reason.
+
+    A refresh starts the manifest's server, so it asks what any other start of
+    it asks: the server lists, then the package gate.
+    """
+    from pmcp.provision_gate import manifest_refusal
+
+    refused: dict[str, str] = {}
+    for name in names:
+        server = manifest.get_server(name)
+        if not policy.is_server_allowed(name):
+            refused[name] = "The server is blocked by the servers list in the policy."
+        elif server is not None:
+            refusal = manifest_refusal(server, policy)
+            if refusal is not None:
+                refused[name] = refusal
+    return refused
+
+
 async def refresh_all(
     manifest: Manifest | None = None,
     cache_path: Path | None = None,
     force: bool = False,
     servers: list[str] | None = None,
+    policy: PolicyManager | None = None,
 ) -> DescriptionsCache:
     """
     Refresh descriptions for all or selected servers.
+
+    A server the policy refuses is not started; what is cached for it is kept.
 
     Args:
         manifest: Manifest to use (loads default if None)
         cache_path: Path to cache file
         force: Force regeneration even if not stale
         servers: List of server names to refresh (all if None)
+        policy: The policy to obey (the discovered one if None)
 
     Returns:
         Updated descriptions cache
@@ -556,7 +592,19 @@ async def refresh_all(
     existing_servers = existing_cache.servers if existing_cache else {}
 
     # Determine which servers to refresh
-    target_servers = servers or list(manifest.servers.keys())
+    target_servers = list(manifest.servers) if servers is None else servers
+    if policy is None:
+        from pmcp.policy.policy import PolicyManager
+
+        policy = PolicyManager()
+    refused = refused_targets(manifest, target_servers, policy)
+    if refused:
+        logger.info(
+            f"Not refreshing {len(refused)} servers that are off or refused by policy"
+        )
+        target_servers = [name for name in target_servers if name not in refused]
+
+    known = [name for name in target_servers if name in manifest.servers]
 
     # Refresh each server with bounded concurrency
     new_servers: dict[str, GeneratedServerDescriptions] = {}
@@ -633,8 +681,10 @@ async def refresh_all(
         servers=new_servers,
     )
 
-    # Save cache
-    save_descriptions_cache(cache, cache_path)
+    # Save cache. Not when there was nothing to describe and no cache: an empty
+    # one would end the gateway's first-launch caching.
+    if known or existing_cache is not None:
+        save_descriptions_cache(cache, cache_path)
 
     return cache
 
@@ -642,9 +692,11 @@ async def refresh_all(
 async def check_staleness(
     manifest: Manifest | None = None,
     cache_path: Path | None = None,
+    server: str | None = None,
 ) -> dict[str, tuple[str, str]]:
     """
-    Check which servers have newer versions available.
+    Check which servers have newer versions available: the cached ones, or only
+    the one named ``server``.
 
     Returns:
         Dict of server_name -> (cached_version, latest_version) for stale servers
@@ -660,6 +712,8 @@ async def check_staleness(
     stale_servers: dict[str, tuple[str, str]] = {}
 
     for name, desc in existing_cache.servers.items():
+        if server is not None and name != server:
+            continue
         server_config = manifest.get_server(name)
         if not server_config:
             continue

@@ -1,5 +1,9 @@
 # Detailed plan: cache the parsed manifest, and parse pmcp's own manifest with libyaml (P-01; Consiliency/pmcp#233)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#339).
+> P-02 landed separately in Consiliency/pmcp#618. Consiliency/pmcp#233 stays open
+> for optional follow-ups. Unticked boxes below were never updated.
+
 > **Revision 3** (2026-10-03): board round 2 on `d304c93` (Consiliency/pmcp#331). Codex raised
 > two blocking defects; claude agreed with the plan, and gemini found nothing blocking.
 > **B1**: round 2's deep-alias tests assumed a pickle limit that only 3.10/3.11 have, and they

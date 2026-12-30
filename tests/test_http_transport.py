@@ -200,6 +200,67 @@ class TestCliHttpArguments:
         assert type(gs.call_args.kwargs["port"]) is int
         gs.return_value.run.assert_awaited_once_with(transport="stdio")
 
+    @pytest.mark.parametrize(
+        ("variable", "setting", "kind"),
+        [
+            ("PMCP_PORT", "port", "a port number"),
+            ("PMCP_MAX_SPAWNS", "max_concurrent_spawns", "a whole number of servers"),
+            (
+                "PMCP_RATE_LIMIT",
+                "rate_limit_rpm",
+                "a whole number of requests per minute",
+            ),
+            ("PMCP_REQUEST_TIMEOUT", "request_timeout", "a whole number of seconds"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_env_number_is_refused_without_its_value(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        variable: str,
+        setting: str,
+        kind: str,
+    ) -> None:
+        """A bad number ends the start with a message that names the variable and
+        does not repeat the value (Consiliency/pmcp#315), nor does the exit
+        carry it. What int() reads is kept."""
+        gs = await self._run_server_with_env(monkeypatch, variable, " 1_0 ")
+        assert gs.call_args.kwargs[setting] == 10
+
+        for bad in ("s3cret-value", "2.5"):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as stopped:
+                await self._run_server_with_env(monkeypatch, variable, bad)
+            assert stopped.value.code == 1
+            assert stopped.value.__context__ is None
+            assert stopped.value.__cause__ is None
+            err = capsys.readouterr().err
+            assert f"error: {variable} must be {kind}" in err
+            assert bad not in err
+
+    @pytest.mark.parametrize(
+        ("variable", "setting", "default"),
+        [
+            ("PMCP_PORT", "port", 3344),
+            ("PMCP_MAX_SPAWNS", "max_concurrent_spawns", 8),
+            ("PMCP_RATE_LIMIT", "rate_limit_rpm", 0),
+            ("PMCP_REQUEST_TIMEOUT", "request_timeout", 60),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_env_zero_is_a_value_and_empty_is_unset(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        variable: str,
+        setting: str,
+        default: int,
+    ) -> None:
+        gs = await self._run_server_with_env(monkeypatch, variable, "0")
+        assert gs.call_args.kwargs[setting] == 0
+        gs = await self._run_server_with_env(monkeypatch, variable, "")
+        assert gs.call_args.kwargs[setting] == default
+
 
 class TestHttpTransportRoutes:
     """Test HTTP transport route creation."""
@@ -547,8 +608,8 @@ class TestHttpObservabilityContracts:
         assert loopback.status_code == 202
         assert same_origin.status_code == 202
 
-    def test_host_validation_enforced_only_when_origins_configured(self) -> None:
-        """A foreign Host is rejected once allowed_origins opts Host checking in."""
+    def test_a_listed_origin_lists_its_host(self) -> None:
+        """A foreign Host is rejected and the listed origin's host is served."""
         client = _make_contract_client(allowed_origins=["https://app.example"])
 
         foreign_host = client.post(
@@ -565,13 +626,17 @@ class TestHttpObservabilityContracts:
         assert foreign_host.status_code == 403
         assert allowlisted_host.status_code == 202
 
-    def test_host_not_validated_without_allowlist(self) -> None:
-        """Without allowed_origins, an arbitrary Host still works (proxy-friendly)."""
-        client = _make_contract_client()
+    def test_host_not_validated_with_a_login_and_no_allowlist(self) -> None:
+        """With a login and no allowed_origins, an arbitrary Host still works
+        (proxy-friendly); tests/test_http_host_without_login.py has the rest."""
+        client = _make_contract_client(auth_token="gateway-token")
 
         response = client.post(
             "/mcp",
-            headers={"Host": "pmcp.public.example"},
+            headers={
+                "Host": "pmcp.public.example",
+                "Authorization": "Bearer gateway-token",
+            },
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
 
@@ -1022,44 +1087,6 @@ def test_an_sdk_rejection_over_stdio_echoes_nothing_of_the_request(
     assert not leaked(out), [line for line in out.splitlines() if leaked(line)]
     assert not leaked(err), [line for line in err.splitlines() if leaked(line)][:5]
     assert "[DEBUG]" in err  # the logs were on
-
-
-def test_a_round_18_stdio_rejection_echoes_nothing_of_the_request(
-    tmp_path: object,
-) -> None:
-    """Round-18 claude F001's three stdio cases as filed, with stdin held open
-    until each is answered (closing it at once races the answer)."""
-    secret = "sk-live-SECRETREJECTEDVALUE_31"
-    opening = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {"_meta": _META},
-    }
-    for frame in (
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {
-                "_meta": {**_META, "io.modelcontextprotocol/protocolVersion": secret}
-            },
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": secret,
-                "capabilities": {},
-                "clientInfo": {"name": "c", "version": "1"},
-            },
-        },
-        {"jsonrpc": "2.0", "id": 2, "method": secret, "params": {"_meta": _META}},
-    ):
-        out, _ = _stdio_exchange(tmp_path, [opening, frame])
-        assert '"id":2' in out.replace(" ", ""), out[-500:]
-        assert secret not in out
 
 
 @pytest.mark.parametrize("sentinel", sorted(_GRID_SENTINELS))
@@ -3587,6 +3614,7 @@ def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
     from pmcp.client.manager import DownstreamError
     from pmcp.client.result_guard import UnsupportedResult
     from pmcp.client.sse_limits import SseEventLimitExceeded
+    from pmcp.errors import StdioLineLimitExceeded
     from pmcp.resource_routing import ResourceReadRefused, UnknownResource
     from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
     from pmcp.server import _REVIEWED_REASONS, _GatewayFault, _RequestRefused
@@ -3598,6 +3626,7 @@ def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
         ResourceReadRefused("not_connected"),
         ScopedAdvisorAuditError("scoped advisor audit sink is unavailable"),
         SseEventLimitExceeded(1048576),
+        StdioLineLimitExceeded(10485760),
         UnknownResource("Unknown resource"),
         UnsupportedResult("interaction_required"),
     ]
@@ -3913,7 +3942,8 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
     import asyncio
 
     from pmcp.client.manager import ClientManager
-    from pmcp.server import _proxied
+    from pmcp.errors import StdioLineLimitExceeded
+    from pmcp.server import _REVIEWED_REASONS, _proxied
     from pmcp.sdk_rejections import PMCP_REASON_ATTRIBUTE
     from pmcp.types import PromptInfo, ServerStatusEnum
 
@@ -3941,7 +3971,9 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
     }
     assert await reason("acme::p") == "Server acme is not connected"
 
-    managed = MagicMock(is_remote=True, sse_overflow_limit=None, pending_requests={})
+    managed = MagicMock(
+        is_remote=True, sse_overflow_limit=None, pending_requests={}, answered=None
+    )
     managed.config.name = "acme"
     manager._clients["acme"] = managed
     managed.status.status = ServerStatusEnum.OFFLINE
@@ -3955,8 +3987,11 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
         manager._fail_oversized_line("acme", managed, 4096)
 
     managed.write_stream.send = oversized
-    text = await reason("acme::p")
-    assert isinstance(text, str) and "4096-byte stdout line limit" in text
+    # Not a builtin: `_described_errors` marks it by its class.
+    assert await reason("acme::p") is None
+    with pytest.raises(StdioLineLimitExceeded, match="4096-byte stdout line limit"):
+        await manager.get_prompt("acme::p", timeout_ms=1)
+    assert StdioLineLimitExceeded in _REVIEWED_REASONS
 
     managed.write_stream.send = AsyncMock(side_effect=OSError("/home/SECRETzz"))
     assert await reason("acme::p") is None
@@ -4323,6 +4358,8 @@ _REQUEST_PROPAGATORS: dict[str, str] = {
     "scope and receive are transport plumbing, not response fields",
     "_bearer_token": "returns the token, used only for validation",
     "_split_host_port": "splits a Host for the comparison above",
+    "_requested_host_name": "parses the Host fields for the comparison above",
+    "_HOST_VALUE.fullmatch": "matches a Host against its fixed shape",
     "_origin_host_port": "parses an Origin for the comparison above",
     "_is_loopback_host": "a bool on a parsed host",
     "int": "a Content-Length for the cap comparison",

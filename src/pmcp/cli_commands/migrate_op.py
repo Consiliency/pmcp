@@ -27,6 +27,8 @@ from pmcp.config.loader import (
     config_source_unusable,
     load_config_sources,
     load_configs,
+    manifest_servers_in_use,
+    provisioned_registry_usable,
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.env_store import (
@@ -142,12 +144,16 @@ def _any_refused(mappings: Iterable[_Mapping]) -> bool:
     return any(mapping.result == "refused" for mapping in mappings)
 
 
-def _refused_names(mappings: Iterable[_Mapping]) -> _Refused:
-    """The one refusal of a run whose mappings carry their own reasons."""
+def _refused_names(
+    mappings: Iterable[_Mapping], gateway_url: str | None = None
+) -> _Refused:
+    """The one refusal of a run whose mappings carry their own reasons, and
+    the gateway whose report gave them, if one did."""
     refused = [m for m in mappings if m.result == "refused"]
     reason = refused[0].reason or "refused"
     listed = "; ".join(f"{m.name}: {m.reason}" for m in refused)
-    return _Refused(reason, f"refused: {listed}; nothing was written")
+    asked = "" if gateway_url is None else f" (gateway asked: {gateway_url})"
+    return _Refused(reason, f"refused: {listed}{asked}; nothing was written")
 
 
 def _check_names(mappings: list[_Mapping]) -> None:
@@ -168,11 +174,16 @@ def _check_names(mappings: list[_Mapping]) -> None:
             _refuse(mapping, cs.REFERENCE_UNSUPPORTED)
 
 
-async def _check_gateway(mappings: list[_Mapping]) -> None:
+async def _check_gateway(
+    mappings: list[_Mapping], out: dict[str, object]
+) -> str | None:
     """The gate of ``pmcp secrets set NAME op://...``, for every name, and the
-    names the running gateway's remote servers use in headers."""
+    names the running gateway's remote servers use in headers. The URL asked:
+    returned, and reported as ``gateway_url`` (Consiliency/pmcp#501)."""
     from pmcp.cli_commands import secrets as secrets_command
 
+    url = secrets_command.queried_gateway_url()
+    out["gateway_url"] = url
     try:
         # The whole answer, not each of its reads: a gateway that trickles
         # one cannot hold this command -- or the writer lock -- longer.
@@ -182,10 +193,10 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
     except asyncio.TimeoutError:
         raise _Refused(
             "gateway_unreachable",
-            "the serving gateway did not answer /health in time; nothing was written",
+            f"the gateway asked at {url} did not answer in time; nothing was written",
         ) from None
     for mapping in mappings:
-        refusal = secrets_command.gateway_reference_refusal(health, mapping.name)
+        refusal = secrets_command.gateway_reference_refusal(health, mapping.name, url)
         if refusal is None:
             continue
         reason, message = refusal
@@ -196,14 +207,16 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
     if remote is None:
         raise _Refused(
             "gateway_names_hidden",
-            "the serving gateway does not list the names its remote servers use "
+            f"the gateway asked at {url} does not list the names its remote servers use "
             "in headers (a config or manifest file it could not read, an older "
-            "pmcp, or its /health hides names while HTTP auth is on); nothing was "
-            "written",
+            "pmcp, or its /health hides names: while HTTP auth is on, or when "
+            "PMCP_GATEWAY_URL names an address that a gateway without a login does "
+            "not serve); nothing was written",
         )
     for mapping in mappings:
         if mapping.name in remote:
             _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
+    return url
 
 
 def _gateway_remote_names(health: object) -> set[str] | None:
@@ -242,18 +255,33 @@ def _config_unreadable() -> _Refused:
     )
 
 
+def _provisioned_unreadable() -> _Refused:
+    return _Refused(
+        "provisioned_unreadable",
+        "the list of provisioned servers (~/.config/pmcp/provisioned.json) cannot "
+        "be read or is not valid, so pmcp cannot tell which names remote servers "
+        "use; nothing was written",
+    )
+
+
 def _remote_header_names(
     project: Path | None, custom: Path | None, manifest: Manifest
-) -> set[str]:
-    """Every ``${NAME}`` a remote server's headers use, in every config
-    source and in the manifest. Names only.
+) -> tuple[set[str], dict[str, set[str]], set[str]]:
+    """Every ``${NAME}`` the headers of a remote server in use hold, in every
+    config source and in the manifest; by server, those of the catalog entries
+    nobody uses; and which of these a config entry that cannot be started keeps
+    from starting (``HELD_NAME_REASONS``). Names only.
 
-    A source that exists and cannot be read refuses the run: what its remote
-    servers use is unknown. (A project file that is not approved is not
-    served, and not read.)
+    An unused entry refuses nothing: pmcp ships many, and one of them may share
+    its key with a local server. Started later, it fails with
+    ``remote_reference_unsupported`` and sends nothing, so the run names it.
+
+    A source that exists and cannot be read refuses the run, and so does the
+    list of provisioned servers: what the remote servers use is unknown. (A
+    project file that is not approved is not served, and not read.)
     """
     names: set[str] = set()
-    entries: list[object] = list(manifest.servers.values())
+    entries: list[object] = []
     try:
         for source in load_config_sources(
             project_root=project, custom_config_path=custom
@@ -264,15 +292,28 @@ def _remote_header_names(
                 entries.extend((source.config.mcpServers or {}).values())
         # Also the configs as the gateway merges them; and this load records
         # the operator's own ``op_path`` (plan 3.4).
-        entries.extend(
-            config.config
-            for config in load_configs(project_root=project, custom_config_path=custom)
+        configs = load_configs(project_root=project, custom_config_path=custom)
+        entries.extend(config.config for config in configs)
+        if not provisioned_registry_usable():
+            raise _provisioned_unreadable()
+        in_use = manifest_servers_in_use(
+            manifest.servers.values(),
+            configs,
+            project_root=project,
+            custom_config_path=custom,
         )
     except OSError:
         raise _config_unreadable() from None
+    unused: dict[str, set[str]] = {}
+    for server in manifest.servers.values():
+        if server.name in in_use:
+            entries.append(server)
+        elif found := collect_remote_header_env_vars(_headers(server)):
+            unused[server.name] = set(found)
     for entry in entries:
         names.update(collect_remote_header_env_vars(_headers(entry)))
-    return names
+    held = {c.name for c in configs if c.credential_unavailable in cs.HELD_NAME_REASONS}
+    return names, unused, held
 
 
 def _manifest(project: Path | None) -> Manifest:
@@ -327,8 +368,16 @@ def _check_store(
     return current
 
 
-def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -> None:
-    """Advice, names only: a second key for the same credential, name-based
+def _notes(
+    mappings: list[_Mapping],
+    project: Path | None,
+    manifest: Manifest,
+    unused: Mapping[str, set[str]],
+    held: set[str],
+) -> None:
+    """Advice, names only: catalog servers that nobody uses, or that a config
+    entry (``held``) keeps from starting, and that could not
+    use the key as a reference; a second key for the same credential, name-based
     references. A tenant store too large to read may hold the second key too,
     so each one is named."""
     tenants: TenantStoreNames | None = None
@@ -336,6 +385,24 @@ def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -
         if not reference_is_id_based(mapping.reference):
             mapping.notes.append(
                 "name_based_reference: an id-based reference costs fewer 1Password reads"
+            )
+        senders = {server for server, names in unused.items() if mapping.name in names}
+        cannot_use = sorted(senders - held)
+        if blocked := sorted(senders & held):
+            mapping.notes.append(
+                f"blocked_catalog_servers: {', '.join(blocked)}: your MCP config has "
+                "an entry of this name that cannot be started, and nothing else starts "
+                "in its place. "
+                "If you remove the entry to use the hosted server, that server "
+                f"cannot use {mapping.name} once it is a reference; store the plain "
+                "value again first"
+            )
+        if cannot_use:
+            mapping.notes.append(
+                f"unused_catalog_servers: {', '.join(cannot_use)}: not in use, and "
+                f"cannot use {mapping.name} once it is a reference, because pmcp "
+                "does not resolve one in a remote server's header; to use one "
+                "later, store the plain value again"
             )
         for server in manifest.servers.values():
             keys = credential_lookup_keys(server)
@@ -413,10 +480,10 @@ async def _write(
     store's identity, backup, atomic replace."""
     async with store_write_lock_async(snapshot.path) as lock:
         # One bounded request (5 s), shorter than any writer's wait.
-        await _check_gateway(mappings)
+        url = await _check_gateway(mappings, outcome)
         _check_home_dotenv(mappings)
         if _any_refused(mappings):
-            raise _refused_names(mappings)
+            raise _refused_names(mappings, url)
         require_unchanged(snapshot)
         outcome["backup"] = backup_user_store(snapshot, held=lock)
         rewrite_user_store(snapshot, data, held=lock)
@@ -493,9 +560,9 @@ async def _migrate(
     if _any_refused(mappings):
         raise _refused_names(mappings)
 
-    await _check_gateway(mappings)
+    url = await _check_gateway(mappings, out)
     if _any_refused(mappings):
-        raise _refused_names(mappings)
+        raise _refused_names(mappings, url)
     try:
         secret_refs.read_service_account_token()
     except CredentialUnavailableError as exc:
@@ -510,7 +577,7 @@ async def _migrate(
         raise _refused_names(mappings)
 
     manifest = _manifest(project)
-    remote = _remote_header_names(project, custom, manifest)
+    remote, unused, held = _remote_header_names(project, custom, manifest)
     for mapping in mappings:
         if mapping.name in remote:
             _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
@@ -538,7 +605,7 @@ async def _migrate(
         raise _Refused(
             exc.reason, "the user store cannot be rewritten byte for byte"
         ) from None
-    _notes(mappings, project, manifest)
+    _notes(mappings, project, manifest, unused, held)
 
     await _compare(mappings, current, accepted)
     bad = [m for m in mappings if m.result in ("failed", "mismatch")]

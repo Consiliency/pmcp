@@ -37,9 +37,12 @@ import socket
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pmcp.waits import bounded_wait
+
+if TYPE_CHECKING:
+    from pmcp.types import ResolvedServerConfig
 
 #: An ``auth_check`` declared anywhere but pmcp's shipped manifest.
 AUTH_CHECK_NOT_ALLOWED_HERE = "auth_check_not_allowed_here"
@@ -108,11 +111,14 @@ class SpawnEvidence:
 
     ``values``: for every variable a shipped check names, the value in that
     child's environment, ``None`` when it was not there. A variable that is
-    not listed is unknown. Held in memory until the handoff, never rendered.
+    not listed is unknown. ``config``: what the environment was built from,
+    with its references as they are written. Held in memory until the handoff,
+    never rendered.
     """
 
     values: Mapping[str, str | None] = field(repr=False)
     credential: SpawnCredential | None = field(default=None, repr=False)
+    config: ResolvedServerConfig | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

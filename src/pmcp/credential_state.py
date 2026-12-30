@@ -49,6 +49,38 @@ CONFIG_CHANGED = "config_changed"
 #: A spawn reached without its references resolved first: a pmcp bug, failed
 #: closed rather than spawning with the literal reference.
 RESOLUTION_REQUIRED = "resolution_required"
+#: A configured entry sets no command, and the manifest's server of its name is
+#: hosted and has none to give. The entry's own ``env`` may hold a narrower key
+#: than the store, and its ``args`` another account, so the hosted server must
+#: not stand in for it: the entry keeps the name, and nothing starts.
+COMMAND_REQUIRED = "command_required"
+#: The same for a configured entry pmcp cannot use at all: no command and no
+#: URL, an unknown ``type``, a field of the wrong type.
+ENTRY_UNUSABLE = "entry_unusable"
+#: The same while a config file cannot be read or parsed: it may hold an entry
+#: of this name, so the hosted server would get the store's key instead.
+CONFIG_UNREADABLE = "config_unreadable"
+
+#: The operator's overlay sets an ``op://`` key and opts in to resolving it, but
+#: the configured entry of that name does not, and only that one is asked. The
+#: stored key may be another account's (live, not test), so it does not stand in.
+OVERLAY_REFERENCE_UNUSED = "overlay_reference_unused"
+
+#: A remote server's address holds a ``${NAME}``: it is the user's own, and pmcp
+#: fills in headers from a variable, never an address, which decides who gets them.
+URL_NOT_SET = "url_not_set"
+
+#: The reasons for which a name is held and nothing of the manifest's stands in
+#: for it. No key helps: the config has to be edited.
+HELD_NAME_REASONS = frozenset(
+    {
+        COMMAND_REQUIRED,
+        ENTRY_UNUSABLE,
+        CONFIG_UNREADABLE,
+        OVERLAY_REFERENCE_UNUSED,
+        URL_NOT_SET,
+    }
+)
 
 #: Every reason a credential lookup or a reference resolution can fail with.
 REASONS = frozenset(
@@ -73,6 +105,7 @@ REASONS = frozenset(
         CONFIG_CHANGED,
         RESOLUTION_REQUIRED,
     }
+    | HELD_NAME_REASONS
 )
 
 
@@ -82,6 +115,47 @@ _NEXT_STEPS = {
         "Fix the MCP config file that cannot be read or parsed, then run "
         "gateway.refresh. `pmcp doctor` names the file if it is your user config "
         "or PMCP_CONFIG; for a `-c` file, see the gateway log."
+    ),
+    REMOTE_REFERENCE_UNSUPPORTED: (
+        "The server's header needs a credential that is stored as an op:// "
+        "reference. pmcp does not resolve one for a remote server, and sent "
+        "nothing. To use this server, store the plain value with `pmcp secrets "
+        "set`, or use a server that runs locally."
+    ),
+    # These four are shown by `pmcp status`, which cuts at 400 characters.
+    COMMAND_REQUIRED: (
+        "The entry of this name in your MCP config has no command, and pmcp's "
+        "catalog has only a hosted server of that name, which the entry's env and "
+        "args would not reach. For a local server, give the entry its full "
+        '"command" and "args". To use the hosted server, remove the entry. Then '
+        "run gateway.refresh."
+    ),
+    ENTRY_UNUSABLE: (
+        "pmcp cannot use the entry of this name in your MCP config, and starts "
+        "nothing in its place. `pmcp doctor` says what is wrong with it. Give it "
+        '"command" and "args" for a local server, or "type": "http" and "url" for '
+        "a remote one. To use the hosted server of pmcp's catalog, remove the "
+        "entry. Then run gateway.refresh."
+    ),
+    CONFIG_UNREADABLE: (
+        "An MCP config file cannot be read or parsed. It may hold your own entry "
+        "of this name, so pmcp does not start its catalog's hosted server with "
+        "the key from your store. Fix the file, then run gateway.refresh. `pmcp "
+        "doctor` and the gateway log name the file."
+    ),
+    URL_NOT_SET: (
+        "This server's address is your own, and pmcp does not fill it in from a "
+        'variable. Write the full "url" in the entry of this name in your MCP '
+        'config. If there is none, add one with "type": "http", the "url" and the '
+        '"headers" it needs. Then run gateway.refresh.'
+    ),
+    OVERLAY_REFERENCE_UNUSED: (
+        "Your manifest overlay sets an op:// key for this server. pmcp does not "
+        "resolve it, because the entry of this name in an MCP config has no "
+        '"resolve_secret_refs": true, and does not use the stored key instead: that '
+        "may be another account. Add the line to the entry in your own MCP config, "
+        "or remove that entry; or remove the op:// key from the overlay. Then run "
+        "gateway.refresh."
     ),
 }
 

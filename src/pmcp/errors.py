@@ -169,9 +169,43 @@ class GatewayException(Exception):
         )
 
 
+class StdioLineLimitExceeded(Exception):
+    """A stdio server sent one line longer than ``limit_bytes``.
+
+    Given to the request the line most likely answers. The line is dropped and
+    the server stays connected. The text is fixed apart from the number.
+    """
+
+    def __init__(self, limit_bytes: int) -> None:
+        super().__init__(limit_bytes)
+        self.limit_bytes = limit_bytes
+
+    def __str__(self) -> str:
+        return (
+            f"Downstream response exceeded the {self.limit_bytes}-byte stdout line "
+            "limit and was dropped; the server stays connected. Raise "
+            "PMCP_STDIO_READ_LIMIT or reduce the tool's output size."
+        )
+
+
+#: What to do about a downstream answer over pmcp's size limit, by transport.
+STDIO_LINE_LIMIT_SUGGESTION = (
+    "Ask the tool for less at a time (a filter, a page or a smaller range). If "
+    "the full answer is needed, set PMCP_STDIO_READ_LIMIT to more bytes in the "
+    "gateway's environment and restart the gateway."
+)
+SSE_EVENT_LIMIT_SUGGESTION = (
+    "Ask the tool for less at a time (a filter, a page or a smaller range). If "
+    "the full answer is needed, set PMCP_MAX_SSE_EVENT_SIZE_BYTES to more bytes "
+    "in the gateway's environment and restart the gateway."
+)
+
+
 def make_error(
     code: ErrorCode,
     message: str | None = None,
+    *,
+    suggestion: str | None = None,
     **details: Any,
 ) -> GatewayError:
     """Create a GatewayError with the given code and details.
@@ -179,6 +213,7 @@ def make_error(
     Args:
         code: Error code enum value
         message: Optional custom message (defaults to standard message for code)
+        suggestion: Optional custom suggestion (defaults to the code's own)
         **details: Additional context to include in details dict
 
     Returns:
@@ -188,6 +223,6 @@ def make_error(
         code=code.value,
         message=message or ERROR_MESSAGES.get(code, str(code)),
         details=details if details else None,
-        suggestion=ERROR_SUGGESTIONS.get(code),
+        suggestion=suggestion or ERROR_SUGGESTIONS.get(code),
         retryable=code in RETRYABLE_ERRORS,
     )

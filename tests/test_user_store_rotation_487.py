@@ -42,6 +42,8 @@ from tests.test_tools import MockClientManager
 NAMESPACED = "BRIGHTDATA_API_TOKEN"
 LEGACY = "API_TOKEN"
 EXA = "EXA_API_KEY"
+#: Its key is the subject of most tests here, so it is allowed.
+pytestmark = pytest.mark.allow_servers("brightdata")
 KEYS = (
     NAMESPACED,
     LEGACY,
@@ -65,13 +67,14 @@ class Host:
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Any) -> Host:
     base = Path(os.path.realpath(tmp_path))
     home = base / "home"
     (home / ".config" / "pmcp").mkdir(parents=True)
     root = base / "project"
     (root / ".git").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    allow_servers()
     monkeypatch.chdir(root)
     for key in KEYS:
         monkeypatch.delenv(key, raising=False)
@@ -454,7 +457,7 @@ def test_secrets_check_reports_the_typed_state(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: (
+        lambda *_: (
             [NAMESPACED],
             {"brightdata": [NAMESPACED]},
             {},
@@ -768,15 +771,16 @@ def test_a_remote_configured_duplicate_reports_credential_unavailable(
     host: Host,
 ) -> None:
     """No manifest defaults are merged into a remote entry, so only the gate's
-    own lookup sees the unreadable store: it must not answer missing_auth."""
-    config = _write_config(host, {"brightdata": {"url": "https://example.invalid/mcp"}})
+    own lookup sees the unreadable store: it must not answer missing_auth. The
+    entry is the manifest's server; one that only shares the name has no gate."""
+    config = _write_config(host, {"linear": {"url": "https://mcp.linear.app/mcp"}})
     _start(host)
     _unreadable(host)
     tools, manager = _live_tools(host, config=config)
-    provisioned = asyncio.run(tools.provision({"server_name": "brightdata"}))
+    provisioned = asyncio.run(tools.provision({"server_name": "linear"}))
     assert provisioned.auth_state == "credential_unavailable"
     assert provisioned.credential_reason == "store_unreadable"
-    connected = asyncio.run(tools.connect_server({"server_name": "brightdata"}))
+    connected = asyncio.run(tools.connect_server({"server_name": "linear"}))
     assert connected.auth_state == "credential_unavailable"
     assert connected.credential_reason == "store_unreadable"
     assert manager.ensure_connected_calls == []

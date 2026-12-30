@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -117,33 +119,28 @@ class TestParseArgs:
             args = parse_args()
         assert args.command == "status"
 
-    def test_status_with_json(self) -> None:
-        """Test status with json flag."""
-        with patch("sys.argv", ["mcp-gateway", "status", "--json"]):
+    @pytest.mark.parametrize(
+        ("argv", "given"),
+        [
+            pytest.param(["--json"], {"json": True}, id="json"),
+            pytest.param(
+                ["--server", "playwright"], {"server": "playwright"}, id="server"
+            ),
+            pytest.param(["--pending"], {"pending": True}, id="pending"),
+            pytest.param(["-v"], {"verbose": True}, id="verbose"),
+        ],
+    )
+    def test_status_single_option(
+        self, argv: list[str], given: dict[str, object]
+    ) -> None:
+        """Each option works without the others, and sets only itself."""
+        with patch("sys.argv", ["mcp-gateway", "status", *argv]):
             args = parse_args()
+        unset = {"json": False, "server": None, "pending": False, "verbose": False}
+        for name, value in (unset | given).items():
+            found = getattr(args, name)
+            assert (type(found), found) == (type(value), value), name
         assert args.command == "status"
-        assert args.json is True
-
-    def test_status_with_server_filter(self) -> None:
-        """Test status with specific server filter."""
-        with patch("sys.argv", ["mcp-gateway", "status", "--server", "playwright"]):
-            args = parse_args()
-        assert args.command == "status"
-        assert args.server == "playwright"
-
-    def test_status_with_pending(self) -> None:
-        """Test status with pending flag."""
-        with patch("sys.argv", ["mcp-gateway", "status", "--pending"]):
-            args = parse_args()
-        assert args.command == "status"
-        assert args.pending is True
-
-    def test_status_with_verbose(self) -> None:
-        """Test status with verbose flag."""
-        with patch("sys.argv", ["mcp-gateway", "status", "-v"]):
-            args = parse_args()
-        assert args.command == "status"
-        assert args.verbose is True
 
     def test_status_all_options(self) -> None:
         """Test status with all options combined."""
@@ -1253,6 +1250,229 @@ class TestRunLogs:
         assert "Line 9" in captured.out
         assert "Line 0" not in captured.out
 
+    @staticmethod
+    async def _logs(
+        log_file: Path, *, tail: int = 50, level: str | None = None
+    ) -> None:
+        from pmcp.cli import run_logs
+
+        args = argparse.Namespace(
+            command="logs", follow=False, tail=tail, level=level, server=None
+        )
+        with patch("pmcp.cli.LOG_FILE", log_file):
+            await run_logs(args)
+
+    @pytest.mark.asyncio
+    async def test_logs_reads_the_rotated_files_oldest_first(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """Just after a rotation the current file holds almost nothing."""
+        log_file = tmp_path / "gateway.log"
+        for number in range(1, 6):
+            (tmp_path / f"gateway.log.{number}").write_text(f"rotated {number}\n")
+        log_file.write_text("current\n")
+
+        await self._logs(log_file)
+        assert capsys.readouterr().out.splitlines() == [
+            "rotated 5",
+            "rotated 4",
+            "rotated 3",
+            "rotated 2",
+            "rotated 1",
+            "current",
+        ]
+
+        await self._logs(log_file, tail=2)
+        assert capsys.readouterr().out.splitlines() == ["rotated 1", "current"]
+
+    @pytest.mark.asyncio
+    async def test_logs_level_follows_a_record_across_a_rotation(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        log_file = tmp_path / "gateway.log"
+        (tmp_path / "gateway.log.1").write_text(
+            "[2024-01-01T00:00:00] [ERROR] loud\n[2024-01-01T00:00:01] [INFO] quiet\n"
+        )
+        log_file.write_text("continuation of quiet\n")
+
+        await self._logs(log_file, level="error")
+
+        assert capsys.readouterr().out.splitlines() == [
+            "[2024-01-01T00:00:00] [ERROR] loud"
+        ]
+
+    @pytest.mark.parametrize("vanished", ["gateway.log.1", "gateway.log"])
+    @pytest.mark.asyncio
+    async def test_logs_skips_a_file_that_a_rotation_takes_away(
+        self,
+        vanished: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """The file goes while the one before it is being opened."""
+        from pmcp import cli
+
+        names = ["gateway.log.2", "gateway.log.1", "gateway.log"]
+        for name in names:
+            (tmp_path / name).write_text(f"in {name}\n")
+
+        def rotating_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if Path(path).name == "gateway.log.2":
+                (tmp_path / vanished).unlink()
+            return open(path, *args, **kwargs)
+
+        monkeypatch.setattr(cli, "open", rotating_open, raising=False)
+
+        await self._logs(tmp_path / "gateway.log")
+
+        assert capsys.readouterr().out.splitlines() == [
+            f"in {name}" for name in names if name != vanished
+        ]
+
+    @pytest.mark.asyncio
+    async def test_logs_names_a_rotated_file_it_cannot_read(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """One unreadable old file does not hide the current log."""
+        log_file = tmp_path / "gateway.log"
+        (tmp_path / "gateway.log.1").mkdir()
+        log_file.write_text("current\n")
+
+        await self._logs(log_file)
+
+        out, err = capsys.readouterr()
+        assert out.splitlines() == ["current"]
+        assert "gateway.log.1" in err
+
+    @pytest.mark.parametrize(
+        ("tail", "shown"),
+        [(0, []), (1, ["c"]), (-1, ["b", "c"]), (-5, [])],
+    )
+    @pytest.mark.asyncio
+    async def test_logs_tail_zero_and_negative(
+        self,
+        tail: int,
+        shown: list[str],
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """Zero shows nothing; a negative number leaves out that many of the
+        first lines, as it always did."""
+        log_file = tmp_path / "gateway.log"
+        log_file.write_text("a\nb\nc\n")
+
+        await self._logs(log_file, tail=tail)
+
+        assert capsys.readouterr().out.splitlines() == shown
+
+    @pytest.mark.parametrize("follow", [False, True], ids=["plain", "follow"])
+    @pytest.mark.asyncio
+    async def test_logs_shows_a_character_the_console_lacks(
+        self, follow: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """An undecodable byte is read as U+FFFD, which cp1252 cannot encode."""
+        from pmcp import cli
+
+        log_file = tmp_path / "gateway.log"
+        log_file.write_bytes(b"before\nbroken \xff byte\nafter\n")
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+        monkeypatch.setattr("sys.stdout", console)
+        monkeypatch.setattr(cli, "LOG_FILE", log_file)
+        # The file is read as UTF-8 whatever this host's locale is.
+        monkeypatch.setattr(
+            cli,
+            "open",
+            lambda path, **kwargs: open(path, **{"encoding": "utf-8", **kwargs}),
+            raising=False,
+        )
+        sleeps = 0
+
+        async def sleep(_seconds: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 1:
+                raise KeyboardInterrupt
+            with log_file.open("ab") as handle:
+                handle.write(b"later \xff byte\nlast\n")
+
+        monkeypatch.setattr(cli.asyncio, "sleep", sleep)
+
+        await cli.run_logs(
+            argparse.Namespace(
+                command="logs", follow=follow, tail=50, level=None, server=None
+            )
+        )
+
+        console.flush()
+        lines = raw.getvalue().decode("cp1252").splitlines()
+        assert lines[:3] == ["before", "broken \\ufffd byte", "after"]
+        if follow:
+            assert "later \\ufffd byte" in lines
+            assert "last" in lines
+
+
+class TestLogLevelVariable:
+    """`PMCP_LOG_LEVEL` that names no level is reported, not silently `info`."""
+
+    @staticmethod
+    async def _start(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str, *argv: str
+    ) -> str:
+        """The log file after `run_server` set up its logging."""
+        from pmcp import cli
+
+        def stop(_args: argparse.Namespace) -> None:
+            raise SystemExit(0)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PMCP_LOG_LEVEL", value)
+        monkeypatch.setattr(cli, "resolve_env_config_and_policy", stop)
+        with patch("sys.argv", ["pmcp", *argv]):
+            args = parse_args()
+        with pytest.raises(SystemExit):
+            await cli.run_server(args)
+        return (tmp_path / ".pmcp/logs/gateway.log").read_text()
+
+    @pytest.mark.parametrize(
+        ("argv", "level"), [([], "INFO"), (["--debug"], "DEBUG")], ids=["env", "debug"]
+    )
+    @pytest.mark.asyncio
+    async def test_an_unknown_level_is_warned_about_without_its_value(
+        self,
+        argv: list[str],
+        level: str,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        log = await self._start(monkeypatch, tmp_path, "trace", *argv)
+
+        out, err = capsys.readouterr()
+        for text in (log, err):
+            (line,) = [x for x in text.splitlines() if "PMCP_LOG_LEVEL" in x]
+            assert "[WARNING]" in line
+            for name in ("debug", "info", "warn", "warning", "error", "critical"):
+                assert name in line
+            assert line.endswith(f"Logging at {level}.")
+        assert "trace" not in (log + out + err).lower()
+
+    @pytest.mark.parametrize(
+        "value", ["debug", "info", "warn", "warning", "error", "critical", "WaRn", ""]
+    )
+    @pytest.mark.asyncio
+    async def test_a_known_or_empty_level_is_not_warned_about(
+        self,
+        value: str,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        log = await self._start(monkeypatch, tmp_path, value)
+
+        assert "PMCP_LOG_LEVEL" not in log + capsys.readouterr().err
+
 
 class TestRunInit:
     """Tests for run_init function."""
@@ -1705,7 +1925,7 @@ class TestDoctorAndSecretsIntegration:
                     "pmcp",
                     "auth",
                     "connect",
-                    "browser-use",
+                    "needs-key",
                     "--scope",
                     "user",
                     "--env-var",
@@ -1718,7 +1938,7 @@ class TestDoctorAndSecretsIntegration:
 
         assert args.command == "auth"
         assert args.auth_command == "connect"
-        assert args.server_name == "browser-use"
+        assert args.server_name == "needs-key"
         assert args.scope == "user"
         assert args.env_var == "OPENAI_API_KEY"
         assert args.no_provision is True
@@ -1870,6 +2090,75 @@ class TestGatewayCliRemoteConfig:
         for leaked in ["s1", "s2", "j1", "a1", "saml1", "t1", "frag"]:
             assert leaked not in url
 
+    @pytest.mark.parametrize(
+        ("configured", "shown"),
+        [
+            ("http://h.invalid:3344/mcp", "http://h.invalid:3344/mcp"),
+            ("http://userpart:passpart@h.invalid:1/mcp", "http://h.invalid:1/mcp"),
+            ("http://h.invalid:1/mcp?k=querypart#fragpart", "http://h.invalid:1/mcp"),
+            ("http://h.invalid:1", "http://h.invalid:1"),
+            # A path other than the gateway's own can hold a token.
+            ("http://h.invalid:1/pathpart/mcp", "http://h.invalid:1, path not shown"),
+            # A login encoded as it should be, and an encoded "@" after the host.
+            ("http://user%40corp:pass%3Aw@gw:1/mcp", "http://gw:1/mcp"),
+            ("http://h.invalid/mcp?user=a%40b.c", "http://h.invalid/mcp"),
+            ("http://localhost:1/mcp?user=a%40b.c", "http://localhost:1/mcp"),
+            ("http://127.0.0.1:1/mcp?user=a%40b.c", "http://127.0.0.1:1/mcp"),
+            ("http://[::1]:1/mcp?user=a%40b.c", "http://[::1]:1/mcp"),
+            ("http://gateway:3344/mcp?user=a%40b.c", "http://gateway:3344/mcp"),
+            (
+                "http://gateway:3344/t/a%40b.c/mcp",
+                "http://gateway:3344, path not shown",
+            ),
+            # An unescaped "/", "#" or "?" in a login: what a parser takes for
+            # the host is part of the credential.
+            ("http://userpart/passpart@realhost:3344/mcp", None),
+            ("http://userpart:12#passpart@realhost:3344/mcp", None),
+            ("http://userpart:12?passpart@realhost:3344/mcp", None),
+            # The "@" before the host is encoded, once or twice.
+            ("http://userpart%3Apasspart%40realhost/mcp", None),
+            ("http://userpart%3apasspart%2540realhost:3344/mcp", None),
+            ("http://userpart%3A12/passpart/mcp", None),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_status_prints_no_credential_from_the_gateway_url(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        configured: str,
+        shown: str | None,
+    ) -> None:
+        from pmcp import cli
+
+        monkeypatch.setenv("PMCP_GATEWAY_URL", configured)
+        monkeypatch.setattr(
+            cli, "_query_running_gateway_status", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(cli, "setup_logging", lambda *_a, **_k: None)
+        monkeypatch.setattr(cli, "resolve_env_config_and_policy", lambda _args: None)
+        await cli.run_status(
+            argparse.Namespace(
+                log_level="warn",
+                policy=None,
+                project=None,
+                server=None,
+                json=False,
+                pending=False,
+                verbose=False,
+            )
+        )
+
+        out = capsys.readouterr().out
+        (line,) = [x for x in out.splitlines() if x.startswith("PMCP Gateway:")]
+        if shown is not None:
+            assert line == f"PMCP Gateway: reachable ({shown})"
+        else:
+            assert "PMCP_GATEWAY_URL" in line and "%40" in line
+        for part in ("userpart", "pass", "querypart", "fragpart", "pathpart"):
+            assert part not in line
+        assert "realhost" not in line
+
     def test_sanitize_cli_payload_redacts_live_status_strings(self) -> None:
         from pmcp.cli import _sanitize_cli_payload
 
@@ -1971,7 +2260,7 @@ class TestGatewayCliRemoteConfig:
         args = argparse.Namespace(
             command="auth",
             auth_command="connect",
-            server_name="browser-use",
+            server_name="needs-key",
             credential=None,
             policy=None,
             log_level="warn",

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import pmcp
-from pmcp.client.manager import ClientManager, DownstreamError
+from pmcp.client.manager import ClientManager, DownstreamError, MissingProtocolVersion
 from pmcp.client.result_guard import (
     FILES_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -27,7 +27,7 @@ from tests.test_task_units import _manager, SERVER, TOOL_ID
 async def test_package_identity_on_initialize():
     manager = ClientManager()
     _, managed = make_managed_for_protocol_tests()
-    manager._send_request = AsyncMock(return_value={})
+    manager._send_request = AsyncMock(return_value={"protocolVersion": "2025-11-25"})
     await manager._send_initialize(managed)
     assert manager._send_request.await_args.args[2]["clientInfo"] == {
         "name": "pmcp",
@@ -60,16 +60,26 @@ async def test_modern_error_never_retries():
     assert manager._send_request.await_count == 1
 
 
-@pytest.mark.parametrize("version", [*SUPPORTED_PROTOCOL_VERSIONS, None, 42])
-async def test_supported_and_missing_version_controls(version):
+@pytest.mark.parametrize("version", SUPPORTED_PROTOCOL_VERSIONS)
+async def test_a_supported_version_is_recorded(version):
     manager = ClientManager()
     _, managed = make_managed_for_protocol_tests()
     manager._send_request = AsyncMock(return_value={"protocolVersion": version})
     await manager._send_initialize(managed)
-    assert managed.status.protocol_version == (
-        version if isinstance(version, str) else "2025-11-25"
-    )
+    assert managed.status.protocol_version == version
     managed.write_stream.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "result", [{}, {"protocolVersion": None}, {"protocolVersion": 42}]
+)
+async def test_a_missing_version_stops_before_initialized(result):
+    manager = ClientManager()
+    _, managed = make_managed_for_protocol_tests()
+    manager._send_request = AsyncMock(return_value=result)
+    with pytest.raises(MissingProtocolVersion):
+        await manager._send_initialize(managed)
+    managed.write_stream.send.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -91,7 +101,9 @@ async def test_structured_version_error_precedence(code, data, expected):
     error = DownstreamError(
         "initialize unsupported protocol version SENTINEL", code=code, data=data
     )
-    manager._send_request = AsyncMock(side_effect=[error, {}])
+    manager._send_request = AsyncMock(
+        side_effect=[error, {"protocolVersion": expected}]
+    )
     if expected is None:
         with pytest.raises(UnsupportedProtocolVersion) as caught:
             await manager._send_initialize(managed)
@@ -545,8 +557,11 @@ async def test_server_conversion_follows_manager_guard(wired, method, refuse, mo
         payload["requestState"] = "transfer-token-sentinel"
     manager._send_request = AsyncMock(return_value=payload)
     converter = mocker.spy(
-        sys.modules["pmcp.server"],
-        "TextResourceContents" if method == "resources/read" else "PromptMessage",
+        *(
+            (sys.modules["pmcp.server"], "TextResourceContents")
+            if method == "resources/read"
+            else (sys.modules["pmcp.prompt_content"], "PromptMessage")
+        ),
     )
 
     async def dispatch():
@@ -700,7 +715,7 @@ async def test_supported_intersection_excludes_requested_version(alternatives):
                 code=-32602,
                 data={"supported": ["2025-11-25", *alternatives]},
             ),
-            {},
+            {"protocolVersion": "2024-11-05"},
         ]
     )
     if alternatives:

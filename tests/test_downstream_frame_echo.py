@@ -30,6 +30,7 @@ own non-protocol output by design (see the plan's *Non-goals*).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import queue
@@ -100,11 +101,11 @@ _SHAPES = (
 )
 #: The shapes whose frame pmcp rejects -- the parser, or (rev 13) the
 #: envelope check, which leaves the request waiting: stdio then also sends the
-#: real reply, so the request completes instead of timing out.
+#: real reply, so the request completes instead of timing out. Not
+#: "result-type": that one answers its request with a fixed error.
 _REJECTED_SHAPES = (
     # rev 13: the envelope check drops these on stdio too (rev 12's
     # dispatcher acted on them), so they are followed by the real reply.
-    "result-type",
     "error-code",
     "error-message",
     "jsonrpc",
@@ -594,7 +595,11 @@ async def test_no_malformed_frame_value_reaches_pmcps_output(
                         manager._tasks.clear()
                         await manager.disconnect_server("frames", force=True)
                         # Same request ids for both sentinels of a pair.
-                        manager._request_counters.pop("frames", None)
+                        ids = itertools.count()
+                        monkeypatch.setattr(
+                            "pmcp.client.manager.randbelow",
+                            lambda _n, ids=ids: next(ids),
+                        )
                         mark = tap.start()
                         errors = await manager.connect_server(config)
                         answer = await asyncio.wait_for(_request(server, method), 20)
@@ -1256,6 +1261,16 @@ def _is_valid_frame(line: bytes) -> bool:
 _MISSING = object()
 
 
+_NON_OBJECT = "downstream sent a result that is not a JSON object"
+
+
+def _answers_with_an_error(label: str) -> bool:
+    """The one violation that settles its request, with fixed text: a response
+    that is valid except that `result` is not an object."""
+    kinds = ("str", "list", "int", "NoneType", "bool")
+    return label in {f"result {kind}" for kind in kinds}
+
+
 def _envelope_violations(s: str, rid: Any) -> list[tuple[str, dict[str, Any]]]:
     """Rev 13 (round-12 codex B2): one frame per way a JSON-RPC 2.0 response
     can break the specification's envelope rules (JSON-RPC 2.0 sections 4-5,
@@ -1460,6 +1475,10 @@ async def test_no_record_shows_a_non_protocol_stdout_line(
 
             settled = future.exception() if future.done() else None
             assert not (future.done() and settled is None), label
+            if _answers_with_an_error(label.removeprefix("envelope: ")):
+                assert isinstance(settled, DownstreamError), (label, settled)
+                assert str(settled) == _NON_OBJECT, label
+                continue
             assert not isinstance(settled, DownstreamError), (label, settled)
         fixed += sum("non-protocol stdout line" in m for m in messages)
     # No vacuous pass: thousands of lines took the fixed record.
@@ -1597,6 +1616,10 @@ async def test_no_malformed_envelope_reaches_its_waiting_caller(
         # its two ends, which the whole-value forms above do not match.
         part = _windows(s, 8) & _windows(text, 8)
         assert not part, (consumer, label, sorted(part)[:3])
+        if _answers_with_an_error(label):
+            expected = {"None", f"DownstreamError: {_NON_OBJECT}"}
+            assert outcome in expected, (consumer, label, outcome)
+            continue
         # The valid reply answered the caller: the malformed frame did not.
         assert "Error" not in outcome.split(":")[0], (consumer, label, outcome)
 
@@ -1640,6 +1663,11 @@ def test_the_sdk_client_transports_check_the_envelope(family: str) -> None:
     for transport, adapter in adapters.items():
         for label, frame in _envelope_violations(s, 8):
             raw = json.dumps(frame)
+            if _answers_with_an_error(label):
+                answer = adapter.validate_json(raw, by_name=False)
+                assert (answer.id, answer.error.message) == (8, _NON_OBJECT), label
+                assert answer.error.data is None, label
+                continue
             with pytest.raises(ValidationError) as caught:
                 adapter.validate_json(raw, by_name=False)
             text = str(caught.value)

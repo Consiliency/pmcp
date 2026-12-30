@@ -312,6 +312,10 @@ def test_the_serving_gateway_decides(
     before = _tree(ready.store.parent)
     out = _migrate(ready, MAPS)
     assert out["ok"] is False and out["reason"] == reason
+    if reason == "gateway_names_hidden":
+        # Both causes: HTTP auth, and an address not served without a login.
+        assert "HTTP auth is on" in str(out)
+        assert "gateway without a login does not serve" in str(out)
     assert ready.op.calls() == []
     _unchanged(ready, before)
 
@@ -504,6 +508,225 @@ def test_a_name_a_remote_header_uses_is_refused(ready: Host, where: str) -> None
     }
     assert ready.op.calls() == []
     _unchanged(ready, before)
+
+
+# --- catalog servers nobody uses -------------------------------------------------
+
+GITHUB = "GITHUB_PERSONAL_ACCESS_TOKEN"
+GITHUB_MAP = [f"{GITHUB}={REF}"]
+
+
+@pytest.fixture
+def github(ready: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """The store also holds the key that ``github`` and ``github-remote`` share."""
+    monkeypatch.setitem(os.environ, GITHUB, "")
+    monkeypatch.delenv(GITHUB)
+    ready.store.write_text(f"{GITHUB}={PLAIN}\n")
+    env_store.reset_startup_load()
+    _start(ready)
+    return ready
+
+
+def _user_config(h: Host, **document: Any) -> None:
+    (h.home / ".mcp.json").write_text(json.dumps({"mcpServers": {}, **document}))
+
+
+@pytest.mark.parametrize("mode", ["check", "backup"])
+def test_a_key_only_an_unused_catalog_server_would_send_moves(
+    github: Host, mode: str
+) -> None:
+    _user_config(github, mcpServers={"github": {}})
+    out = _migrate(github, GITHUB_MAP, mode)
+    assert out["ok"] is True, out
+    assert out["written"] is (mode == "backup")
+    (note,) = [
+        n for n in out["mappings"][0]["notes"] if n.startswith("unused_catalog_servers")
+    ]
+    assert "github-remote" in note and GITHUB in note
+    assert "linear" not in note
+    _value_free(json.dumps(out))
+
+
+@pytest.mark.parametrize(
+    "use",
+    ["auto-start", "provisioned", "configured", "custom-config", "overlay"],
+)
+def test_a_key_a_used_catalog_server_sends_is_refused(github: Host, use: str) -> None:
+    extra: dict[str, Any] = {}
+    if use == "auto-start":
+        _user_config(github, autoStart=["github-remote"])
+    elif use == "custom-config":
+        extra["config"] = github.home / "custom.json"
+        extra["config"].write_text(
+            json.dumps({"mcpServers": {}, "autoStart": ["github-remote"]})
+        )
+    elif use == "configured":
+        url = "https://api.githubcopilot.com/mcp/"
+        entry = {"type": "http", "url": url}
+        _user_config(github, mcpServers={"github-remote": entry})
+    elif use == "overlay":
+        # Added on this machine, so it counts without anything that starts it.
+        overlay = github.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        entry = {
+            "description": "d",
+            "keywords": ["x"],
+            "transport": "streamable-http",
+            "url": "https://hosted.example.invalid/mcp",
+            "headers": {"Authorization": f"Bearer ${{{GITHUB}}}"},
+        }
+        overlay.write_text(json.dumps({"servers": {"mine": entry}}))
+    else:
+        registry = github.home / ".config" / "pmcp" / "provisioned.json"
+        registry.write_text(json.dumps({"github-remote": GITHUB}))
+    before = _tree(github.store.parent)
+    out = _migrate(github, GITHUB_MAP, **extra)
+    assert out["reason"] == "remote_reference_unsupported", out
+    assert _reasons(out) == {GITHUB: "remote_reference_unsupported"}
+    assert github.op.calls() == []
+    _unchanged(github, before)
+
+
+@pytest.mark.parametrize(
+    "entry", [{"env": {"OTHER": PLAIN}}, {"type": "other", "env": {"OTHER": PLAIN}}]
+)
+def test_a_catalog_server_whose_entry_cannot_be_started_is_not_called_unused(
+    github: Host, entry: dict[str, Any]
+) -> None:
+    _user_config(github, mcpServers={"github-remote": entry})
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is True, out
+    notes = [n for n in out["mappings"][0]["notes"] if "github-remote" in n]
+    assert len(notes) == 1 and notes[0].startswith("blocked_catalog_servers: ")
+    assert "cannot be started" in notes[0] and GITHUB in notes[0]
+    _value_free(json.dumps(out))
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"github-remote": "GITHUB_PERS', '["github-remote"]', "null", '{"servers": []}'],
+    ids=["cut-off", "list", "null", "other-values"],
+)
+def test_an_unusable_list_of_provisioned_servers_refuses(
+    github: Host, content: str
+) -> None:
+    """Whether a catalog server that sends the key was provisioned is unknown."""
+    registry = github.home / ".config" / "pmcp" / "provisioned.json"
+    registry.write_text(content)
+    before = _tree(github.store.parent)
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is False and out["reason"] == "provisioned_unreadable", out
+    assert "provisioned.json" in json.dumps(out)
+    assert github.op.calls() == []
+    _unchanged(github, before)
+
+
+def test_a_list_of_provisioned_servers_that_cannot_be_opened_refuses(
+    github: Host,
+) -> None:
+    (github.home / ".config" / "pmcp" / "provisioned.json").mkdir()
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is False and out["reason"] == "provisioned_unreadable", out
+
+
+@pytest.mark.parametrize("content", [None, "{}", '{"sqlite": null}'])
+def test_a_list_that_names_no_such_server_refuses_nothing(
+    github: Host, content: str | None
+) -> None:
+    registry = github.home / ".config" / "pmcp" / "provisioned.json"
+    if content is not None:
+        registry.write_text(content)
+    assert registry.exists() is (content is not None)
+    assert _migrate(github, GITHUB_MAP)["ok"] is True
+
+
+def test_the_gateway_lists_a_catalog_servers_key_only_while_it_is_used(
+    github: Host,
+) -> None:
+    """As a real start registers it: every catalog entry lazily."""
+    from unittest.mock import MagicMock
+
+    from pmcp.config.loader import manifest_server_to_config
+    from pmcp.manifest.loader import load_manifest
+
+    server = load_manifest().servers["github-remote"]
+    config = manifest_server_to_config(server, github.root)
+    manager, tools = _gateway_tools(github)
+    _run(tools.refresh({}))
+    assert "github-remote" in manager.lazy_configs()
+    assert tools.remote_header_names() == []
+
+    manager._clients["github-remote"] = MagicMock(config=config)
+    assert tools.remote_header_names() == [GITHUB]
+    del manager._clients["github-remote"]
+    assert tools.remote_header_names() == []
+
+    tools._register_provisioned_server("github-remote", GITHUB)
+    assert tools.remote_header_names() == [GITHUB]
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_the_gateway_lists_the_key_of_an_auto_started_catalog_server(
+    github: Host, disabled: bool
+) -> None:
+    held = ["github-remote"] if disabled else []
+    _user_config(github, autoStart=["github-remote"], disableAutoStart=held)
+    _manager, tools = _gateway_tools(github)
+    tools.begin_config_generation()
+    tools._read_manifest()
+    tools._read_configs()
+    assert tools.remote_header_names() == ([] if disabled else [GITHUB])
+
+
+@pytest.mark.parametrize("how", ["provision", "connect", "restart", "invoke", "start"])
+@pytest.mark.allow_servers("github-remote")
+def test_a_catalog_server_started_with_a_reference_sends_nothing(
+    github: Host, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """After the migration, the server the note names is started after all."""
+    from pmcp.client import manager as manager_module
+    from pmcp.config.loader import manifest_server_to_config
+    from pmcp.manifest.loader import load_manifest
+
+    assert _migrate(github, GITHUB_MAP)["ok"] is True
+    env_store.reset_startup_load()
+    os.environ.pop(GITHUB, None)
+    _start(github)
+    opened: list[Any] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        opened.append((args, kwargs))
+        raise AssertionError("a connection was opened")
+
+    monkeypatch.setattr(manager_module, "streamable_http_client", record)
+    monkeypatch.setattr(manager_module.httpx2, "AsyncClient", record)
+    monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
+
+    async def scenario() -> tuple[Any, str]:
+        manager, tools = _gateway_tools(github)
+        await tools.refresh({})
+        name = {"server_name": "github-remote"}
+        if how == "start":
+            # Past every check of the tools: the manager's own.
+            server = load_manifest().servers["github-remote"]
+            config = manifest_server_to_config(server, github.root)
+            errors = await manager.connect_all([config])
+            return None, " ".join(errors)
+        if how == "invoke":
+            out = await tools.invoke({"tool_id": "github-remote::x", "arguments": {}})
+        else:
+            method = how if how == "provision" else f"{how}_server"
+            out = await getattr(tools, method)(name)
+        return out, out.model_dump_json()
+
+    out, text = _run(scenario())
+    assert opened == []
+    assert "remote_reference_unsupported" in text
+    _value_free(text)
+    if out is not None:
+        assert out.ok is False
+        assert out.auth_state == "credential_unavailable"
+        assert "does not resolve one for a remote server" in text
 
 
 def test_an_unreadable_config_refuses(ready: Host) -> None:
@@ -967,14 +1190,19 @@ def test_the_rewrite_refuses(data: bytes, reason: str) -> None:
 
 @pytest.fixture
 def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
-    state: dict[str, Any] = {"payload": _health(), "paths": [], "headers": []}
+    state: dict[str, Any] = {
+        "payload": _health(),
+        "status": 200,
+        "paths": [],
+        "headers": [],
+    }
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             state["paths"].append(self.path)
             state["headers"].append(dict(self.headers))
             body = json.dumps(state["payload"]).encode()
-            self.send_response(200)
+            self.send_response(state["status"])
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1032,6 +1260,240 @@ def test_the_command_end_to_end(
     assert host.store.read_bytes() == MIGRATED.encode()
     assert set(gateway["paths"]) == {"/health"}
     assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+# --- which gateway answered (Consiliency/pmcp#501) ----------------------------------
+
+#: Every part of a gateway URL that can carry a credential.
+_URL_SECRETS = ("userpart", "passpart", "pathpart", "querypart", "fragpart")
+
+
+def _credentialed_gateway(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Put a credential in every part of the gateway URL that can hold one;
+    the URL pmcp asks, which holds none."""
+    base = os.environ["PMCP_GATEWAY_URL"].removesuffix("/mcp")
+    netloc = base.removeprefix("http://")
+    monkeypatch.setenv(
+        "PMCP_GATEWAY_URL",
+        f"http://userpart:passpart@{netloc}/pathpart?token=querypart#fragpart",
+    )
+    return f"{base}/health"
+
+
+def _names_only(out: dict[str, Any], url: str) -> None:
+    text = json.dumps(out)
+    assert out["gateway_url"] == url
+    assert not [part for part in _URL_SECRETS if part in text], text
+    if not out["ok"]:
+        assert url in out["error"], out
+
+
+def _set(h: Host, scope: str = "user", value: str = REF) -> dict[str, Any]:
+    args = argparse.Namespace(key=NAMESPACED, value=value, scope=scope, project=h.root)
+    return _run(secrets.run_secrets_set(args))
+
+
+@pytest.mark.parametrize("command", ["set", "migrate-op"])
+@pytest.mark.parametrize(
+    ("report", "refused"),
+    [
+        ({}, False),
+        ({"capable": False}, True),
+        ({"shadowed_names": None}, True),
+        ({"shadowed_names": [NAMESPACED]}, True),
+    ],
+)
+def test_a_result_and_a_refusal_name_the_gateway_that_was_asked(
+    ready: Host,
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    report: dict[str, Any],
+    refused: bool,
+) -> None:
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    url = _credentialed_gateway(monkeypatch)
+    gateway["payload"] = _health(**report)
+    out = _set(ready) if command == "set" else _migrate(ready, MAPS)
+    assert out["ok"] is not refused, out
+    _names_only(out, url)
+    # The gateway is not authenticated, so it is sent no credential -- also
+    # not the URL's own userinfo, which httpx would send as Basic auth.
+    assert set(gateway["paths"]) == {"/health"}
+    assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+def test_migrate_op_names_the_gateway_in_its_own_refusals(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PMCP_GATEWAY_URL", "http://userpart:passpart@h.invalid:1/mcp")
+    url = "http://h.invalid:1/health"
+    for names in (None, ["EXA_API_KEY"]):
+        _patch_health(monkeypatch, _health(remote_header_names=names))
+        _names_only(_migrate(ready, MAPS), url)
+
+    async def never(timeout_s: float = 5.0) -> Any:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(secrets, "fetch_gateway_health", never)
+    monkeypatch.setattr(migrate_op, "GATEWAY_DEADLINE_SECONDS", 0.01)
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == "gateway_unreachable"
+    _names_only(out, url)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "",
+        "userpart:passpart@h.invalid/mcp",
+        "http://userpart:pass/part@h.invalid/mcp",
+        "http://[passpart/mcp",
+        "ftp://userpart:passpart@h.invalid/mcp",
+        "http:///passpart",
+        # An unescaped "/", "#" or "?" in a login: what a parser takes for the
+        # host and port is part of the credential.
+        "http://ghp_tok/en@realhost:3344/mcp",
+        "http://user:12#34@realhost:3344/mcp",
+        "http://userpart:12?passpart@h.invalid/mcp",
+        # The "@" before the host is encoded.
+        "http://userpart%3Apasspart%40h.invalid/mcp",
+        # No login: the "@" is in the query, and the hint says how to write it.
+        "http://h.invalid/mcp?user=a@b.c",
+    ],
+)
+@pytest.mark.parametrize("variable", ["PMCP_GATEWAY_URL", "PMCP_STATUS_SSE_URL"])
+def test_a_gateway_url_that_cannot_be_asked_is_never_quoted_or_asked(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, variable: str, configured: str
+) -> None:
+    import httpx
+
+    sent: list[str] = []
+
+    async def send(_client: Any, request: Any, **_kwargs: Any) -> Any:
+        sent.append(str(request.url))
+        raise httpx.ConnectError("no")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    monkeypatch.delenv("PMCP_GATEWAY_URL", raising=False)
+    monkeypatch.setenv(variable, configured)
+    quotable = ("userpart", "pass", "h.invalid", "ghp_tok", "realhost", "user:12")
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert out["ok"] is False and out["gateway_url"] is None, out
+        assert f"{variable} is not a usable http(s) URL" in out["error"]
+        assert "percent-encoded" in out["error"]
+        text = json.dumps(out)
+        assert not [part for part in quotable if part in text], text
+    ok, detail, status = _run(cli._probe_http_health(1.0))  # `pmcp doctor`
+    assert (ok, status) == (False, None) and variable in detail
+    assert not [part for part in quotable if part in detail], detail
+    assert "after the host, `@` must be written `%40`" in detail
+    # Nothing was asked, so doctor must not say that nothing answered.
+    text = _text(collect_gateway_secret_refs(None))
+    assert "nothing answered" not in text and "no gateway was asked" in text
+    assert not [part for part in quotable if part in text], text
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "configured",
+    ["http://gateway:3344/mcp?user=a%40b.c", "http://gateway:3344/t/a%40b.c/mcp"],
+)
+def test_an_encoded_at_after_the_host_is_an_ordinary_url(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, configured: str
+) -> None:
+    import httpx
+
+    sent: list[str] = []
+
+    async def send(_client: Any, request: Any, **_kwargs: Any) -> Any:
+        sent.append(str(request.url))
+        raise httpx.ConnectError("no")
+
+    monkeypatch.setenv("PMCP_GATEWAY_URL", configured)
+    url = "http://gateway:3344/health"
+    for out in (_migrate(ready, MAPS), _set(ready)):
+        assert out["ok"] is True and out["gateway_url"] == url, out
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    _run(cli._probe_http_health(1.0))  # `pmcp doctor`
+    assert sent == [url]
+
+
+def _real_doctor(h: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pmcp doctor` with its own two questions to /health."""
+    monkeypatch.setattr(cli, "_is_pmcp_system_service_active", lambda: False)
+    try:
+        _run(
+            cli.run_doctor(
+                argparse.Namespace(
+                    command="doctor",
+                    project=h.root,
+                    timeout=3.0,
+                    log_level="warn",
+                    config=None,
+                )
+            )
+        )
+    except SystemExit:
+        pass
+
+
+@pytest.mark.parametrize("status", [401, 403, 407, 302, 200])
+def test_a_proxy_that_wants_a_login_is_named_and_sent_none(
+    ready: Host,
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    """A login in the gateway URL is not sent, so a proxy that wants it
+    refuses: the diagnosis is that, not the gateway's version or token."""
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    url = _credentialed_gateway(monkeypatch)
+    gateway["status"] = status
+    gateway["payload"] = "please log in"
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert out.get("reason", "gateway_not_capable") == "gateway_not_capable"
+        _names_only(out, url)
+        assert f"HTTP {status}" in out["error"]
+        assert secrets.PROXY_LOGIN in out["error"]
+        assert "service-account" not in out["error"]
+    capsys.readouterr()
+    _real_doctor(ready, monkeypatch)
+    text = capsys.readouterr().out
+    (line,) = [x for x in text.splitlines() if "gave no secret_refs report" in x]
+    assert secrets.PROXY_LOGIN in line and "nothing answered" not in line
+    if status in (401, 403, 407):
+        (line,) = [x for x in text.splitlines() if "requires authentication" in x]
+        assert secrets.PROXY_LOGIN in line and "PMCP_AUTH_TOKEN" not in line
+    assert not [part for part in _URL_SECRETS if part in text], text
+    assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+def test_a_refused_connection_says_that_nothing_answered(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    monkeypatch.setenv("PMCP_GATEWAY_URL", f"http://127.0.0.1:{port}/mcp")
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert f"nothing answered at http://127.0.0.1:{port}/health" in out["error"]
+        assert "service-account" not in out["error"]
+    _real_doctor(ready, monkeypatch)
+    assert "report (nothing answered there)" in capsys.readouterr().out
+
+
+def test_a_command_that_asked_no_gateway_names_none(ready: Host) -> None:
+    for out in (
+        _set(ready, value="a-plain-value"),
+        _set(ready, scope="project"),
+        _migrate(ready, ["OP_CONNECT_TOKEN=" + REF]),
+    ):
+        assert "gateway_url" not in out, out
 
 
 # --- doctor -------------------------------------------------------------------------
@@ -1476,6 +1938,8 @@ def test_a_failed_load_omits_the_field_with_one_warning(
 
     if what == "config":
         (ready.home / ".mcp.json").write_text("{not json")
+        # Not the shipped manifest: its remote entries' names would stay listed.
+        monkeypatch.setattr(handlers, "load_manifest", lambda **_: _fake_manifest())
     else:
         monkeypatch.setattr(handlers, "load_manifest", broken)
     _run(tools.refresh({}))
@@ -1563,7 +2027,7 @@ def test_health_lists_remote_names_only_while_names_are_visible(
         auth_token="x" * 32 if auth else None,
         remote_header_names=lambda: list(names),
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
 
         def report() -> dict[str, Any]:
             return client.get("/health").json()["gateway_diagnostics"]["secret_refs"]

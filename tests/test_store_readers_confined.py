@@ -460,9 +460,7 @@ def test_a_tenant_store_outside_the_project_fills_no_header(
     resolution = _tenant_headers(lay["project"])
     assert resolution.missing_env_vars == [VAR]
     with pytest.raises(MissingRemoteHeaderAuthError):
-        _remote_headers(
-            "remote367", _remote().config, tenant_id=TENANT, project_root=lay["project"]
-        )  # type: ignore[arg-type]
+        _remote_headers("remote367", _remote().config, project_root=lay["project"])  # type: ignore[arg-type]
     err = capfd.readouterr().err
     expected = (
         "pmcp: refusing to read pmcp.env: it is not a regular file"

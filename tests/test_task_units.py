@@ -374,7 +374,9 @@ async def test_every_reply_path_reports_and_records_seconds(
         else {"server_name": SERVER, "task_id": "t1"}
     )
     output = await getattr(gateway, tool)(args)
-    assert output.ok, output
+    # a cancel the server did not confirm is not reported as one
+    unconfirmed = tool == "tasks_cancel" and "no-task" in shapes.values()
+    assert output.ok is not unconfirmed, output
     returned = list(getattr(output, "tasks", None) or [])
     if getattr(output, "task", None) is not None:
         returned.append(output.task)
@@ -524,10 +526,10 @@ _GATE_EXPECTED: dict[tuple[Any, str], str] = {
     ("optional", "disabled"): "sync",
     ("forbidden", "absent"): "sync",
     ("forbidden", "enabled"): "refused",
-    ("forbidden", "disabled"): "refused",
+    ("forbidden", "disabled"): "sync",
     (None, "absent"): "sync",
     (None, "enabled"): "refused",
-    (None, "disabled"): "refused",
+    (None, "disabled"): "sync",
 }
 _GATE_CASES = [
     (support, arg, reply)
@@ -850,7 +852,7 @@ def test_seconds_survive_every_revalidation_unchanged() -> None:
     )
     output = GatewayTools(
         client_manager=manager, policy_manager=PolicyManager()
-    )._sanitize_task_for_output(again)
+    )._sanitize_task_for_output(again, "srv")
     for task in (record, again, output):
         assert (task.ttl, task.poll_interval) == (1.5, 0.25), task
         assert task.unusable_fields == []
@@ -1038,11 +1040,11 @@ TASK_MODEL_CONSTRUCTIONS: dict[tuple[str, str, str, str], tuple[str, str]] = {
         "a list of _sanitize_task_for_output results",
     ),
     ("tools/handlers.py", "tasks_get", "TasksGetOutput", "call"): (
-        "task=self._sanitize_task_for_output(task)",
+        "task=self._sanitize_task_for_output(task, parsed.server_name)",
         "the record ClientManager.get_task returned",
     ),
     ("tools/handlers.py", "tasks_result", "TasksResultOutput", "call"): (
-        "task=self._sanitize_task_for_output(task) if task is not None else None",
+        "task=self._sanitize_task_for_output(task, parsed.server_name) if task is not None else None",
         "the registry record",
     ),
     ("tools/handlers.py", "tasks_cancel", "TasksCancelOutput", "call"): (
@@ -1171,8 +1173,13 @@ async def test_the_cancel_fallback_never_reports_a_wire_duration_as_seconds() ->
         connection=None,
     )
     ok, task, _ = await manager.cancel_task(SERVER, "t1")
-    assert ok and task is not None
+    assert not ok and task is not None
     assert task.ttl in (None, 300.0) and task.poll_interval in (None, 2.5), task
+    # the fallback itself: a teardown records a task it lets go of
+    assert await manager.cancel_active_tasks(SERVER) == (1, [])
+    record = manager.get_task_record(SERVER, "t1")
+    assert record is not None and record.status == "cancelled"
+    assert (record.ttl, record.poll_interval) == (None, None), record
 
 
 @pytest.mark.asyncio

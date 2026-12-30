@@ -1,9 +1,10 @@
 # Pipeline Bootstrap Harness Shims
 
 The pipeline-bootstrap workflow (`.github/workflows/pipeline-bootstrap.yml`,
-step "Install agent shims") copies three shims named `codex`, `claude`, and
-`gemini` into `$RUNNER_TEMP/agent-bin`, marks them executable, and puts that
-directory on `PATH`, so `pipeline-init` and governed-pipeline harness dispatch
+step "Install agent shims", skipped on a dry run) copies this directory (the
+`codex`, `claude` and `gemini` shims and the `lib/` they import) into
+`$RUNNER_TEMP/agent-bin`, marks the shims executable, and puts that directory
+on `PATH`, so `pipeline-init` and governed-pipeline harness dispatch
 can find the expected binary names while routing agent execution through the
 workers subscription host. The files are tracked without the executable bit
 (mode 100644), so outside the workflow run them with `node`.
@@ -39,6 +40,10 @@ project's `docs/architecture/agent-shim-argv.md` (it is not in this
 repository). The parser is `lib/worker-shim.mjs`; any flag outside its
 `VALUE_FLAGS` / `BOOLEAN_FLAGS` sets exits 2.
 
+The shim only forwards these flags to the worker; `--output-last-message` does
+not create a file on the runner. A prompt that starts with `-` (`codex exec`,
+`claude`) or `--` (`gemini`) exits 2; for Codex, send it on stdin with `-`.
+
 Codex:
 
 ```sh
@@ -66,14 +71,15 @@ gemini --resume <session_id> -p "prompt" --output-format json
 
 ## Exit Codes
 
-- exit 1: worker auth failed, worker rejected the request, or the terminal
-  worker event reports harness failure.
+- exit 1: worker auth failed, worker rejected the request, or the worker sent an
+  `error` event (its text is not printed).
 - exit 2: local usage error, missing prompt, unsupported argv, missing
   `WORKER_BASE_URL`, or missing `WORKER_API_KEY`.
 - exit 3: worker infrastructure failure, 5xx response, network failure, or
   malformed SSE.
 
-Successful terminal `exit` events mirror the worker-provided code.
+An `exit` event returns the worker's own code, zero or not, so a worker's 1, 2
+or 3 looks the same as the shim's.
 
 ## Local Smoke
 

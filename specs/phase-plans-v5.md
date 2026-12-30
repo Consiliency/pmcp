@@ -1,5 +1,8 @@
 # Phase roadmap v5
 
+> **Status (2026-12-26):** shipped in 1.13.0. Unticked boxes below were never
+> updated.
+
 ## Context
 
 PMCP's original progressive-disclosure goal included a CLI-first path: when PMCP

@@ -23,11 +23,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from pmcp import cli
 from pmcp.client.manager import ClientManager, ManagedClient
 from pmcp.config.loader import load_configs, load_modern_peer_config
 from pmcp.config.modern import MODERN_BASE_REVISION, ModernPeerConfig
+from pmcp.manifest.installer import JobManager
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import (
     MODERN_CHANGE_NOT_APPLIED,
@@ -113,6 +115,8 @@ class _Env:
         self.operator.parent.mkdir()
         self.write({})
         monkeypatch.setenv("PMCP_CONFIG", str(self.operator))
+        # No install that an earlier test of this process left behind.
+        monkeypatch.setattr(JobManager, "_instance", None)
         self.manager = ClientManager()
         self.recorder = _Recorder()
         # V0: only the consumer is replaced.
@@ -536,15 +540,27 @@ async def _inbound_claim(
         {"force": True, "route_allowlist": ["tools/call"], "origin": ORIGIN},
     ]
     for claim in claims:
-        output = await env.refresh(**claim)
-        assert output.ok
+        # An argument refresh does not declare is refused (Consiliency/pmcp#236).
+        with pytest.raises(ValidationError) as refused:
+            await env.refresh(**claim)
+        assert {e["type"] for e in refused.value.errors()} == {"extra_forbidden"}
         assert env.recorder.calls == []
         assert env.gateway._modern_config is None
+    # The same claim inside the arguments it does declare changes nothing.
+    declared = {
+        "source": "custom",
+        "force": True,
+        "reason": json.dumps({"mcpServers": {"peer": _peer()}}),
+    }
+    output = await env.refresh(**declared)
+    assert output.ok
+    assert env.recorder.calls == []
+    assert env.gateway._modern_config is None
     assert env.loaded() is None
     assert "modern_peer" not in (await env.cli_status(capsys))
-    # Positive control: the operator's definition, under the same claims.
+    # Positive control: the operator's definition, under the same claim.
     env.write({"legacy": LEGACY, "peer": _peer()})
-    output = await env.refresh(**claims[0])
+    output = await env.refresh(**declared)
     assert output.ok and len(env.recorder.calls) == 1
     assert env.recorder.calls[0][1] == env.loaded()
 

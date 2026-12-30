@@ -17,9 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import pytest
 
-from pmcp.client.manager import ClientManager, ManagedClient
+from pmcp.client.manager import ClientManager, DownstreamError, ManagedClient
 from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.manifest.loader import Manifest, ServerConfig
 from pmcp.policy.policy import PolicyManager
@@ -386,6 +387,51 @@ async def test_an_error_answer_from_a_connected_server_fails_the_list() -> None:
         assert not out.ok and "the listing broke" in str(out.errors)
 
 
+async def test_an_error_answer_fails_the_list_when_the_server_exits_after_it() -> None:
+    """Its connection was gone by the time the answer was looked at, and the
+    list then left the server out as if it had not answered."""
+    tools, manager, _asked = _tasks_gateway()
+
+    async def send(managed: ManagedClient, *_args: Any, **_: Any) -> Any:
+        del manager._clients[managed.status.name]
+        raise DownstreamError("the listing broke", code=-32603)
+
+    manager._send_request = send  # type: ignore[method-assign, assignment]
+    out = await tools.tasks_list({})
+    assert not manager.can_list_tasks("d-tasks")
+    assert not out.ok and out.errors == ["the listing broke"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionError("Server d-tasks disconnected"),
+        anyio.ClosedResourceError(),
+        anyio.BrokenResourceError(),
+    ],
+    ids=lambda failure: type(failure).__name__,
+)
+async def test_a_connection_that_breaks_before_the_status_says_so_is_skipped(
+    failure: Exception,
+) -> None:
+    tools, manager, asked = _tasks_gateway()
+    answer = manager._send_request
+
+    async def send(managed: ManagedClient, method: str, params: Any, **_: Any) -> Any:
+        if managed.status.name == "d-tasks":
+            raise failure
+        return await answer(managed, method, params)
+
+    manager._send_request = send  # type: ignore[method-assign, assignment]
+    out = await tools.tasks_list({})
+    assert manager.can_list_tasks("d-tasks")  # still looks connected
+    assert out.ok, out.errors
+    assert [task.task_id for task in out.tasks] == ["t-e-tasks"]
+    assert asked == ["e-tasks"]
+    named = await tools.tasks_list({"server_name": "d-tasks"})
+    assert not named.ok and named.errors
+
+
 async def test_an_error_from_a_connected_server_still_fails_the_list() -> None:
     tools, manager, _asked = _tasks_gateway()
 
@@ -488,6 +534,52 @@ async def test_only_confirmed_cancels_count_as_cancelled(
     assert "svc" not in manager._clients
 
 
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_an_update_reports_what_its_restart_did_with_the_tasks(
+    restarted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also when the key was deleted meanwhile, and the server is stopped
+    instead of restarted."""
+    tools, manager, sent = _busy_gateway(monkeypatch)
+    config = ResolvedServerConfig(
+        name="svc",
+        source="custom",
+        config=LocalMcpServerConfig(command="npx", args=["-y", "@acme/svc"]),
+    )
+    refusal = LifecycleServerOutput(
+        ok=False,
+        server="svc",
+        action="restart",
+        prior_status="online",
+        new_status="online",
+        message="Server 'svc' requires authentication.",
+        auth_state="missing_auth",
+    )
+    # What the update resolves: before the probe, before the refresh, after it.
+    last = (config, None, "configured") if restarted else (None, refusal, "configured")
+    found = iter([(config, None, "configured")] * 2 + [last])
+    monkeypatch.setattr(
+        tools, "_resolve_lifecycle_target", lambda *_a, **_k: next(found)
+    )
+
+    async def answers(value: Any) -> Any:
+        return value
+
+    monkeypatch.setattr(
+        tools, "_run_update_probe_command", lambda *_a, **_k: answers((True, "ok"))
+    )
+    monkeypatch.setattr(tools, "refresh", lambda *_a: answers(SimpleNamespace(ok=True)))
+    monkeypatch.setattr(
+        handlers, "get_package_version", lambda *_a, **_k: answers(("1.2.3", "npm"))
+    )
+    out = await tools.update_server({"server_name": "svc", "force": True})
+    assert next(found, None) is None
+    assert (out.ok, out.restarted) == (restarted, restarted), out
+    assert sent == list(_ANSWERS)
+    assert (out.cancelled_task_count, out.skipped_task_count) == (1, 3)
+    assert "svc" not in manager._clients
+
+
 async def test_a_refused_disconnect_cancels_and_skips_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -506,27 +598,72 @@ async def test_a_refused_disconnect_cancels_and_skips_nothing(
     "answer",
     [
         {"isError": True, "content": [{"type": "text", "text": "no"}]},
+        {"isError": True, "task": {"taskId": "a-confirmed", "status": "cancelled"}},
         {"task": {"taskId": 7, "status": "working"}},
         {},
     ],
-    ids=["error-result", "unusable-task", "empty"],
+    ids=["error-result", "error-result-with-task", "unusable-task", "empty"],
 )
 async def test_an_answer_without_a_usable_task_confirms_no_cancel(
     answer: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Neither `gateway.tasks_cancel` nor a forced teardown's count says that
+    the task was cancelled. The task stays tracked, so a second cancel is sent
+    and not answered "already terminal"."""
     tools, manager, _sent = _busy_gateway(monkeypatch)
     config = manager._clients["svc"].config
     monkeypatch.setattr(
         tools, "_resolve_lifecycle_config", lambda *_a, **_k: (config, None)
     )
 
-    async def send(*_args: Any, **_: Any) -> Any:
+    sent: list[str] = []
+
+    async def send(_client: Any, _method: str, params: Any, **_: Any) -> Any:
+        sent.append(params["taskId"])
         return answer
 
     manager._send_request = send  # type: ignore[method-assign, assignment]
-    # The call that cancels one task answers as it did.
-    one = await tools.tasks_cancel({"server_name": "svc", "task_id": "a-confirmed"})
-    assert one.ok and one.task is not None and one.task.status == "cancelled"
+    for asked in (1, 2):
+        one = await tools.tasks_cancel({"server_name": "svc", "task_id": "a-confirmed"})
+        assert sent == ["a-confirmed"] * asked
+        assert not one.ok and one.status == "unconfirmed", one
+        assert one.errors == [one.message] and "may still be running" in one.message
+        assert one.task is not None and one.task.status == "working"
+        assert tools._audit_events[-1].outcome == "failure"
     out = await tools.disconnect_server({"server_name": "svc", "force": True})
     assert out.ok, out
-    assert (out.cancelled_task_count, out.skipped_task_count) == (0, 4)
+    assert (out.cancelled_task_count, out.skipped_task_count) == (0, 5)
+
+
+@pytest.mark.parametrize(
+    "task_id, ok, status, known, message",
+    [
+        ("a-confirmed", True, "cancelled", "cancelled", "Task cancelled"),
+        ("b-finished", True, "completed", "completed", "already finished: completed"),
+        ("c-still-working", False, "unconfirmed", "working", "has not finished"),
+        ("d-other", False, "unconfirmed", "working", "may still be running"),
+    ],
+)
+async def test_a_cancel_reports_what_the_server_confirmed(
+    task_id: str,
+    ok: bool,
+    status: str,
+    known: str,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One rule with the counts of a forced teardown, above."""
+    tools, manager, sent = _busy_gateway(monkeypatch)
+    out = await tools.tasks_cancel({"server_name": "svc", "task_id": task_id})
+    assert sent == [task_id]
+    assert (out.ok, out.status) == (ok, status), out
+    assert message in out.message
+    assert out.task is not None
+    assert (out.task.task_id, out.task.status) == (task_id, known)
+    assert out.errors == (None if ok else [out.message])
+    record = manager.get_task_record("svc", task_id)
+    assert record is not None and record.status == known
+    # A finished task is not asked about again, and keeps its own status.
+    again = await tools.tasks_cancel({"server_name": "svc", "task_id": task_id})
+    assert (again.ok, again.status) == (ok, status)
+    assert sent == [task_id] * (1 if ok else 2)

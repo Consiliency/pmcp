@@ -1,7 +1,7 @@
 {
   "schema": "pmcp.skills.first-party.v1",
   "distribution": "pmcp",
-  "version": "4.0.1",
+  "version": "5.0.0",
   "skills": [
     {
       "uri": "skill://pmcp/gateway-health/SKILL.md",
@@ -17,15 +17,15 @@
       "resources": [
         {
           "uri": "skill://pmcp/gateway-health/SKILL.md",
-          "size": 1077,
-          "digest": "sha256:5ed27277e2aaa345c9137468dfe33ce41a116004bd6983ace313d5c562fc98e4",
+          "size": 2268,
+          "digest": "sha256:bc956f9857e96dc2aa23143b9f45a8d257686daa9210cbc154b399bf352006ce",
           "mimeType": "text/markdown",
           "representation": "text"
         },
         {
           "uri": "skill://pmcp/gateway-health/references/health-fields.md",
-          "size": 894,
-          "digest": "sha256:ab54158e995641e9d682d9892ad6325846b195ada355c438e639ec21a2dfdf71",
+          "size": 3000,
+          "digest": "sha256:16026461fce210dc427c12bf9361ef247b4d9640564bc5c6a5e24303c90bba18",
           "mimeType": "text/markdown",
           "representation": "text"
         }

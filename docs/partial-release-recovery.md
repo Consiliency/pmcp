@@ -21,8 +21,9 @@ read-only checks below. No automatic recovery exists.
 
 ## How a release runs
 
-`.github/workflows/release.yml` has three jobs. It is the only workflow that a
-tag starts (`TAG_TRIGGERED_WORKFLOWS` in `scripts/check_workflows.py`).
+`.github/workflows/release.yml` has three jobs. It is the only workflow that a tag
+starts (`TAG_TRIGGERED_WORKFLOWS` in `scripts/check_workflows.py`), and it
+publishes no container image.
 
 | Job | What becomes public | What it checks first |
 |---|---|---|
@@ -179,8 +180,8 @@ when a step failed after its upload finished.
 
 **What is refused.** Nothing about the files: `verify` accepts a complete, equal
 asset set. In the same attempt, the `Create GitHub Release` step then rewrites the
-release title and notes and uploads nothing. A later attempt with the same bundle
-is still refused as an old attempt.
+release title and notes and uploads nothing. It never publishes a draft. A later
+attempt with the same bundle is still refused as an old attempt.
 
 **Safe next step.** None for the files. Record the read-only checks and leave the
 run as it is.

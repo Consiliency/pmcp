@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from pmcp.env_store import read_env_file
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.manifest.environment import CLIInfo
 from pmcp.manifest.loader import CLIAlternative, Manifest, ServerConfig
 from pmcp.manifest.package_identity import NPM_REGISTRY, PackageIdentity
@@ -26,7 +27,7 @@ from pmcp.manifest.registry import (
 )
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.loader import StartupObservation, manifest_server_to_config
-from pmcp.errors import GatewayException
+from pmcp.errors import GatewayException, StdioLineLimitExceeded
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import (
     GatewayTools,
@@ -389,7 +390,9 @@ class MockClientManager(TaskReplyDouble):
                 if not (s.name == name and s.status == ServerStatusEnum.LAZY)
             ]
 
-    async def connect_all(self, configs: list[Any], retry: bool = True) -> list[str]:
+    async def connect_all(
+        self, configs: list[Any], retry: bool = True, *, request: int | None = None
+    ) -> list[str]:
         self.events.append("connect")
         self.connected_configs.extend(configs)
         for config in configs:
@@ -413,8 +416,17 @@ class MockClientManager(TaskReplyDouble):
         )
         return []
 
+    def is_outranked(self, name: str, request: int) -> bool:
+        return False
+
     async def disconnect_server(
-        self, name: str, force: bool = False, *, task_counts: Any = None
+        self,
+        name: str,
+        force: bool = False,
+        *,
+        task_counts: Any = None,
+        request: int | None = None,
+        replacing: bool = False,
     ) -> tuple[bool, int, str | None]:
         self.events.append(f"disconnect_server:{name}:{force}")
         pending = self.get_pending_requests(name)
@@ -3683,16 +3695,16 @@ class TestCapabilityAndProvision:
             version="1.0",
             cli_alternatives={},
             servers={
-                "browser-use": ServerConfig(
-                    name="browser-use",
-                    description="Browser Use",
-                    keywords=["browser-use"],
+                "needs-key": ServerConfig(
+                    name="needs-key",
+                    description="Needs a key",
+                    keywords=["needs-key"],
                     install={},
                     command="uvx",
-                    args=["--from", "browser-use[cli]", "browser-use", "--mcp"],
+                    args=["--from", "needs-key-mcp", "needs-key"],
                     requires_api_key=True,
                     env_var="OPENAI_API_KEY",
-                    env_instructions="Set OPENAI_API_KEY or ANTHROPIC_API_KEY",
+                    env_instructions="Set OPENAI_API_KEY",
                 )
             },
             discovery_queue_path=".mcp-gateway/discovery_queue.json",
@@ -3701,18 +3713,17 @@ class TestCapabilityAndProvision:
         monkeypatch.setattr("pmcp.tools.handlers.load_manifest", lambda **_k: manifest)
         monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: [])
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         # Prevent the credential lookup from reading the user store on disk
         monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
 
-        result = await gateway_tools.provision({"server_name": "browser-use"})
+        result = await gateway_tools.provision({"server_name": "needs-key"})
 
         assert result.ok is False
         assert result.needs_api_key is True
         assert result.auth_required is True
         assert result.auth_mode == "api_key"
         assert result.auth_state == "missing_auth"
-        assert result.alternative_env_vars == ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+        assert result.alternative_env_vars == ["OPENAI_API_KEY"]
 
     @pytest.mark.asyncio
     async def test_auth_connect_stores_credential(self, tmp_path: Path, monkeypatch):
@@ -3728,13 +3739,13 @@ class TestCapabilityAndProvision:
             version="1.0",
             cli_alternatives={},
             servers={
-                "browser-use": ServerConfig(
-                    name="browser-use",
-                    description="Browser Use",
-                    keywords=["browser-use"],
+                "needs-key": ServerConfig(
+                    name="needs-key",
+                    description="Needs a key",
+                    keywords=["needs-key"],
                     install={},
                     command="uvx",
-                    args=["browser-use"],
+                    args=["needs-key"],
                     requires_api_key=True,
                     env_var="OPENAI_API_KEY",
                     env_instructions="Set OPENAI_API_KEY",
@@ -3750,7 +3761,7 @@ class TestCapabilityAndProvision:
 
         result = await gateway_tools.auth_connect(
             {
-                "server_name": "browser-use",
+                "server_name": "needs-key",
                 "credential": "test-token",
                 "scope": "user",
             }
@@ -4750,16 +4761,10 @@ class TestSearchRegistryAndRegister:
             ),
         ]
 
-        async def fake_matches(
-            query: str, *, limit: int = 8
-        ) -> list[RegistryServerEntry]:
-            return fake_entries[:limit]
+        async def fake_load(*search: str) -> RegistryCache:
+            return RegistryCache("v", "endpoint", "never", servers=fake_entries)
 
-        monkeypatch.setattr(
-            gateway_tools,
-            "_registry_matches",
-            fake_matches,
-        )
+        monkeypatch.setattr(gateway_tools, "_load_registry_candidates", fake_load)
 
         result = await gateway_tools.search_registry({"query": "github"})
 
@@ -4828,12 +4833,10 @@ class TestSearchRegistryAndRegister:
     async def test_search_registry_handles_empty_results(
         self, gateway_tools: GatewayTools, monkeypatch
     ) -> None:
-        async def fake_matches(
-            query: str, *, limit: int = 8
-        ) -> list[RegistryServerEntry]:
-            return []
+        async def fake_load(*search: str) -> RegistryCache:
+            return RegistryCache("v", "endpoint", "never")
 
-        monkeypatch.setattr(gateway_tools, "_registry_matches", fake_matches)
+        monkeypatch.setattr(gateway_tools, "_load_registry_candidates", fake_load)
 
         result = await gateway_tools.search_registry({"query": "nonexistent-xyz-tool"})
 
@@ -4864,7 +4867,48 @@ class TestSearchRegistryAndRegister:
         assert "@modelcontextprotocol/server-github@2025.4.8" in config.args
         assert config.requires_api_key is True
         assert config.env_var == "GITHUB_TOKEN"
-        assert "gateway.provision" in (result.next_step or "")
+        assert "gateway.connect_server" in (result.next_step or "")
+
+    @pytest.mark.asyncio
+    async def test_auth_connect_names_the_tool_that_starts_the_server(
+        self,
+        gateway_tools: GatewayTools,
+        fake_npm_registry: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A registered server is started by connect_server, not provision."""
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        # Set first, so that the value auth_connect publishes is undone.
+        monkeypatch.setenv("ACME_TOKEN", "")
+        monkeypatch.delenv("ACME_TOKEN")
+        fake_npm_registry["@acme/mcp"] = "1.0.0"
+        await gateway_tools.register_discovered_server(
+            {"package": "@acme/mcp", "server_name": "acme", "env_vars": ["ACME_TOKEN"]}
+        )
+
+        stored = await gateway_tools.auth_connect(
+            {"server_name": "acme", "credential": "acme-test-value"}
+        )
+        assert stored.ok is True
+        assert "gateway.connect_server" in stored.message
+        assert stored.next_step == "gateway.connect_server(server_name='acme')"
+
+        signed_in = {
+            "auth_mode": "url_elicitation",
+            "elicitation_id": "e1",
+            "consent_acknowledged": True,
+        }
+        for server_name, tool in (
+            ("acme", "gateway.connect_server"),
+            ("github", "gateway.provision"),
+        ):
+            result = await gateway_tools.auth_connect(
+                {"server_name": server_name, **signed_in}
+            )
+            assert f"{tool}(server_name=" in (result.next_step or "")
 
     @pytest.mark.asyncio
     async def test_register_then_provision_flow(
@@ -4894,11 +4938,13 @@ class TestSearchRegistryAndRegister:
         # The package gate runs before the credential check (#230), so an
         # unapproved package is refused before any key is asked for. Approve
         # the registered identity so this flow reaches the credential check.
-        approve_package(gateway_tools._discovered_server_identities["github-ext"])
+        approve_package(
+            gateway_tools._discovered_server_identities["github-ext"], ["GITHUB_TOKEN"]
+        )
 
         result = await gateway_tools.provision({"server_name": "github-ext"})
 
-        # Should fail because GITHUB_TOKEN is not set
+        # Should fail because no GITHUB_TOKEN is stored for the package
         assert result.ok is False
         assert result.needs_api_key is True
         assert result.env_var == "GITHUB_TOKEN"
@@ -5161,7 +5207,7 @@ class TestUpdateServerVersionRepair:
         # whenever update_server refuses for any unrelated earlier reason, so
         # on its own it does not pin what it claims (ah board review).
         assert result.package_type == "unknown"
-        assert "uvx --not-a-real-uv-flag some-package" in result.message
+        assert "cannot read its option `--not-a-real-uv-flag`" in result.message
         assert probes == [], (
             "update_server built a probe from a command line whose package is "
             f"unidentifiable -- an unlisted flag's value could be anything: {probes}"
@@ -5217,7 +5263,7 @@ class TestUpdateServerVersionRepair:
         # "could not determine package manager ... Supported managers: npm" --
         # a contradiction from the user's side, since npm IS supported. The
         # real reason is that this command line names no registry package.
-        assert "npm run mcp" in result.message
+        assert "npm run ..." in result.message
         assert probes == [], (
             "update_server executed a probe built from a package.json SCRIPT "
             f"name -- `npx -y mcp@latest` would install from the registry: {probes}"
@@ -6176,6 +6222,11 @@ class TestUpdateServerVersionRepair:
         # pypi/uvx inline == pin.
         assert detect("pypi", "uvx", ["srv==1.2.3"], None, None) == "1.2.3"
         assert detect("pypi", "uvx", ["srv"], None, None) is None
+        assert detect("pypi", "uvx", ["srv@1.2.3"], None, None) == "1.2.3"
+        assert detect("pypi", "uvx", ["--from", "srv@1.2", "x"], None, None) == "1.2"
+        assert detect("pypi", "uvx", ["srv@latest"], None, None) is None
+        assert detect("pypi", "uvx", ["python@3.12", "-m", "x"], None, None) is None
+        assert detect("pypi", "uvx", ["--with", "a@1.2", "srv"], None, None) is None
 
         # Consiliency/pmcp#182: identity and pin must read the SAME uvx token.
         #
@@ -6292,6 +6343,27 @@ class TestInvokeErrorPaths:
         assert len((result.errors or [""])[0]) < 2000
 
     @pytest.mark.asyncio
+    async def test_invoke_over_a_size_limit_suggests_what_to_do(self) -> None:
+        """Consiliency/pmcp#357: not "check tool arguments and server status".
+        Each transport's error names the setting that transport reads."""
+        settings = {"PMCP_STDIO_READ_LIMIT", "PMCP_MAX_SSE_EVENT_SIZE_BYTES"}
+        cases = (
+            (StdioLineLimitExceeded(4096), "PMCP_STDIO_READ_LIMIT"),
+            (SseEventLimitExceeded(4096), "PMCP_MAX_SSE_EVENT_SIZE_BYTES"),
+        )
+        for raised, setting in cases:
+            gt = self._make_gateway_tools(call_tool_side_effect=raised)
+            result = await gt.invoke({"tool_id": "svc::do_thing", "arguments": {}})
+            assert result.ok is False
+            error = json.loads((result.errors or [""])[0])
+            assert error["code"] == "E302"
+            assert error["message"] == str(raised)
+            assert "less at a time" in error["suggestion"]
+            assert {name for name in settings if name in error["suggestion"]} == {
+                setting
+            }
+
+    @pytest.mark.asyncio
     async def test_invoke_missing_required_arg(self) -> None:
         tool = self._make_tool(required_fields=["q"])
         gt = self._make_gateway_tools(tool=tool)
@@ -6339,7 +6411,7 @@ class TestInvokeErrorPaths:
             {
                 "tool_id": "tenant-code-mode::run_script",
                 "arguments": {},
-                "trace_context": {"authorization": "Bearer should-not-log"},
+                "_meta": {"authorization": "Bearer should-not-log"},
             }
         )
         health = await gt.health()

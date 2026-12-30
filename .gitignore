@@ -56,6 +56,8 @@ Thumbs.db
 .env
 .env.local
 .env.*.local
+# Project credential store written by `pmcp secrets` and gateway.auth_connect
+.env.pmcp
 
 # MCP config (contains API keys)
 .mcp.json

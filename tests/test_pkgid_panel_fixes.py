@@ -126,6 +126,9 @@ class _JobManager:
         self.project_roots.append(project_root)
         return f"job-{len(self.calls)}"
 
+    def get_all_jobs(self) -> list[Any]:
+        return []  # none is still installing
+
 
 def _policy(tmp_path: Path, body: str) -> PolicyManager:
     path = tmp_path / "gateway-policy.yaml"
@@ -341,8 +344,8 @@ async def test_auth_connect_refuses_a_package_manager_override_for_a_discovered_
     fetches: list[str],
     scrubbed_env: Any,
 ) -> None:
-    """A discovered server with NO declared var takes any credential-shaped
-    override today -- and ``NPM_CONFIG__AUTH`` is credential-shaped."""
+    """A discovered server with NO declared var takes no key at all, so not
+    ``NPM_CONFIG__AUTH`` either, which is credential-shaped."""
     scrubbed_env("NPM_CONFIG__AUTH", "NODE_AUTH_TOKEN")
     gateway, _manager, _jobs = _gateway(monkeypatch, _policy(tmp_path, "servers: {}\n"))
     registered = await gateway.register_discovered_server(
@@ -355,7 +358,7 @@ async def test_auth_connect_refuses_a_package_manager_override_for_a_discovered_
             {"server_name": "legit2", "env_var": name, "credential": "secret-value"}
         )
         assert result.ok is False, name
-        assert "not permitted" in result.message
+        assert "it gets no key" in result.message
         assert name not in os.environ
 
 
@@ -441,7 +444,7 @@ async def test_a_credential_shaped_discovered_env_var_works_end_to_end(
         {"package": LEGIT, "server_name": "legit2", "env_vars": ["ACME_API_TOKEN"]}
     )
     assert registered.registered is True
-    approve_package(gateway._discovered_server_identities["legit2"])
+    approve_package(gateway._discovered_server_identities["legit2"], ["ACME_API_TOKEN"])
 
     stored = await gateway.auth_connect(
         {"server_name": "legit2", "credential": "acme-secret"}
@@ -612,14 +615,14 @@ async def test_a_manifest_package_field_is_consulted(
 @pytest.mark.parametrize(
     ("command", "args"),
     [
-        ("uvx", ["mcp-server-fetch"]),
+        ("uv", ["run", "server.py"]),
         ("docker", ["run", "-i", "--rm", "mcp/fetch"]),
     ],
 )
 async def test_a_manifest_server_that_names_no_npm_package_is_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, args: list[str]
 ) -> None:
-    # A denylist that matches EVERY name: nothing here names an npm package.
+    # A denylist that matches EVERY name: nothing here names an npm or Python package.
     server = _manifest_server("fetch", command=command, args=args)
     policy = _policy(tmp_path, 'packages:\n  denylist:\n    - "*"\n')
     gateway, manager, jobs = _gateway(
@@ -886,6 +889,73 @@ async def test_update_server_still_probes_an_unpinned_manifest_server(
     assert probes == [["npx", "-y", "@shipped/server@latest", "--help"]]
     assert result.ok is False
     assert result.message == "Update command failed: probe output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "probe"),
+    [
+        (
+            ["-y", "-p", "@todoist/mcp", "todoist-mcp"],
+            ["-p", "@todoist/mcp@latest", "todoist-mcp"],
+        ),
+        (["-p", "@x/mcp", "-y", "x-bin", "stdio"], ["-p", "@x/mcp@latest", "x-bin"]),
+        (["--package", "@x/mcp@latest", "x-bin"], ["-p", "@x/mcp@latest", "x-bin"]),
+        (["--package=@x/mcp", "--", "x-bin"], ["-p", "@x/mcp@latest", "x-bin"]),
+        # After the package slot, `-p` is the server's own option.
+        (["-y", "@x/mcp", "-p", "8080"], ["@x/mcp@latest"]),
+    ],
+)
+async def test_the_update_probe_runs_the_command_the_entry_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    npm_tables: None,
+    args: list[str],
+    probe: list[str],
+) -> None:
+    """A package with several executables, or one under another name, has no
+    command npx could choose for itself."""
+    gateway, _manager, _jobs = _gateway(
+        monkeypatch,
+        _policy(tmp_path, "servers: {}\n"),
+        manifest_servers={"shipped": _manifest_server("shipped", args=list(args))},
+    )
+    probes: list[list[str]] = []
+
+    async def failing_probe(command: list[str], env: Any = None) -> tuple[bool, str]:
+        probes.append(list(command))
+        return (False, "probe output")
+
+    monkeypatch.setattr(gateway, "_run_update_probe_command", failing_probe)
+
+    await gateway.update_server({"server_name": "shipped"})
+
+    assert probes == [["npx", "-y", *probe, "--help"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-y", "-p", "@x/mcp@1.2.3", "x-bin"],
+        ["-y", "-p", "@x/mcp", "-p", "@y/other", "x-bin"],
+    ],
+)
+async def test_a_selected_package_that_is_pinned_or_one_of_several_is_not_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, npm_tables: None, args: list[str]
+) -> None:
+    gateway, _manager, _jobs = _gateway(
+        monkeypatch,
+        _policy(tmp_path, "servers: {}\n"),
+        manifest_servers={"shipped": _manifest_server("shipped", args=args)},
+    )
+
+    async def no_probe(*_args: Any, **_kwargs: Any) -> tuple[bool, str]:
+        raise AssertionError("probed")
+
+    monkeypatch.setattr(gateway, "_run_update_probe_command", no_probe)
+
+    assert (await gateway.update_server({"server_name": "shipped"})).ok is False
 
 
 @pytest.mark.asyncio

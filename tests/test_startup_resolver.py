@@ -9,6 +9,7 @@ import pytest
 from pmcp.config.loader import (
     StartupSkipReason,
     resolve_startup_configs,
+    startup_skip_message,
 )
 from pmcp.manifest.loader import ServerConfig
 from pmcp.types import (
@@ -157,6 +158,42 @@ def test_unknown_auto_start_and_provisioned_names_are_skipped() -> None:
     ]
 
 
+@pytest.mark.parametrize("removed", ["okta", "wordpress"])
+def test_the_skip_message_names_an_entry_pmcp_has_removed(removed: str) -> None:
+    result = resolve_startup_configs(
+        [],
+        manifest_servers={},
+        provisioned_server_names={removed, "an-overlays-own-name"},
+    )
+    overlay, gone = [startup_skip_message("startup", s) for s in result.skipped]
+
+    assert f"server '{removed}'" in gone and "no longer has it" in gone
+    assert "an-overlays-own-name" not in overlay
+    # It may also be a server that an agent registered.
+    assert "overlay" not in overlay and "is not in pmcp's catalog" in overlay
+    assert "no longer has it" not in overlay
+    assert "add an entry of your own" in overlay and "\n" not in overlay
+    # The guide says what to do about each; an own entry may not be the answer.
+    assert gone.endswith("no longer has it. See MIGRATING.md for what to do")
+    assert "entry of your own" not in gone
+
+    # pmcp ships it, so only the manifest could not be loaded: no such advice.
+    (shipped,) = resolve_startup_configs(
+        [], manifest_servers={}, provisioned_server_names={"fetch"}
+    ).skipped
+    assert startup_skip_message("startup", shipped).endswith(
+        "server 'fetch' from provisioned: unknown_provisioned"
+    )
+
+    own = resolve_startup_configs(
+        [local_config(removed)],
+        manifest_servers={},
+        is_server_allowed=lambda _name: False,
+    )
+    (denied,) = [startup_skip_message("startup", s) for s in own.skipped]
+    assert denied.endswith("policy_denied")
+
+
 def test_policy_denied_server_is_excluded_with_skip_reason() -> None:
     result = resolve_startup_configs(
         [local_config("denied")],
@@ -168,6 +205,33 @@ def test_policy_denied_server_is_excluded_with_skip_reason() -> None:
     assert len(result.skipped) == 1
     assert result.skipped[0].name == "denied"
     assert result.skipped[0].reason == StartupSkipReason.POLICY_DENIED
+
+
+def test_a_package_check_that_raises_skips_only_the_entry_it_was_asked_about() -> None:
+    asked: list[str] = []
+
+    def package_refusal(server: ServerConfig) -> str | None:
+        asked.append(server.name)
+        if server.name == "broken":
+            raise RuntimeError("unreadable")
+        return "not allowed" if server.name == "refused" else None
+
+    names = ("broken", "refused", "running", "eager", "lazy")
+    result = resolve_startup_configs(
+        [],
+        manifest_servers={name: manifest_server(name) for name in names},
+        enabled_auto_start={"broken", "refused", "eager"},
+        package_refusal=package_refusal,
+        running={"running"},
+    )
+
+    assert [skip.name for skip in result.skipped] == ["broken", "refused"]
+    assert {skip.reason for skip in result.skipped} == {StartupSkipReason.POLICY_DENIED}
+    assert all(skip.remedy for skip in result.skipped)
+    assert [config.name for config in result.eager_configs] == ["eager"]
+    # A lazy entry is judged when it starts, unless it is running already.
+    assert [config.name for config in result.lazy_configs] == ["running", "lazy"]
+    assert "lazy" not in asked
 
 
 def test_missing_auth_eager_manifest_server_is_skipped() -> None:

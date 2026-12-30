@@ -7,14 +7,16 @@ from datetime import datetime
 from enum import Enum
 import math
 import re
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
     PrivateAttr,
+    SecretStr,
     field_validator,
     model_validator,
 )
@@ -117,15 +119,20 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
     ),
     "credential_unavailable": AuthStateSemanticsInfo(
         meaning=(
-            "PMCP could not determine the server's credential (for example its "
-            "user store exists but cannot be read), so it refuses to start the "
-            "server rather than start it without the credential or with a "
-            "fallback value."
+            "PMCP refuses to start the server. Either it could not determine the "
+            "server's credential (for example its user store exists but cannot be "
+            "read), and starts nothing without the credential or with a fallback "
+            "value; or the server's MCP config entry cannot be used "
+            "(command_required, entry_unusable, config_unreadable, "
+            "overlay_reference_unused, url_not_set), and nothing "
+            "else is started under its name."
         ),
         primary_next_action=(
-            "Fix the condition named by credential_reason (for store_unreadable: "
-            "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
-            "connect_server or restart_server."
+            "Follow next_step if there is one. Otherwise fix the condition named "
+            "by credential_reason (for store_unreadable: make "
+            "~/.config/pmcp/pmcp.env a readable regular file; after an edit of an "
+            "MCP config file, run gateway.refresh), then retry "
+            "gateway.connect_server or gateway.restart_server."
         ),
         evidence_fields=["credential_reason", "errors", "next_step"],
     ),
@@ -185,7 +192,14 @@ class GatewayArguments(BaseModel):
     this base marks which models are agent-facing argument contracts. Models
     that parse *downstream* data (McpTaskInfo, registry results, .mcp.json)
     must NOT use this base.
+
+    An argument no field declares is refused, not dropped: a misspelled
+    ``redact_secrets`` must not return unredacted output as a success. The
+    advertised schemas say so too (``additionalProperties: false``). Arguments
+    for a downstream tool are a free-form ``dict`` field and are not checked.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     @model_validator(mode="before")
     @classmethod
@@ -421,6 +435,11 @@ class RemoteMcpServerConfig(_RefusesAuthCheck):
     client_id_metadata_document_url: str | None = None
     declared_scopes: list[str] = Field(default_factory=list)
     supports_url_elicitation: bool = False
+    #: What else than ``type``, ``url``, ``headers`` and ``trust_tool_hints``
+    #: the entry in the config file has, in words that can be shown. It may be
+    #: a key or another way to sign in, also where pmcp does not use it. Set by
+    #: the loader. Not serialized.
+    other_fields: list[str] = Field(default_factory=list, exclude=True)
 
 
 McpServerConfig = Annotated[
@@ -444,6 +463,17 @@ class McpConfigFile(BaseModel):
         exclude=True,
         validation_alias=AliasChoices("op_path", "opPath"),
     )
+    #: The entries that are not in ``mcpServers`` because pmcp cannot use them:
+    #: what is wrong with each, by name, in fixed words. Set by the loader.
+    _unusable: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    def model_post_init(self, context: Any, /) -> None:
+        # From the validation context: a key of the file cannot set it.
+        self._unusable = dict((context or {}).get("unusable", {}))
+
+    @property
+    def unusable_entries(self) -> dict[str, str]:
+        return self._unusable
 
 
 ConfigSourceName = Literal["project", "user", "custom"]
@@ -591,15 +621,55 @@ class CredentialLookup:
     the credential up again without reading a definition again.
     """
 
-    #: The store keys, in the order they were tried. The last one is the
-    #: variable the server reads (``manifest.loader.credential_lookup_keys``).
+    #: The store keys, in the order they were tried
+    #: (``manifest.loader.credential_lookup_keys``).
     keys: tuple[str, ...]
     #: A tool call does not start the server without it.
     required: bool = False
-    #: Registered by an agent: a reference is never resolved for it.
-    discovered: bool = False
     #: The provider check for a credential this lookup finds.
     auth_check: AuthCheck | None = None
+    #: The child's variables that get the value, first the one the server
+    #: reads. Empty: that variable is the last of ``keys``.
+    env_vars: tuple[str, ...] = ()
+    #: The npm package of a server that an agent found. Then each of
+    #: ``env_vars`` gets the value stored for this package, and is needed.
+    package: str | None = None
+
+    @property
+    def fills(self) -> tuple[str, ...]:
+        return self.env_vars or self.keys[-1:]
+
+
+@dataclass(frozen=True)
+class CredentialFallback:
+    """The operator's own overlay value for the variable a credential lookup
+    fills: what the server gets once the lookup finds nothing.
+
+    It may be a secret, so it is masked wherever it could be shown.
+    """
+
+    value: SecretStr
+    #: The overlay that set it (``secret_refs.SOURCE_KINDS``).
+    source: str
+
+
+#: What a catalog server can do that its user may not expect. ``computer`` is
+#: wide access to the files or the system of the computer pmcp runs on, to real
+#: devices, or to a browser that can use the user's own logins.
+RiskKind = Literal["send", "spend", "delete", "computer"]
+RISK_KINDS: tuple[str, ...] = get_args(RiskKind)
+
+
+@dataclass(frozen=True)
+class ServerRisk:
+    """The ``risk`` decision of one entry of pmcp's shipped manifest.
+
+    An empty ``can`` is a decision too: somebody looked, and found nothing.
+    """
+
+    can: list[RiskKind]
+    #: One sentence for the user. It starts with "It".
+    why: str
 
 
 class ResolvedServerConfig(BaseModel):
@@ -621,6 +691,11 @@ class ResolvedServerConfig(BaseModel):
     #: Why an ``auth_check`` in this entry's config file was refused (always
     #: ``auth_check_not_allowed_here``). Not serialized.
     auth_check_refused: str | None = Field(default=None, exclude=True)
+    #: What pmcp's shipped catalog says this server can do. ``None`` when the
+    #: definition is not the catalog's own. `pmcp.provision_gate` refuses a
+    #: start because of it until the user allows the server. It is not part of
+    #: what makes two configs the same spawn. Not serialized.
+    risk: ServerRisk | None = Field(default=None, exclude=True)
     #: Where each env value pmcp may resolve came from (plan 3.2.3):
     #: ``env key -> source kind`` (``secret_refs.SOURCE_KINDS``). A credential
     #: lookup's key always has an entry; an opted-in server's own-env keys do
@@ -630,9 +705,25 @@ class ResolvedServerConfig(BaseModel):
     #: The lookup behind the credential, also when it found nothing. ``None``
     #: when pmcp looks up none for this server. Not serialized.
     credential_lookup: CredentialLookup | None = Field(default=None, exclude=True)
+    #: What a stored credential took the place of. Not serialized or shown.
+    credential_fallback: CredentialFallback | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)
+    #: Variables the child does not inherit from pmcp's environment, because
+    #: their generic name may hold another service's key
+    #: (``manifest.loader.withheld_env_vars``). A value in ``config.env`` is
+    #: passed all the same. Not serialized.
+    withheld_env: tuple[str, ...] = Field(default=(), exclude=True)
+    #: An agent found and registered this server: its process inherits no key
+    #: (``env_store.sanitized_subprocess_env``). Not serialized.
+    found: bool = Field(default=False, exclude=True)
+    #: The variable of the server's own key when an argument is ``${NAME}`` of it:
+    #: the spawn puts the value there (``manifest.installer.spawn_argv``), and
+    #: ``config.args`` keeps the name. Not serialized.
+    key_argument: str | None = Field(default=None, exclude=True)
     # Loader-derived authority bound to this effective operator definition.
     trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
     #: This entry's modern-peer opt-in, parsed by the loader from an operator
@@ -752,6 +843,10 @@ class PromptInfo(BaseModel):
     raw_metadata: dict[str, Any] | None = None
 
 
+#: The steps of starting a local server.
+StartupPhase = Literal["spawn", "initialize", "list"]
+
+
 class ServerStatus(BaseModel):
     """Status of a connected server."""
 
@@ -763,6 +858,12 @@ class ServerStatus(BaseModel):
     protocol_version: str | None = None
     server_capabilities: dict[str, Any] | None = None
     last_error: str | None = None
+    #: Where the last start of a local server failed; None when it did not, or
+    #: was refused before it began (Consiliency/pmcp#302).
+    startup_phase: StartupPhase | None = None
+    #: What to do when a remote server refused the connection. pmcp's own words,
+    #: set only where it raises `ConnectionRefused`.
+    refusal_advice: str | None = None
     last_connected_at: float | None = None
     # Health monitoring fields
     pending_request_count: int = 0  # Number of in-flight requests
@@ -998,7 +1099,11 @@ class TaskMetadataInput(GatewayArguments):
     """Task metadata for task-augmented tool invocation."""
 
     enabled: bool = Field(
-        default=True, description="Run as an MCP task when the server supports it"
+        default=True,
+        description=(
+            "Run as an MCP task. The call fails if the tool or server does not "
+            "support tasks; false, or no `task`, is a normal call"
+        ),
     )
     metadata: dict[str, Any] | None = Field(
         default=None, description="Opaque task metadata forwarded downstream"
@@ -1045,7 +1150,8 @@ class TasksListInput(GatewayArguments):
 
     server_name: str | None = Field(default=None, description="Optional server filter")
     cursor: str | None = Field(
-        default=None, description="Optional downstream pagination cursor"
+        default=None,
+        description="Downstream pagination cursor; use it together with server_name",
     )
     requestor_context: dict[str, Any] | None = Field(
         default=None, description="Opaque requestor context forwarded downstream"
@@ -1085,7 +1191,10 @@ class TasksResultInput(GatewayArguments):
     server_name: str = Field(min_length=1, description="Server that owns the task")
     task_id: str = Field(min_length=1, description="Opaque downstream task ID")
     options: InvokeOptions | None = Field(
-        default=None, description="Output redaction and truncation options"
+        default=None,
+        description=(
+            "Output redaction and truncation options; timeout_ms is ignored here"
+        ),
     )
     requestor_context: dict[str, Any] | None = Field(
         default=None, description="Opaque requestor context forwarded downstream"
@@ -1144,7 +1253,11 @@ class CatalogFilters(GatewayArguments):
         default=None, description="Filter to tools with any of these tags"
     )
     risk_max: Literal["low", "medium", "high"] | None = Field(
-        default=None, description="Maximum risk level to include"
+        default=None,
+        description=(
+            "Maximum risk level to include; tools of unknown risk are left out "
+            "whenever this is set"
+        ),
     )
 
 
@@ -1283,7 +1396,13 @@ class InvokeOptions(GatewayArguments):
     """Options for tool invocation."""
 
     timeout_ms: int = Field(
-        default=30000, ge=1000, le=300000, description="Timeout in milliseconds"
+        default=30000,
+        ge=1000,
+        le=300000,
+        description=(
+            "How long the server may stay silent, in milliseconds; not a limit "
+            "on the whole call"
+        ),
     )
     max_output_chars: int | None = Field(
         default=None,
@@ -1297,16 +1416,22 @@ class InvokeOptions(GatewayArguments):
     redact_secrets: bool = Field(
         default=False,
         description=(
-            "Redact detected secrets from output. Without options, task "
-            "results are redacted and plain results are not"
+            "Redact text that looks like a secret. Values pmcp resolved from "
+            "1Password references are always redacted; other keys are not. "
+            "Without options, task results are redacted and plain results are "
+            "not; with options, only this flag decides"
         ),
     )
 
 
 class InvokeInput(GatewayArguments):
-    """Input for gateway.invoke."""
+    """Input for gateway.invoke.
 
-    model_config = ConfigDict(populate_by_name=True)
+    Trace context is read from four spellings, together, by
+    ``GatewayTools._extract_trace_context``: ``_meta``, ``meta``,
+    ``trace_context`` and ``traceContext``. Each is a field, so each is
+    accepted here and advertised.
+    """
 
     tool_id: str = Field(
         min_length=1, description='The tool ID in format "server_name::tool_name"'
@@ -1324,22 +1449,35 @@ class InvokeInput(GatewayArguments):
     trace_context: TraceContextInfo | None = Field(
         default=None, description="Trace context forwarded to the downstream server"
     )
-    meta: dict[str, Any] | None = Field(
+    request_meta: dict[str, Any] | None = Field(
         default=None,
         alias="_meta",
         description="Request metadata; trace context keys are forwarded downstream",
+    )
+    meta: dict[str, Any] | None = Field(
+        default=None, description="Another spelling of _meta"
+    )
+    trace_context_camel: dict[str, Any] | None = Field(
+        default=None,
+        alias="traceContext",
+        description="Another spelling of trace_context",
     )
     run_correlation_id: str | None = Field(
         default=None,
         min_length=1,
         max_length=128,
-        description="Scoped-advisor run correlation ID",
+        description=(
+            "Scoped-advisor run correlation ID; send all three correlation "
+            "fields or none (letters, digits and ._:- only)"
+        ),
     )
     seat_correlation_id: str | None = Field(
         default=None,
         min_length=1,
         max_length=128,
-        description="Scoped-advisor seat correlation ID",
+        description=(
+            "Scoped-advisor seat correlation ID; same rules as run_correlation_id"
+        ),
     )
     evidence_label_digest: str | None = Field(
         default=None,
@@ -1349,7 +1487,10 @@ class InvokeInput(GatewayArguments):
         min_length=64,
         max_length=64,
         pattern=r"^[0-9a-f]{64}$",
-        description="SHA-256 digest of the caller evidence label",
+        description=(
+            "SHA-256 digest of the caller evidence label; required with the two "
+            "correlation IDs"
+        ),
     )
 
     @field_validator("run_correlation_id", "seat_correlation_id")
@@ -1390,6 +1531,10 @@ class InvokeOutput(BaseModel):
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
     next_step: str | None = None
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
@@ -1400,14 +1545,15 @@ class RefreshInput(GatewayArguments):
     """Input for gateway.refresh."""
 
     source: Literal["claude_config", "custom"] | None = Field(
-        default=None, description="Config source to reload from"
+        default=None,
+        description="Ignored; every config source is always reloaded",
     )
     reason: str | None = Field(
         default=None, description="Reason for refresh (for logging)"
     )
     force: bool = Field(
         default=False,
-        description="Cancel pending downstream requests before refreshing",
+        description="Cancel pending requests and active MCP tasks before refreshing",
     )
 
 
@@ -1444,7 +1590,10 @@ class DisconnectServerInput(GatewayArguments):
     )
     force: bool = Field(
         default=False,
-        description="Cancel this server's pending requests before disconnecting",
+        description=(
+            "Cancel this server's pending requests and active MCP tasks before "
+            "disconnecting"
+        ),
     )
 
 
@@ -1454,7 +1603,10 @@ class RestartServerInput(GatewayArguments):
     server_name: str = Field(min_length=1, description="Name of the server to restart")
     force: bool = Field(
         default=False,
-        description="Cancel this server's pending requests before restarting",
+        description=(
+            "Cancel this server's pending requests and active MCP tasks before "
+            "restarting"
+        ),
     )
 
 
@@ -1479,6 +1631,10 @@ class LifecycleServerOutput(BaseModel):
     auth_state: AuthState = "none"
     credential_reason: str | None = None
     next_step: str | None = None
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
@@ -1616,6 +1772,18 @@ class PromptPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def _reject_version(entry: str) -> str:
+    if version_separator_index(entry) != -1 or re.search(r"[<>=;]", entry):
+        # Fixed text: the entry is the operator's own value, and the error's
+        # path names it by its place in the list (Consiliency/pmcp#297 rev 20).
+        raise argument_error(PACKAGE_PATTERN_VERSIONED)
+    return entry
+
+
+#: A glob that is matched against a package's name.
+_PackagePattern = Annotated[str, AfterValidator(_reject_version)]
+
+
 class PackagePolicy(BaseModel):
     """Package allow/deny policy, matched against a resolved package NAME.
 
@@ -1625,25 +1793,15 @@ class PackagePolicy(BaseModel):
     which a caller must treat as not approved, never as allowed.
 
     Entries are name globs (`@acme/*`, `*-mcp`). A version-qualified entry such
-    as `pkg@1.2.3` is rejected rather than accepted: globs match the name alone,
+    as `pkg@1.2.3` or `pkg==1.2.3` is rejected rather than accepted: globs match the name alone,
     so it would match nothing, and a denylist entry that silently never matches
     is a denial that fails open.
     """
 
-    allowlist: list[str] = Field(default_factory=list)  # Glob patterns (name)
-    denylist: list[str] = Field(default_factory=list)  # Glob patterns (name)
+    allowlist: list[_PackagePattern] = Field(default_factory=list)
+    denylist: list[_PackagePattern] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="forbid")
-
-    @field_validator("allowlist", "denylist")
-    @classmethod
-    def _reject_version_qualified_entries(cls, value: list[str]) -> list[str]:
-        for entry in value:
-            if version_separator_index(entry) != -1:
-                # Fixed text: the entry is the operator's own value, and the
-                # error's path names it (Consiliency/pmcp#297 rev 20).
-                raise argument_error(PACKAGE_PATTERN_VERSIONED)
-        return value
 
 
 class LimitsPolicy(BaseModel):
@@ -1743,11 +1901,15 @@ class CapabilityCandidate(BaseModel):
     # Status hints
     is_installed: bool = False  # True if CLI is installed or server is running
     is_running: bool = False  # True if server is already connected
+    # The server is off until its user runs approve_command in a terminal
+    needs_user_approval: bool = False
+    approve_command: str | None = None
     source: Literal["manifest", "configured", "registry"] | None = None
     transport: str | None = None
     url: str | None = None
     remote_headers: list[str] = Field(default_factory=list)
     package: str | None = None
+    registry_type: str | None = None  # Which registry has `package`, if known
     server_card_url: str | None = None
     protected_resource_metadata_url: str | None = None
     authorization_server_metadata_url: str | None = None
@@ -1807,11 +1969,24 @@ class CapabilityResolution(BaseModel):
     search_guidance: str | None = None
 
 
+class SearchRegistryPackage(BaseModel):
+    """One package a registry entry lists, and the registry that has it."""
+
+    package: str
+    registry_type: str | None = None
+
+
 class SearchRegistryResult(BaseModel):
     """A single result from the MCP registry search."""
 
     name: str
     package: str
+    # Which registry has `package`: npm, pypi, oci and so on. None for a remote
+    # server, and for a package whose type the MCP Registry does not give; "npm
+    # on another server" for an npm package that npmjs.org does not serve.
+    registry_type: str | None = None
+    # Every package of the entry; `package` is its first npm one, if any.
+    packages: list[SearchRegistryPackage] = Field(default_factory=list)
     description: str
     transport: str | None = None
     env_vars: list[str] = Field(default_factory=list)
@@ -1833,7 +2008,10 @@ class SearchRegistryInput(GatewayArguments):
 
     query: str = Field(
         min_length=1,
-        description="Natural language description of the capability needed",
+        description=(
+            "One to five words that a server's name can contain, for example "
+            "'weather'. They are sent to the MCP Registry"
+        ),
     )
     limit: int = Field(
         default=5, ge=1, le=20, description="Maximum number of results to return"
@@ -1845,6 +2023,13 @@ class SearchRegistryOutput(BaseModel):
 
     query: str
     results: list[SearchRegistryResult]
+    # The words of `query` chosen for the search. They are sent unless the
+    # registry cache file answered.
+    searched_words: list[str] = Field(default_factory=list)
+    # True if a limit cut the results or not all of `query` was searched for;
+    # `note` says which, and also when the registry could not be read.
+    truncated: bool = False
+    note: str | None = None
     next_step: str
 
 
@@ -1855,13 +2040,31 @@ class RegisterDiscoveredServerInput(GatewayArguments):
         min_length=1,
         description="npm package identifier (e.g. '@modelcontextprotocol/server-github')",
     )
+    registry_type: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The registry_type of the search result the package comes from. "
+            "Only 'npm' can be registered"
+        ),
+    )
     server_name: str = Field(
         min_length=1,
-        description="Logical name for this server (e.g. 'github') used with gateway.provision",
+        description="Logical name for this server (e.g. 'github') used with gateway.connect_server",
     )
-    env_vars: list[str] = Field(
+    env_vars: list[Annotated[str, Field(max_length=100)]] = Field(
         default_factory=list,
-        description="Required environment variable names (e.g. ['GITHUB_TOKEN'])",
+        max_length=20,
+        description=(
+            "Required credential variable names (e.g. "
+            "['GITHUB_PERSONAL_ACCESS_TOKEN']). Each must end in _TOKEN, _KEY, "
+            "_SECRET(S), _PASSWORD, _CREDENTIAL(S), _PAT, _DSN or _AUTH; any "
+            "other name refuses the registration. Names starting with NODE_, "
+            "NPM_CONFIG_, YARN_, PNPM_, BUN_, COREPACK_ or PMCP_ are refused too. "
+            "The user approves these names, at most 20. The server starts only when a value "
+            "for each of them is stored for this package; keys stored for other "
+            "servers do not count"
+        ),
     )
     description: str = Field(
         default="", description="Short description of the server's purpose"
@@ -1882,8 +2085,8 @@ class RegisterDiscoveredServerOutput(BaseModel):
     server_name: str
     registered: bool
     message: str
-    # Exact list-argv install command that gateway.provision will execute, so
-    # the caller can confirm it before provisioning runs.
+    # Exact list-argv command that starting the server will execute, so the
+    # caller can confirm it first.
     install_command: list[str] | None = None
     next_step: str | None = None
 
@@ -1892,7 +2095,8 @@ class ProvisionInput(GatewayArguments):
     """Input for gateway.provision - install and start a specific server."""
 
     server_name: str = Field(
-        min_length=1, description="Name of the server to provision (from manifest)"
+        min_length=1,
+        description="Name of the server to provision (from the manifest or your config)",
     )
 
 
@@ -1919,6 +2123,10 @@ class ProvisionOutput(BaseModel):
     auth_state: AuthState = "none"
     credential_reason: str | None = None
     next_step: str | None = None
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
     url_elicitations: list[UrlElicitationInfo] | None = None
@@ -2005,6 +2213,10 @@ class UpdateServerOutput(BaseModel):
     cancelled_task_count: int = 0
     skipped_task_count: int = 0
     message: str
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     # Set only when the server's manifest entry carries a version pin that
     # pmcp itself materialised into the argv that runs (Consiliency/pmcp#294
     # piece 1): the validated exact version, so `pmcp update` can say
@@ -2025,7 +2237,11 @@ class AuthConnectInput(GatewayArguments):
     )
     env_var: str | None = Field(
         default=None,
-        description="Optional explicit environment variable key",
+        description=(
+            "Environment variable to store it under. Needed only when the server "
+            "declares none, or was registered with more than one; a different name "
+            "is refused"
+        ),
     )
     scope: Literal["user", "project"] = Field(
         default="user", description="Where to store the credential"
@@ -2055,6 +2271,8 @@ class AuthConnectOutput(BaseModel):
     env_var: str | None = None
     env_path: str | None = None
     next_step: str | None = None
+    #: Set while the user has not turned the server on. Only they may run it.
+    approve_command: str | None = None
     auth_state: AuthState = "none"
     url_elicitation: UrlElicitationInfo | None = None
 

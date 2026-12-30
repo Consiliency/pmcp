@@ -607,3 +607,144 @@ def test_every_advertised_integer_is_bounded_both_sides() -> None:
         for path in _unbounded_integers(_tool(name).input_schema)
     ]
     assert missing == [], missing
+
+
+# --- undeclared arguments are refused (piece B of Consiliency/pmcp#236) --------
+
+
+def _closed_and_open(node: Any) -> tuple[list[dict], list[dict]]:
+    """The object schemas under `node` that declare their keys (a tool's own
+    root included), and the free-form ones."""
+    closed: list[dict] = []
+    free: list[dict] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, dict):
+            if item.get("type") == "object":
+                (closed if "properties" in item else free).append(item)
+            for value in item.values():
+                walk(value)
+        elif isinstance(item, list):
+            for value in item:
+                walk(value)
+
+    walk(node)
+    return closed, free
+
+
+@pytest.mark.parametrize("name", TOOL_NAMES)
+def test_every_advertised_object_that_declares_its_keys_is_closed(name: str) -> None:
+    schema = _tool(name).input_schema
+    closed, free = _closed_and_open(schema)
+    assert schema in closed
+    assert all(obj.get("additionalProperties") is False for obj in closed), closed
+    # A free-form object (downstream arguments, opaque metadata) stays open.
+    assert all(obj.get("additionalProperties") is not False for obj in free), free
+
+
+def test_every_argument_model_forbids_undeclared_keys() -> None:
+    from pmcp.types import GatewayArguments
+
+    models: list[type[BaseModel]] = [GatewayArguments]
+    for model in models:
+        models.extend(sub for sub in model.__subclasses__() if sub not in models)
+    assert len(models) > len(TOOLS_WITH_MODELS)
+    assert [m for m in models if m.model_config.get("extra") != "forbid"] == []
+    # Every model a tool parses with, nested ones included, is one of them.
+    todo = [m for m in GATEWAY_TOOL_INPUT_MODELS.values() if m is not None]
+    for model in todo:
+        assert model in models, model
+        for field in model.model_fields.values():
+            todo.extend(t for t in _model_types(field.annotation) if t not in todo)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        (
+            # The issue's case: the misspelled option used to be dropped, and
+            # the output came back unredacted.
+            "gateway.invoke",
+            {"tool_id": "a::b", "options": {"redact_secret": "sk-VALUE"}},
+            "$.options: has an argument that gateway.invoke does not accept; "
+            "accepted here: timeout_ms, max_output_chars, redact_secrets",
+        ),
+        (
+            # A misspelled required argument is answered with its real name.
+            "gateway.describe",
+            {"sk-KEY": "sk-VALUE"},
+            "$: has an argument that gateway.describe does not accept; "
+            "accepted here: tool_id",
+        ),
+        (
+            "gateway.catalog_search",
+            {"filters": {"sk-KEY": "sk-VALUE"}},
+            "$.filters: has an argument that gateway.catalog_search does not "
+            "accept; accepted here: server, tags, risk_max",
+        ),
+        (
+            "gateway.health",
+            {"sk-KEY": "sk-VALUE"},
+            "$: has an argument that gateway.health does not accept; "
+            "it takes no arguments",
+        ),
+    ],
+    ids=["nested", "misspelled-required", "filters", "no-arguments"],
+)
+async def test_an_undeclared_argument_is_refused_by_tool_and_accepted_names(
+    name: str,
+    arguments: dict[str, Any],
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal names the tool and what it accepts there; never the refused
+    key or its value, and the handler is not reached."""
+    reached: list[Any] = []
+
+    async def handler(*args: Any, **_kwargs: Any) -> dict[str, Any]:
+        reached.append(args)
+        return {}
+
+    monkeypatch.setattr(GatewayTools, _handler_method(name), handler)
+    result = await _call_through_gate(name, arguments)
+    assert result.is_error is True
+    assert result.content[0].text == f"Input validation error: {expected}"
+    assert reached == []
+
+
+@pytest.mark.asyncio
+async def test_trace_context_spellings_and_downstream_arguments_are_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every spelling `_extract_trace_context` reads passes the gate and the
+    model, alone and together, and what is meant for a downstream tool is
+    never checked against the gateway's own names."""
+    from pmcp.types import InvokeInput
+
+    reached: list[dict[str, Any]] = []
+
+    async def invoke(self: Any, arguments: dict[str, Any]) -> dict[str, Any]:
+        context = self._extract_trace_context(arguments)
+        InvokeInput.model_validate(arguments)
+        reached.append(context.model_dump(exclude_none=True))
+        return {"ok": True}
+
+    monkeypatch.setattr(GatewayTools, "invoke", invoke)
+    parent = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+    base = {
+        "tool_id": "a::b",
+        "arguments": {"anything": 1, "nested": {"redact_secret": True}},
+        "task": {"metadata": {"x": 1}, "requestor_context": {"y": 2}},
+    }
+    spellings = ("_meta", "meta", "trace_context", "traceContext")
+    for keys in (*((key,) for key in spellings), spellings):
+        arguments = {**base, **{key: {"traceparent": parent} for key in keys}}
+        result = await _call_through_gate("gateway.invoke", arguments)
+        assert json.loads(result.content[0].text) == {"ok": True}, keys
+    assert reached == [{"traceparent": parent}] * 5
+    # The free-form spellings carry other metadata too, as before.
+    for key in ("_meta", "meta", "traceContext"):
+        arguments = {**base, key: {"traceparent": parent, "other": {"z": 1}}}
+        result = await _call_through_gate("gateway.invoke", arguments)
+        assert json.loads(result.content[0].text) == {"ok": True}, key

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import shutil
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -16,10 +17,15 @@ import pytest
 import yaml
 
 from pmcp.child_output import kill_tree, release
+from pmcp.client.manager import _remote_headers
+from pmcp.config.loader import (
+    load_configs,
+    manifest_server_to_config,
+    resolve_startup_configs,
+)
 from pmcp.manifest import installer
 from pmcp.manifest.environment import (
     CLIInfo,
-    detect_platform,
     probe_clis,
 )
 from pmcp.manifest.installer import (
@@ -52,7 +58,11 @@ from pmcp.manifest.registry import (
     RegistryServerEntry,
 )
 from pmcp.manifest.sync import sync_registry_to_manifest
+from pmcp.policy.policy import PolicyManager
 from pmcp.secret_registry import register_secret_value
+from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
+from tests.test_catalog_hosted_with_key import ADDED
+from tests.test_catalog_replacements import MOVED
 from tests._timing import eventually
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -61,16 +71,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # === Environment Detection Tests ===
-
-
-@pytest.mark.skipif(
-    True,  # Platform detection is environment-specific
-    reason="Platform detection depends on actual environment",
-)
-def test_detect_platform():
-    """Test platform detection."""
-    platform = detect_platform()
-    assert platform in ("mac", "wsl", "linux", "windows")
 
 
 @pytest.mark.asyncio
@@ -311,25 +311,413 @@ def test_registry_sync_classifies_without_mutating_manifest() -> None:
     assert "added" not in manifest.servers
 
 
-def test_manifest_contains_registry_curated_remote_entries() -> None:
+#: What each vendor documents for a client that sends a key itself: the URL,
+#: the Authorization scheme and, with it, the variable pmcp takes the key from.
+HOSTED_ENTRIES = {
+    "github-remote": (
+        "https://api.githubcopilot.com/mcp/",
+        "Bearer",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+    ),
+    "sentry-remote": (
+        "https://mcp.sentry.dev/mcp",
+        "Sentry-Bearer",
+        "SENTRY_AUTH_TOKEN",
+    ),
+    "linear": ("https://mcp.linear.app/mcp", "Bearer", "LINEAR_API_KEY"),
+    "cloudflare": (
+        "https://mcp.cloudflare.com/mcp",
+        "Bearer",
+        "CLOUDFLARE_API_TOKEN",
+    ),
+    "atlassian-rovo": (
+        "https://mcp.atlassian.com/v2/mcp",
+        "Bearer",
+        "ATLASSIAN_API_TOKEN",
+    ),
+    "hugging-face": ("https://huggingface.co/mcp", "Bearer", "HUGGINGFACE_TOKEN"),
+    "stripe": ("https://mcp.stripe.com", "Bearer", "STRIPE_SECRET_KEY"),
+    "zapier": (
+        "https://mcp.zapier.com/api/v1/connect",
+        "Bearer",
+        "ZAPIER_MCP_TOKEN",
+    ),
+    "gitlab-duo": ("https://gitlab.com/api/v4/mcp", "Bearer", "GITLAB_TOKEN"),
+    "neon": ("https://mcp.neon.tech/mcp", "Bearer", "NEON_API_KEY"),
+    **{
+        name: (url, scheme.strip(), env_var)
+        for name, (url, (header, scheme), env_var, _) in MOVED.items()
+        if header == "Authorization"
+    },
+    **{name: (url, "Bearer", env_var) for name, (url, env_var) in ADDED.items()},
+    # A URL per workspace, which pmcp cannot fill in; the entry says so.
+    "databricks": ("${DATABRICKS_MCP_URL}", "Bearer", "DATABRICKS_TOKEN"),
+}
+
+
+def test_every_keyed_hosted_entry_is_listed_above() -> None:
+    keyed = {
+        name
+        for name, server in load_manifest().servers.items()
+        if server.url and server.requires_api_key
+    }
+    # MOVED also has the ones that take their key in another header.
+    assert keyed == set(HOSTED_ENTRIES) | set(MOVED)
+
+
+@pytest.mark.parametrize("name", HOSTED_ENTRIES)
+def test_a_hosted_entry_sends_its_key_as_the_vendor_documents(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, scheme, env_var = HOSTED_ENTRIES[name]
+    server = load_manifest().servers[name]
+    assert (server.url, server.env_var) == (url, env_var)
+    assert server.transport == "streamable-http"
+    assert server.headers == {"Authorization": f"{scheme} ${{{env_var}}}"}
+    # Connected to, never installed or run.
+    assert not server.command and not server.args and not server.install
+
+    monkeypatch.setenv(env_var, "not-a-real-key")
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, RemoteMcpServerConfig)
+    assert _remote_headers(name, config) == {
+        "Authorization": f"{scheme} not-a-real-key"
+    }
+
+
+def test_a_remote_entry_names_no_package_that_npm_does_not_have() -> None:
+    """All of these answered 404 on 2026-12-26."""
+    absent = {
+        "@github/github-mcp-server",
+        "@vercel/mcp-server",
+        "@atlassian/rovo-mcp",
+        "@huggingface/mcp-server",
+        "gitlab-duo-mcp",
+        "databricks-managed-mcp",
+    }
+    assert not absent & {server.package for server in load_manifest().servers.values()}
+
+
+@pytest.mark.parametrize(
+    ("name", "package"),
+    [
+        ("stripe", "@stripe/mcp"),
+        ("neon", "neonctl"),
+        ("storybook", "@storybook/mcp"),
+        *((name, package) for name, (_, _, _, package) in MOVED.items()),
+    ],
+)
+def test_a_denylist_line_for_the_package_an_entry_ran_still_refuses_it(
+    name: str, package: str, tmp_path: Path, allow_servers: Callable[..., None]
+) -> None:
+    from pmcp.provision_gate import manifest_refusal
+
+    allow_servers(name)
+    path = tmp_path / "policy.yaml"
+    server = load_manifest().servers[name]
+    path.write_text(f"packages:\n  denylist: ['{package}']\n")
+    assert package in (manifest_refusal(server, PolicyManager(path)) or "")
+    path.write_text("packages:\n  denylist: ['@other/mcp']\n")
+    assert manifest_refusal(server, PolicyManager(path)) is None
+
+
+def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
+    """Vercel takes only its OAuth sign-in: a token would be asked for in vain."""
+    server = load_manifest().servers["vercel"]
+    assert not server.requires_api_key and server.env_var is None
+    assert server.headers is None
+    assert "cannot connect through pmcp" in server.description
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "text"),
+    [
+        ("stripe", "env_instructions", "2027-01-11"),
+        ("stripe", "env_instructions", "agent API key"),
+        ("salesforce", "description", "ended"),
+        ("salesforce", "env_instructions", "OAuth sign-in, which pmcp does not"),
+        ("notion", "description", "no longer maintained"),
+        ("notion", "env_instructions", "https://www.notion.so/profile/integrations"),
+        ("github-remote", "env_instructions", "Any personal access token works"),
+        ("github-remote", "env_instructions", "fine-grained one"),
+        ("databricks", "description", "cannot connect as listed"),
+        ("databricks", "env_instructions", ".mcp.json"),
+        ("gitlab-duo", "env_instructions", "fine-grained"),
+        ("atlassian-rovo", "env_instructions", "service account API key"),
+        ("neon", "env_instructions", "A personal key reaches every project"),
+        ("storybook", "description", "needs a running Storybook dev server"),
+        ("storybook", "env_instructions", "storybook add @storybook/addon-mcp"),
+        ("twilio", "description", "cannot start as listed"),
+        ("twilio", "env_instructions", "process list"),
+        ("paypal", "env_instructions", "not to a client ID or secret"),
+        ("paypal", "env_instructions", "It expires after some hours"),
+        ("twilio", "env_instructions", "~/.mcp.json, not to the .mcp.json of a"),
+        ("azure", "env_instructions", "az login"),
+        ("azure", "description", "can create, change and delete resources"),
+        ("azure", "env_instructions", "with the rights of that login"),
+        ("azure", "env_instructions", '"args": ["--read-only"]'),
+        ("azure", "env_instructions", "servers.denylist"),
+        ("azure", "env_instructions", "pre-release"),
+        ("mysql", "env_instructions", "MYSQL_PASS, MYSQL_DB."),
+        ("mysql", "env_instructions", "passes only MYSQL_HOST from its store"),
+        ("storybook", "env_instructions", "TensorBoard uses port 6006 too"),
+        ("browserbase", "description", "no longer maintained"),
+        ("browserbase", "env_instructions", "https://mcp.browserbase.com/mcp"),
+        ("browserbase", "env_instructions", "now called @browserbasehq/mcp"),
+        ("browserbase", "env_instructions", "only BROWSERBASE_API_KEY from its store"),
+        ("elevenlabs", "description", "no longer maintained"),
+        ("elevenlabs", "env_instructions", "OAuth sign-in that pmcp does not"),
+        ("meilisearch", "description", "no longer maintained"),
+        ("meilisearch", "env_instructions", "speaks only MCP 2026-07-28"),
+        ("meilisearch", "env_instructions", "only MEILI_HTTP_ADDR from its store"),
+        ("aws-mcp", "description", "read-only as listed"),
+        ("aws-mcp", "description", "uses the AWS login it finds on this computer"),
+        ("aws-mcp", "env_instructions", "without --read-only to your ~/.mcp.json"),
+        ("aws-mcp", "env_instructions", "with the rights of that login"),
+        ("aws-mcp", "env_instructions", '"args": ["--disable-telemetry"]'),
+        ("serena", "description", "in any folder that the agent chooses"),
+        ("serena", "env_instructions", "only in a project where you have set it"),
+        ("serena", "env_instructions", "SERENA_USAGE_REPORTING=false"),
+        ("serena", "env_instructions", "servers.denylist"),
+        ("serena", "env_instructions", "read_only: true"),
+        ("firebase", "description", "can deploy, change and delete live data"),
+        ("firebase", "env_instructions", "firebase-tools@latest login"),
+        ("firebase", "env_instructions", "servers.denylist"),
+        ("netlify", "description", "can change and delete live sites' settings"),
+        ("netlify", "env_instructions", "NETLIFY_PERSONAL_ACCESS_TOKEN is optional"),
+        ("netlify", "env_instructions", "servers.denylist"),
+        ("next-devtools", "description", "needs a running Next.js 16"),
+        ("mobile-mcp", "description", "on a real phone"),
+        ("mobile-mcp", "env_instructions", "there is no read-only switch"),
+        ("mobile-mcp", "env_instructions", "servers.denylist"),
+        ("mobile-mcp", "env_instructions", "the agent's own description of its goal"),
+        ("google-analytics", "description", "read-only as listed"),
+        ("google-analytics", "env_instructions", "GOOGLE_CLOUD_QUOTA_PROJECT"),
+        ("google-analytics", "env_instructions", "has a true value"),
+        (
+            "google-analytics",
+            "env_instructions",
+            "gcloud auth application-default login",
+        ),
+        ("bigquery-toolbox", "description", "needs BIGQUERY_PROJECT"),
+        ("bigquery-toolbox", "description", "queries are billed to your project"),
+        ("bigquery-toolbox", "env_instructions", "no build for Linux on ARM"),
+    ],
+)
+def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) -> None:
+    assert text in getattr(load_manifest().servers[name], field)
+
+
+@pytest.mark.parametrize(
+    ("name", "own_name", "url", "scheme", "env_var"),
+    [
+        (
+            "databricks",
+            "databricks",
+            "https://ws.example/api/2.0/mcp/sql",
+            "Bearer",
+            "DATABRICKS_TOKEN",
+        ),
+        (
+            "atlassian-rovo",
+            "atlassian",
+            "https://mcp.atlassian.com/v2/mcp",
+            "Basic",
+            "ATLASSIAN_BASIC_AUTH",
+        ),
+        (
+            "gitlab-duo",
+            "gitlab-duo",
+            "https://gitlab.example/api/v4/mcp",
+            "Bearer",
+            "GITLAB_TOKEN",
+        ),
+        (
+            "neon",
+            "neon",
+            "https://mcp.neon.tech/mcp?readonly=true",
+            "Bearer",
+            "NEON_API_KEY",
+        ),
+    ],
+)
+def test_the_own_entry_the_instructions_describe_starts(
+    name: str,
+    own_name: str,
+    url: str,
+    scheme: str,
+    env_var: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header = f"Authorization: {scheme} ${{{env_var}}}"
+    assert header in (load_manifest().servers[name].env_instructions or "")
+    path = tmp_path / "own.json"
+    headers = {"Authorization": f"{scheme} ${{{env_var}}}"}
+    entry = {"type": "http", "url": url, "headers": headers}
+    path.write_text(json.dumps({"mcpServers": {own_name: entry}}))
+    monkeypatch.setenv(env_var, "not-a-real-key")
+
+    resolution = resolve_startup_configs(
+        load_configs(project_root=tmp_path, custom_config_path=path),
+        manifest_servers=load_manifest(project_root=tmp_path).servers,
+        enabled_auto_start=[own_name],
+        is_auth_available=lambda key: key == env_var,
+        project_root=tmp_path,
+    )
+    assert resolution.skipped == []
+    (started,) = resolution.eager_configs
+    assert isinstance(started.config, RemoteMcpServerConfig)
+    assert started.config.url == url
+    assert _remote_headers(own_name, started.config) == {
+        "Authorization": f"{scheme} not-a-real-key"
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "argv", "env_var"),
+    [
+        ("sentry", ["npx", "-y", "@sentry/mcp-server"], "SENTRY_AUTH_TOKEN"),
+        (
+            "todoist",
+            ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"],
+            "TODOIST_API_KEY",
+        ),
+        ("excel", ["uvx", "excel-mcp-server", "stdio"], None),
+        (
+            "paypal",
+            ["npx", "-y", "@paypal/mcp", "--tools=all"],
+            "PAYPAL_ACCESS_TOKEN",
+        ),
+        ("twilio", ["npx", "-y", "@twilio-alpha/mcp"], None),
+    ],
+)
+def test_entry_runs_its_publishers_package(
+    name: str, argv: list[str], env_var: str | None
+) -> None:
+    server = load_manifest().servers[name]
+    assert [server.command, *server.args] == argv
+    assert server.install == {
+        platform: argv for platform in ("mac", "linux", "wsl", "windows")
+    }
+    assert server.env_var == env_var
+    assert server.requires_api_key is (env_var is not None)
+    assert server.status is None
+
+
+def test_azure_starts_its_server_and_requires_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = load_manifest().servers["azure"]
+    argv = ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+    assert [server.command, *server.args] == argv
+    assert server.install == {
+        platform: argv for platform in ("mac", "linux", "wsl", "windows")
+    }
+    assert not server.requires_api_key
+
+    # Optional: the default subscription, for those who stored it before.
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "a-subscription")
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, LocalMcpServerConfig)
+    assert config.env == {"AZURE_SUBSCRIPTION_ID": "a-subscription"}
+
+
+def test_storybook_is_the_server_of_the_running_dev_server() -> None:
+    server = load_manifest().servers["storybook"]
+    assert not server.command and not server.args and not server.install
+    assert not server.requires_api_key and server.env_var is None
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, RemoteMcpServerConfig)
+    assert config.url == "http://localhost:6006/mcp"
+    assert not config.headers
+
+
+@pytest.mark.parametrize(
+    ("name", "patch"),
+    [
+        ("paypal", {"PAYPAL_ENVIRONMENT": "PRODUCTION"}),
+        ("bigquery-toolbox", {"BIGQUERY_READONLY": "false"}),
+    ],
+)
+def test_the_overlay_the_instructions_describe_sets_the_variable(
+    name: str, patch: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = load_manifest().servers[name].env_instructions or ""
+    written = text[text.index("server_env: ") :].split(" in ~/.pmcp")[0]
+    assert yaml.safe_load(written) == {"server_env": {name: patch}}
+
+    path = tmp_path / "overlay.yaml"
+    path.write_text(written)
+    monkeypatch.setenv("PMCP_MANIFEST_PATH", str(path))
+    config = manifest_server_to_config(load_manifest().servers[name]).config
+    assert isinstance(config, LocalMcpServerConfig)
+    assert patch.items() <= (config.env or {}).items()
+
+
+@pytest.mark.parametrize(
+    ("name", "arg", "argv"),
+    [
+        (
+            "twilio",
+            "ACexample/SKexample:not-a-real-secret",
+            ["npx", "-y", "@twilio-alpha/mcp"],
+        ),
+        (
+            "azure",
+            "--read-only",
+            ["npx", "-y", "@azure/mcp@latest", "server", "start"],
+        ),
+    ],
+)
+def test_an_own_entry_with_only_the_argument_the_instructions_name_starts(
+    name: str, arg: str, argv: list[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "own.json"
+    path.write_text(json.dumps({"mcpServers": {name: {"args": [arg]}}}))
+    resolution = resolve_startup_configs(
+        load_configs(project_root=tmp_path, custom_config_path=path),
+        manifest_servers=load_manifest(project_root=tmp_path).servers,
+        enabled_auto_start=[name],
+        is_auth_available=lambda key: False,
+        project_root=tmp_path,
+    )
+    assert resolution.skipped == []
+    (started,) = resolution.eager_configs
+    assert isinstance(started.config, LocalMcpServerConfig)
+    assert [started.config.command, *started.config.args] == [*argv, arg]
+
+
+def test_linear_is_the_hosted_server_and_is_sent_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LINEAR_API_KEY", "not-a-real-key")
+    server = load_manifest().servers["linear"]
+    assert server.requires_api_key and server.env_var == "LINEAR_API_KEY"
+    assert not server.command and not server.install
+
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, RemoteMcpServerConfig)
+    assert config.url == "https://mcp.linear.app/mcp"
+    assert _remote_headers("linear", config) == {
+        "Authorization": "Bearer not-a-real-key"
+    }
+
+
+def test_manifest_has_no_okta_entry() -> None:
+    """Okta's own server needs a client id, a key pair and scopes, or a browser
+    sign-in. An entry holds one credential, so it cannot declare that."""
+    assert "okta" not in load_manifest().servers
+
+
+def test_manifest_has_no_wordpress_entry() -> None:
+    """The package it ran ignores the user's site settings."""
     manifest = load_manifest()
-    for name, env_var in {
-        "github-remote": "GITHUB_PERSONAL_ACCESS_TOKEN",
-        "sentry-remote": "SENTRY_AUTH_TOKEN",
-        "cloudflare": "CLOUDFLARE_API_TOKEN",
-        "vercel": "VERCEL_TOKEN",
-        "atlassian-rovo": "ATLASSIAN_API_TOKEN",
-        "hugging-face": "HUGGINGFACE_TOKEN",
-    }.items():
-        server = manifest.servers[name]
-        assert server.source == "mcp_registry"
-        assert server.transport in {"streamable-http", "http", "sse"}
-        assert server.headers is None
-        assert server.raw_discovery_metadata["placeholder_headers"] == [
-            f"Authorization: Bearer ${{{env_var}}}"
-        ]
-        assert server.package
-        assert "registry_metadata_read_only" in server.discovery_diagnostics
+    assert "wordpress" not in manifest.servers
+    assert not any(
+        "wordpress-mcp-server" in (server.args or [])
+        for server in manifest.servers.values()
+    )
 
 
 def test_manifest_has_expected_servers():
@@ -379,18 +767,11 @@ def test_archived_reference_server_entries_are_explicitly_labeled() -> None:
     data = yaml.safe_load(manifest_path.read_text())
     audited_entries = {
         "github": "@modelcontextprotocol/server-github",
-        "brave-search": "@modelcontextprotocol/server-brave-search",
-        "linear": "@modelcontextprotocol/server-linear",
-        "sentry": "@modelcontextprotocol/server-sentry",
-        "filesystem": "@modelcontextprotocol/server-filesystem",
-        "memory": "@modelcontextprotocol/server-memory",
-        "sequential-thinking": "@modelcontextprotocol/server-sequential-thinking",
         "postgres": "@modelcontextprotocol/server-postgres",
         "puppeteer": "@modelcontextprotocol/server-puppeteer",
         "gitlab": "@modelcontextprotocol/server-gitlab",
         "slack": "@modelcontextprotocol/server-slack",
         "google-drive": "@modelcontextprotocol/server-gdrive",
-        "google-maps": "@modelcontextprotocol/server-google-maps",
         "everart": "@modelcontextprotocol/server-everart",
         "aws-kb-retrieval": "@modelcontextprotocol/server-aws-kb-retrieval",
     }
@@ -2124,6 +2505,196 @@ class TestFailedInstallOutput:
             assert reply == b"got ping\n"
 
 
+#: Invented, and only words: long enough to lie across a cut.
+_CUT_SECRET = "-".join(["plainly", "made", "up", "words", "for", "this", "check"])
+_LEFT_OUT = "(the end of an over-long line was left out)"
+
+
+class _ShortLineReader(asyncio.StreamReader):
+    """A pipe with a 64-byte line limit that counts the lines cut at it."""
+
+    cuts = 0
+
+    def __init__(self) -> None:
+        super().__init__(limit=64)
+
+    async def readline(self) -> bytes:
+        try:
+            return await super().readline()
+        except ValueError:
+            self.cuts += 1
+            raise
+
+
+class _FakeInstaller:
+    """An installer whose output and exit the test decides."""
+
+    pid = None
+
+    def __init__(self) -> None:
+        self.stdout = asyncio.StreamReader()
+        self.stderr = _ShortLineReader()
+        self.returncode: int | None = None
+        self._exited = asyncio.Event()
+
+    def exit(self, code: int) -> None:
+        self.returncode = code
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+        self._exited.set()
+
+    def kill(self) -> None:
+        if self.returncode is None:
+            self.exit(-9)
+
+    terminate = kill
+
+    async def wait(self) -> int | None:
+        await self._exited.wait()
+        return self.returncode
+
+    async def cut_a_line(self, times: int) -> None:
+        """Write a line that passes the limit ``times`` times and stops, each
+        time, inside the secret. The line has not ended yet."""
+        for count in range(1, times + 1):
+            self.stderr.feed_data(b"x" * 60 + _CUT_SECRET[:12].encode())
+            await eventually(lambda: self.stderr.cuts == count, timeout=_GUARD_SECONDS)
+
+
+@contextlib.asynccontextmanager
+async def _monitored(process: _FakeInstaller) -> AsyncIterator[InstallJob]:
+    """The monitor at work on ``process``; it has read one stdout line."""
+    job = InstallJob(id="fake", server_name="test", status="installing")
+    job.process = process  # type: ignore[assignment]
+    job._monitor_task = asyncio.create_task(
+        JobManager.get_instance()._monitor_install(job)
+    )
+    try:
+        process.stdout.feed_data(b"begun\n")
+        await eventually(lambda: job.output_lines, timeout=_GUARD_SECONDS)
+        yield job
+    finally:
+        process.kill()
+        tasks = {t for t in (job._monitor_task, job._handoff_deadline) if t}
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks, timeout=_GUARD_SECONDS)
+
+
+def _assert_no_part_of_the_secret(*texts: str) -> None:
+    parts = {_CUT_SECRET[i : i + 8] for i in range(len(_CUT_SECRET) - 7)}
+    for text in texts:
+        assert not [part for part in parts if part in text], text
+
+
+class TestOverLongLine:
+    """What follows a cut in an over-long line is not a line of its own: the
+    exact-value redaction cannot match a value that lies across the cut."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cuts", [1, 3])
+    @pytest.mark.parametrize("ends", ["newline", "end of stream"])
+    async def test_the_rest_of_the_line_is_left_out(
+        self, caplog: pytest.LogCaptureFixture, cuts: int, ends: str
+    ) -> None:
+        register_secret_value(_CUT_SECRET)
+        process = _FakeInstaller()
+        with caplog.at_level(logging.DEBUG, logger="pmcp.manifest.installer"):
+            async with _monitored(process) as job:
+                await process.cut_a_line(cuts)
+                # The other pipe is not affected.
+                process.stdout.feed_data(b"fetching\n")
+                await eventually(
+                    lambda: "[stdout] fetching" in job.output_lines,
+                    timeout=_GUARD_SECONDS,
+                )
+                process.stderr.feed_data(_CUT_SECRET[12:].encode())
+                expected = [f"[stderr] {_LEFT_OUT}"]
+                if ends == "newline":
+                    process.stderr.feed_data(b"\nthe real reason\n")
+                    expected.append("[stderr] the real reason")
+                process.exit(1)
+                await _monitor_done(job)
+        assert job.status == "failed"
+        assert job.output_lines == ["[stdout] begun", "[stdout] fetching", *expected]
+        assert expected[-1] in (job.error or "")
+        _assert_no_part_of_the_secret(
+            job.error or "",
+            *job.output_lines,
+            *(r.getMessage() for r in caplog.records),
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_reason_before_the_line_is_kept(self) -> None:
+        process = _FakeInstaller()
+        async with _monitored(process) as job:
+            process.stderr.feed_data(b"the real reason\n")
+            await process.cut_a_line(1)
+            process.stderr.feed_data(b"rest\n")
+            process.exit(1)
+            await _monitor_done(job)
+        assert "[stderr] the real reason" in (job.error or "")
+        assert "rest" not in (job.error or "")
+
+    @pytest.mark.asyncio
+    async def test_a_server_start_in_the_rest_of_the_line_is_recognised(self) -> None:
+        process = _FakeInstaller()
+        async with _monitored(process) as job:
+            await process.cut_a_line(1)
+            process.stderr.feed_data(b" server started\n")
+            await _monitor_done(job)
+            assert job.status == "server_ready"
+            assert job.output_lines[-1] == f"[stderr] {_LEFT_OUT}"
+
+
+class TestMonitorCancelledTwice:
+    """A cancel during the wait for the kill does not leave the job
+    "installing" for good."""
+
+    @pytest.fixture
+    def kills(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The kills begun; none of them ends by itself."""
+        begun: list[str] = []
+
+        async def hang(self: JobManager, process: Any, job_id: str, **_: Any) -> None:
+            begun.append(job_id)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(JobManager, "_safe_terminate_process", hang)
+        return begun
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_the_kill_of_a_cancelled_install(
+        self, kills: list[str]
+    ) -> None:
+        async with _monitored(_FakeInstaller()) as job:
+            assert job._monitor_task is not None
+            job._monitor_task.cancel()
+            await eventually(lambda: len(kills) == 1, timeout=_GUARD_SECONDS)
+            job._monitor_task.cancel()
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert job.error == "Installation cancelled"
+            assert job.process is None
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_the_kill_of_a_stalled_install(
+        self, kills: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with _monitored(_FakeInstaller()) as job:
+            assert job._monitor_task is not None
+            monkeypatch.setattr(installer, "HEARTBEAT_TIMEOUT", 0.0)
+            await eventually(lambda: len(kills) == 1, timeout=_GUARD_SECONDS)
+            job._monitor_task.cancel()
+            await eventually(lambda: len(kills) == 2, timeout=_GUARD_SECONDS)
+            assert job.status == "timeout"
+            assert "stalled" in (job.error or "")
+            job._monitor_task.cancel()
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert job.error == "Installation cancelled"
+
+
 class TestProgressParsing:
     """Tests for _parse_progress and _is_server_started."""
 
@@ -2378,7 +2949,6 @@ class TestVendorAdditions2026:
 
     NEW_SERVERS = {
         # name: (transport, requires_api_key)
-        "okta": ("local", True),
         "zapier": ("streamable-http", True),
         "shopify-dev": ("local", False),
         "square": ("local", True),
@@ -2391,8 +2961,8 @@ class TestVendorAdditions2026:
         "chroma": ("local", False),
         "redis": ("local", True),
         "databricks": ("streamable-http", True),
-        "storybook": ("local", False),
-        "cloudinary": ("local", True),
+        "storybook": ("streamable-http", False),
+        "cloudinary": ("streamable-http", True),
     }
 
     def test_new_vendor_servers_present_and_well_formed(self) -> None:
@@ -2425,7 +2995,6 @@ class TestVendorAdditions2026:
         manifest = load_manifest()
         cases = {
             "pinecone embeddings index": "pinecone",
-            "okta identity access management": "okta",
             "snowflake data warehouse cortex": "snowflake",
             "zapier automation integrations": "zapier",
             "azure devops boards and pipelines": "azure-devops",
@@ -2441,3 +3010,265 @@ class TestVendorAdditions2026:
             assert result.entry_name == expected, (
                 f"{query!r} matched {result.entry_name}, expected {expected}"
             )
+
+
+class TestCatalogAdditions202612:
+    """The hosted documentation servers and the local servers without a key."""
+
+    HOSTED = {
+        "microsoft-learn": "https://learn.microsoft.com/api/mcp",
+        "deepwiki": "https://mcp.deepwiki.com/mcp",
+        "openai-docs": "https://developers.openai.com/mcp",
+    }
+    AWS_ENDPOINT = "https://aws-mcp.us-east-1.api.aws/mcp"
+    # name: (argv, optional stored variable, fixed variables)
+    LOCAL: dict[str, tuple[list[str], str | None, dict[str, str]]] = {
+        "aws-mcp": (
+            [
+                "uvx",
+                "mcp-proxy-for-aws-cli@latest",
+                AWS_ENDPOINT,
+                "--skip-auth",
+                "--read-only",
+            ],
+            None,
+            {},
+        ),
+        "serena": (
+            ["uvx", "--from", "serena-agent", "-p", "3.13"]
+            + ["serena", "start-mcp-server", "--context", "ide"]
+            + ["--agent-interface", "tools", "--open-web-dashboard", "false"],
+            None,
+            {},
+        ),
+        "firebase": (["npx", "-y", "firebase-tools@latest", "mcp"], None, {}),
+        "netlify": (
+            ["npx", "-y", "@netlify/mcp"],
+            "NETLIFY_PERSONAL_ACCESS_TOKEN",
+            {},
+        ),
+        "next-devtools": (["npx", "-y", "next-devtools-mcp@latest"], None, {}),
+        "mobile-mcp": (["npx", "-y", "@mobilenext/mobile-mcp@latest"], None, {}),
+        "google-analytics": (["uvx", "analytics-mcp"], None, {}),
+        "bigquery-toolbox": (
+            ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"],
+            "BIGQUERY_PROJECT",
+            {"BIGQUERY_READONLY": "true"},
+        ),
+    }
+
+    @staticmethod
+    def _resolve(name: str, entry: dict[str, Any], tmp_path: Path) -> Any:
+        path = tmp_path / "own.json"
+        path.write_text(json.dumps({"mcpServers": {name: entry}}))
+        return resolve_startup_configs(
+            load_configs(project_root=tmp_path, custom_config_path=path),
+            manifest_servers=load_manifest(project_root=tmp_path).servers,
+            enabled_auto_start=[name],
+            is_auth_available=lambda key: False,
+            project_root=tmp_path,
+        )
+
+    @pytest.mark.parametrize(("name", "url"), HOSTED.items())
+    def test_a_hosted_one_is_reached_without_a_key(self, name: str, url: str) -> None:
+        server = load_manifest().servers[name]
+        assert server.transport == "streamable-http"
+        assert not server.command and not server.args and not server.install
+        assert not server.requires_api_key and server.env_var is None
+        config = manifest_server_to_config(server).config
+        assert isinstance(config, RemoteMcpServerConfig)
+        assert config.url == url
+        assert not _remote_headers(name, config)
+
+    @pytest.mark.parametrize("name", LOCAL)
+    def test_a_local_one_starts_without_a_key(
+        self, name: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        argv, env_var, fixed = self.LOCAL[name]
+        server = load_manifest().servers[name]
+        assert [server.command, *server.args] == argv
+        assert server.install == {
+            platform: argv for platform in ("mac", "linux", "wsl", "windows")
+        }
+        assert (server.transport or "local") == "local"
+        assert not server.requires_api_key
+        assert server.env_var == env_var
+        if env_var:
+            monkeypatch.delenv(env_var, raising=False)
+        config = manifest_server_to_config(server).config
+        assert isinstance(config, LocalMcpServerConfig)
+        # The settings that keep a server from writing reach its process.
+        assert (config.env or {}) == fixed
+
+    def test_a_stored_optional_value_is_passed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name, (_, env_var, fixed) in self.LOCAL.items():
+            if env_var is None:
+                continue
+            monkeypatch.setenv(env_var, "not-a-real-value")
+            config = manifest_server_to_config(load_manifest().servers[name]).config
+            assert isinstance(config, LocalMcpServerConfig)
+            assert config.env == {**fixed, env_var: "not-a-real-value"}
+
+    def test_the_additions_take_no_keyword_from_another_entry(self) -> None:
+        """A keyword two entries share counts half, so one shared with the only
+        entry that had it takes that entry out of the results for the word."""
+        added = {*self.HOSTED, *self.LOCAL}
+        words: dict[str, set[str]] = {}
+        for name, server in load_manifest().servers.items():
+            for keyword in server.keywords:
+                word = keyword.lower().replace("-", " ").replace("_", " ")
+                words.setdefault(word, set()).add(name)
+        taken = {
+            word: sorted(names)
+            for word, names in words.items()
+            if names & added and len(names - added) == 1
+        }
+        assert taken == {}
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("search microsoft docs for a cmdlet", "microsoft-learn"),
+            ("deepwiki of a repository", "deepwiki"),
+            ("openai api docs", "openai-docs"),
+            ("aws documentation", "aws-mcp"),
+            ("find symbol references in code", "serena"),
+            ("firebase firestore query", "firebase"),
+            ("deploy a site to netlify", "netlify"),
+            ("next.js build errors", "next-devtools"),
+            ("test an android app", "mobile-mcp"),
+            ("google analytics report", "google-analytics"),
+            ("bigquery sql query", "bigquery-toolbox"),
+            # Requests that other entries answered before.
+            ("library documentation lookup", "context7"),
+            ("aws knowledge base retrieval", "aws-kb-retrieval"),
+            ("debugging errors", "sentry"),
+            ("docs documentation", "context7"),
+            ("website hosting", "webflow"),
+            ("sql analytics", "clickhouse"),
+            ("data warehouse datasets", "dbt"),
+            ("semantic code search", "index-it-mcp"),
+            ("kubernetes pods logs", "kubernetes"),
+            ("react components", "storybook"),
+            ("make a diagram", "excalidraw"),
+        ],
+    )
+    def test_a_request_finds_the_entry_for_it(self, query: str, expected: str) -> None:
+        result = _keyword_match(query, load_manifest(), detected_clis=set())
+        assert result.matched and result.entry_name == expected
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "manage aws resources ec2 s3",
+            "list s3 buckets",
+            "aws lambda function",
+            "deploy a cloudformation stack",
+            "call the aws api",
+        ],
+    )
+    def test_aws_is_not_offered_for_work_on_an_account(self, query: str) -> None:
+        """As listed it runs with --read-only and offers documentation."""
+        server = load_manifest().servers["aws-mcp"]
+        assert _keyword_match_score(query, server.keywords) == 0
+
+    def test_a_partial_own_entry_is_added_to_a_local_one(self, tmp_path: Path) -> None:
+        text = load_manifest().servers["firebase"].env_instructions or ""
+        written = text[text.index('"args": ') :].split(" to your ~/.mcp.json")[0]
+        entry = json.loads(f"{{{written}}}")
+        resolution = self._resolve("firebase", entry, tmp_path)
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        argv = self.LOCAL["firebase"][0]
+        assert [started.config.command, *started.config.args] == [
+            *argv,
+            "--tools",
+            "firebase_get_project,firebase_list_apps,firebase_get_security_rules,"
+            "firestore_query_collection",
+        ]
+
+    @pytest.mark.parametrize(
+        ("entry", "reason"),
+        [
+            ({"env": {"A": "b"}}, "command_required"),
+            ({"headers": {"A": "b"}}, "entry_unusable"),
+        ],
+    )
+    def test_a_partial_own_entry_keeps_a_hosted_one_from_starting(
+        self, entry: dict[str, Any], reason: str, tmp_path: Path
+    ) -> None:
+        resolution = self._resolve("deepwiki", entry, tmp_path)
+        assert resolution.eager_configs == []
+        assert [skip.credential_reason for skip in resolution.skipped] == [reason]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"mcpServers": {"netlify": {}}}',
+            '{"mcpServers": {"netlify": {"headers": {"A": "b"}}}}',
+            '{"mcpServers": {"netlify": {"command": ["node", "x"]}}}',
+            '{"mcpServers": // not JSON',
+        ],
+    )
+    def test_an_unusable_own_entry_leaves_the_name_to_a_local_one(
+        self, text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MIGRATING.md says so: only a hosted server is held back, and the local
+        one gets a stored key."""
+        monkeypatch.setenv("NETLIFY_PERSONAL_ACCESS_TOKEN", "not-a-real-value")
+        path = tmp_path / "own.json"
+        path.write_text(text)
+        resolution = resolve_startup_configs(
+            load_configs(project_root=tmp_path, custom_config_path=path),
+            manifest_servers=load_manifest(project_root=tmp_path).servers,
+            enabled_auto_start=["netlify"],
+            is_auth_available=lambda key: False,
+            project_root=tmp_path,
+        )
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        argv = self.LOCAL["netlify"][0]
+        assert [started.config.command, *started.config.args] == argv
+        stored = {"NETLIFY_PERSONAL_ACCESS_TOKEN": "not-a-real-value"}
+        assert started.config.env == stored
+
+    @pytest.mark.parametrize(
+        ("own_env", "expected"),
+        [
+            (None, {"BIGQUERY_READONLY": "true"}),
+            ({"BIGQUERY_READONLY": "false"}, {"BIGQUERY_READONLY": "false"}),
+        ],
+    )
+    def test_a_whole_own_entry_keeps_its_command_and_its_own_values(
+        self,
+        own_env: dict[str, str] | None,
+        expected: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("BIGQUERY_PROJECT", raising=False)
+        entry: dict[str, Any] = {"command": "uvx", "args": ["my-own-server"]}
+        if own_env:
+            entry["env"] = own_env
+        resolution = self._resolve("bigquery-toolbox", entry, tmp_path)
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        assert started.config.command == "uvx"
+        assert started.config.args == ["my-own-server"]
+        assert started.config.env == expected
+
+    def test_the_own_aws_entry_the_instructions_describe_is_not_read_only(
+        self, tmp_path: Path
+    ) -> None:
+        text = load_manifest().servers["aws-mcp"].env_instructions or ""
+        written = text[text.index('"command": ') :].split(". The tools")[0]
+        resolution = self._resolve("aws-mcp", json.loads(f"{{{written}}}"), tmp_path)
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        assert [started.config.command, *started.config.args] == [
+            "uvx",
+            "mcp-proxy-for-aws-cli@latest",
+            self.AWS_ENDPOINT,
+        ]

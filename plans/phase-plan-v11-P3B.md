@@ -7,6 +7,9 @@ roadmap_sha256: a1bb70e3bc2c5d6c857e9750578ed7f07f2b5c0dc731981eeb07c3c8934d08b9
 
 # P3B: Subscriptions and GET retirement
 
+> **Status (2026-12-26):** shipped in 2.0.0 (Consiliency/pmcp#133). Unticked
+> boxes below were never updated.
+
 ## Context
 
 Every fact below was read or measured this session in the worktree

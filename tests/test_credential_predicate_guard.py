@@ -39,20 +39,11 @@ SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "pmcp"
 # _get_server_env_metadata's effective value (IF-0-P5-3) — not a manifest
 # ServerConfig's declared value. AST cannot distinguish the two by type, so
 # the exemption is explicit and reviewed by hand.
-#
-# _configured_duplicate_missing_credential and _get_server_env_metadata each
-# additionally have ONE attribute read of manifest_server.requires_api_key in
-# their remote-configured-duplicate branch: extra_env cannot reach a remote
-# connection, so that branch deliberately reads the DECLARED requirement
-# only, bypassing credential_requirement()'s relaxation logic on purpose
-# (Consiliency/pmcp#114 board review finding 1, remote variant).
 ALLOWLISTED_ATTRIBUTE_READS: set[tuple[str, str]] = {
     ("tools/handlers.py", "_sort_key"),
     # The category tier's candidate grouping, moved out of request_capability
     # into its own tier method (Consiliency/pmcp#342 rev 7).
     ("tools/handlers.py", "_capability_tier_category"),
-    ("tools/handlers.py", "_configured_duplicate_missing_credential"),
-    ("tools/handlers.py", "_get_server_env_metadata"),
 }
 
 # File exempted from check 2 in full: the centralization point every other
@@ -64,12 +55,11 @@ DYNAMIC_READ_ALLOWED_FILE = "manifest/loader.py"
 # (file path, enclosing function) pairs — OUTSIDE DYNAMIC_READ_ALLOWED_FILE —
 # individually allowed one dynamic read each, reviewed by hand.
 DYNAMIC_READ_ALLOWLIST: set[tuple[str, str]] = {
-    # Same remote-configured-duplicate exemption as the two attribute reads
-    # above: extra_env cannot reach a remote connection, so this branch
-    # deliberately reads the declared requirement only, via getattr since
-    # manifest_server is typed Any here (Consiliency/pmcp#114 board review
-    # finding 1, remote variant).
-    ("config/loader.py", "_eager_requires_credential"),
+    # The one gate for configured entries, which the handlers use too. extra_env
+    # cannot reach a remote connection, so its remote branch deliberately reads
+    # the declared requirement only, bypassing credential_requirement()'s
+    # relaxation (Consiliency/pmcp#114 board review finding 1, remote variant).
+    ("config/loader.py", "configured_requires_credential"),
 }
 
 

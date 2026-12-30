@@ -15,6 +15,7 @@ from pmcp.auth import (
     sanitize_public_auth_url,
 )
 from pmcp.argument_errors import plain_name
+from pmcp.credential_state import CONFIG_UNREADABLE, HELD_NAME_REASONS, next_step_for
 from pmcp.provision_gate import operator_safe
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
 
@@ -99,7 +100,7 @@ async def probe_eligible_target(
             server is not None
             and requires_credential(server, child_env=effective.env)
             and not is_usable_credential_value(
-                (effective.env or {}).get(server.env_var or "")
+                (effective.env or {}).get(server.env_var or ""), server.env_var or ""
             )
         ):
             return ProbeReport(config.name, "stdio", reason="credential_unavailable")
@@ -275,6 +276,53 @@ def collect_remote_header_diagnostics(
     return checks
 
 
+def collect_policy_diagnostics(
+    project_root: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """The policy a gateway started from here would run with.
+
+    Loaded as the gateway loads it (``cli.resolve_env_config_and_policy``): the
+    file an exported ``PMCP_POLICY`` names, else the discovered ones. A file
+    that stops the gateway is a ``fail`` line here, never an exception.
+    """
+    import logging
+
+    from pmcp.argument_errors import exception_text
+    from pmcp.env_store import env_key_is_operator_supplied
+    from pmcp.policy.policy import PolicyManager
+
+    named = os.environ.get("PMCP_POLICY")
+    explicit = (
+        Path(named) if named and env_key_is_operator_supplied("PMCP_POLICY") else None
+    )
+    # Its log lines are for a gateway's start; the checks below say the same.
+    policy_logger = logging.getLogger("pmcp.policy.policy")
+    was_disabled = policy_logger.disabled
+    policy_logger.disabled = True
+    try:
+        policy = PolicyManager(explicit, project_root=project_root)
+    except Exception as exc:
+        return [("policy", "fail", f"pmcp does not start: {exception_text(exc)}")]
+    finally:
+        policy_logger.disabled = was_disabled
+
+    checks: list[tuple[str, str, str]] = []
+    if policy.project_policy_failure is not None:
+        path, reason = policy.project_policy_failure
+        checks.append(
+            ("policy", "warn", f"{operator_safe(str(path))} is ignored: {reason}.")
+        )
+    checks.extend(("policy", "warn", text) for text in policy.file_warnings)
+    if policy.loaded_files:
+        named_files = ", ".join(operator_safe(str(p)) for p in policy.loaded_files)
+        checks.append(("policy", "ok", f"Policy in effect: {named_files}."))
+    else:
+        checks.append(
+            ("policy", "ok", "No policy file is in effect: nothing is denied.")
+        )
+    return checks
+
+
 def collect_project_consent_diagnostics(
     project_root: Path | None = None,
 ) -> list[tuple[str, str, str]]:
@@ -283,8 +331,15 @@ def collect_project_consent_diagnostics(
     The three files the gateway gates, found where it looks for them. The
     consent gate reads and judges each one; its content is dropped here, never
     parsed or shown, and nothing is approved (Consiliency/pmcp#365).
+
+    With ``PMCP_POLICY`` exported by the operator the gateway reads that policy
+    and looks for no project one, so approving it would change nothing.
     """
-    from pmcp.env_store import project_scope_root, resolve_project_root
+    from pmcp.env_store import (
+        env_key_is_operator_supplied,
+        project_scope_root,
+        resolve_project_root,
+    )
     from pmcp.manifest.loader import _find_project_manifest
     from pmcp.policy.policy import PROJECT_POLICY_PATHS
     from pmcp.project_consent import ProjectSourceKind, read_and_gate
@@ -304,10 +359,23 @@ def collect_project_consent_diagnostics(
     # Only the first policy file present is ever used.
     policies = [root / name for name in PROJECT_POLICY_PATHS]
     policy = next((path for path in policies if os.path.exists(path)), None)
-    if policy is not None:
-        candidates.append((policy, "project_policy"))
-
     checks: list[tuple[str, str, str]] = []
+    # As the gateway decides it (``cli.resolve_env_config_and_policy``): empty is
+    # unset, and a value from a file pmcp loaded does not count.
+    named_policy = os.environ.get("PMCP_POLICY")
+    if policy is not None:
+        if not named_policy or not env_key_is_operator_supplied("PMCP_POLICY"):
+            candidates.append((policy, "project_policy"))
+        elif os.path.realpath(named_policy) != os.path.realpath(policy):
+            checks.append(
+                (
+                    "trust",
+                    "ok",
+                    f"{operator_safe(str(policy))} is not used: PMCP_POLICY names "
+                    "the policy in this environment.",
+                )
+            )
+
     for path, kind in candidates:
         # Regular files only: reading a fifo would wait for a writer.
         if not os.path.isfile(path):
@@ -329,7 +397,7 @@ def collect_project_consent_diagnostics(
                 f"{decision.remediation}"
             )
         checks.append(("trust", "warn", message))
-    if not checks:
+    if all(level == "ok" for _area, level, _message in checks):
         checks.append(("trust", "ok", "No project file is waiting for approval."))
     return checks
 
@@ -372,6 +440,102 @@ def _overlay_opts_in(server: object) -> bool:
     )
 
 
+def collect_config_entry_diagnostics(
+    project_root: Path | None = None, custom_config_path: Path | None = None
+) -> list[tuple[str, str, str]]:
+    """The entries of the MCP config files that pmcp cannot use, with what is
+    wrong, and the names that start nothing until a file is edited.
+
+    Fixed words about each, never a value (``McpConfigFile.unusable_entries``).
+    """
+    from pmcp.config.loader import (
+        config_file_says_nothing,
+        config_source_unusable,
+        load_config_sources,
+        load_configs,
+        load_disabled_auto_start,
+        load_enabled_auto_start,
+        load_provisioned_registry,
+    )
+    from pmcp.env_store import CredentialUnavailableError, credential_value
+    from pmcp.manifest.loader import credential_lookup_keys
+    from pmcp.secret_refs import url_failure
+
+    def stored(key: str) -> bool:
+        try:
+            return bool(credential_value(key, root=project_root))
+        except CredentialUnavailableError:
+            return False
+
+    checks: list[tuple[str, str, str]] = []
+    for source in load_config_sources(
+        project_root=project_root, custom_config_path=custom_config_path
+    ):
+        if source.source == "custom" and not source.exists and not source.error:
+            # Only a file the operator named: the others need not be there.
+            checks.append(
+                (
+                    "config",
+                    "warn",
+                    f"The config {operator_safe(str(source.path))} that PMCP_CONFIG "
+                    "names does not exist, so none of its servers are loaded. "
+                    "Correct the path, or unset PMCP_CONFIG.",
+                )
+            )
+        if config_source_unusable(source) and not config_file_says_nothing(source.path):
+            checks.append(
+                (
+                    "config",
+                    "fail",
+                    f"The {source.source} config {operator_safe(str(source.path))} "
+                    "cannot be read or parsed, so none of its servers are loaded.",
+                )
+            )
+        for name, problem in sorted(
+            (source.config.unusable_entries if source.config else {}).items()
+        ):
+            checks.append(
+                (
+                    "config",
+                    "warn",
+                    f"{operator_safe(name)}: the entry in the {source.source} config "
+                    f"{operator_safe(str(source.path))} is not used: {problem}.",
+                )
+            )
+    held: dict[str, list[str]] = {}
+    configs = load_configs(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    # A catalog server without an address: said only to somebody who uses it.
+    used = set(load_provisioned_registry()) | (
+        load_enabled_auto_start(project_root, custom_config_path=custom_config_path)
+        - load_disabled_auto_start(project_root, custom_config_path=custom_config_path)
+    )
+    own = {config.name for config in configs}
+    for name, server in _manifest_servers(project_root).items():
+        reason = url_failure(server.url)
+        if reason is None or name in own:
+            continue
+        if name in used or any(map(stored, credential_lookup_keys(server))):
+            held[name] = [reason, _manifest_name(name)]
+    for config in configs:
+        reason = config.credential_unavailable
+        if reason in HELD_NAME_REASONS:
+            # One unreadable file holds many names, for one reason.
+            group = reason if reason == CONFIG_UNREADABLE else config.name
+            held.setdefault(group, [reason]).append(operator_safe(config.name))
+    for reason, *names in held.values():
+        checks.append(
+            (
+                "config",
+                "fail",
+                f"{', '.join(names)}: not started (credential_unavailable: "
+                f"{reason}). {next_step_for(reason)}",
+            )
+        )
+    return checks
+
+
 def collect_credential_diagnostics(
     project_root: Path | None = None,
 ) -> list[tuple[str, str, str]]:
@@ -404,7 +568,13 @@ def collect_credential_diagnostics(
         tenant_store_names,
         user_store_state,
     )
-    from pmcp.manifest.loader import credential_lookup_keys, load_manifest
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        own_overlay_key,
+        credential_name,
+        generic_env_var,
+        load_manifest,
+    )
 
     checks: list[tuple[str, str, str]] = []
 
@@ -440,8 +610,11 @@ def collect_credential_diagnostics(
 
     user_names = operator_managed_secret_keys()
     leaking: dict[str, list[str]] = {}
+    stored_only: set[str] = set()
     for name, server in sorted(servers.items()):
-        env_var = getattr(server, "env_var", None)
+        env_var = credential_name(server)
+        if env_var and generic_env_var(server):
+            stored_only.add(env_var)
         if (
             isinstance(env_var, str)
             and environment_holds(env_var) == "external"
@@ -453,7 +626,9 @@ def collect_credential_diagnostics(
             (
                 "credentials",
                 "warn",
-                f"{plain_name(env_var)} (the runtime variable of {', '.join(names)}) "
+                f"{plain_name(env_var)} (the "
+                f"{'stored key' if env_var in stored_only else 'runtime variable'} of "
+                f"{', '.join(names)}) "
                 "is set in pmcp's environment from outside pmcp and is not a "
                 "user-store name, so every server pmcp starts inherits it. Store it "
                 "with `pmcp secrets set` and remove it from the launcher's "
@@ -554,7 +729,7 @@ def collect_credential_diagnostics(
         )
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
-        if not keys:
+        if not keys or own_overlay_key(server) is not None:
             continue
         label = _manifest_name(name)
         layers = {
@@ -758,20 +933,33 @@ def collect_credential_sources(
     reference's text. Servers whose credential is nowhere are not listed.
     """
     from pmcp.cli_commands.migrate_op import reference_is_id_based
+    from pmcp.config.loader import load_configs
     from pmcp.env_store import (
         CredentialUnavailableError,
         TenantStoreNames,
+        credential_as_set,
         credential_layers,
-        credential_value_sourced,
     )
-    from pmcp.manifest.loader import credential_lookup_keys
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        is_usable_credential_value,
+        own_overlay_key,
+    )
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
+    # Nothing starts under these, whatever the credential is.
+    held = {
+        config.name
+        for config in load_configs(project_root=project_root)
+        if config.credential_unavailable in HELD_NAME_REASONS
+    }
     for name, server in sorted(_manifest_servers(project_root).items()):
+        if name in held or own_overlay_key(server) is not None:
+            continue
         for key in credential_lookup_keys(server):
             try:
-                value = credential_value_sourced(key, root=project_root)
+                value = credential_as_set(key, root=project_root)
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
@@ -790,7 +978,10 @@ def collect_credential_sources(
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level = "ok"
-                if not _reference_shaped(value):
+                if not is_usable_credential_value(value, key):
+                    level = "warn"
+                    what = "blank or an unfilled placeholder, which is no key"
+                elif not _reference_shaped(value):
                     what = "a plain value"
                 elif not source_is_trusted(value.source):
                     level = "fail"
@@ -818,7 +1009,8 @@ def collect_credential_sources(
                     f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
                 )
             )
-            break
+            if level != "warn":  # the lookup goes on after what is no key
+                break
     return checks
 
 
@@ -834,19 +1026,26 @@ def collect_gateway_secret_refs(
     """The serving gateway's ``secret_refs`` capability and token state.
 
     From its ``/health`` answer (which pmcp does not authenticate): only known
-    enum values are shown, whatever the answer holds.
+    enum values are shown, whatever the answer holds. ``None``: nothing
+    answered, or the gateway URL is one that pmcp does not ask.
     """
+    from pmcp.cli_commands.secrets import PROXY_LOGIN, queried_gateway_url
     from pmcp.secret_refs import SECRET_REFS_CAPABILITY
 
     diagnostics = (health or {}).get("gateway_diagnostics")
     report = diagnostics.get("secret_refs") if isinstance(diagnostics, dict) else None
     if not isinstance(diagnostics, dict) or not isinstance(report, dict):
+        if health is not None:
+            why = f"{PROXY_LOGIN}, or what answered is not a pmcp with op:// references"
+        elif queried_gateway_url() is None:
+            why = "the gateway URL is not usable, so no gateway was asked"
+        else:
+            why = "nothing answered there"
         return [
             (
                 "secret_refs",
                 "ok",
-                "Gateway: /health gave no secret_refs report (no gateway answered "
-                "there, or it runs a pmcp without op:// references).",
+                f"Gateway: /health gave no secret_refs report ({why}).",
             )
         ]
     capabilities = diagnostics.get("capabilities")

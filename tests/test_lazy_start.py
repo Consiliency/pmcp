@@ -387,6 +387,18 @@ async def _until(predicate, message: str) -> None:  # type: ignore[no-untyped-de
     await eventually(predicate, timeout=30.0, message=message)
 
 
+def _parked(task: "asyncio.Task[object]"):  # type: ignore[no-untyped-def]
+    """A predicate: ``task`` has waited on the same await for ten turns."""
+    seen: list[object] = []
+
+    def parked() -> bool:
+        seen.append(getattr(task, "_fut_waiter", None))
+        last = seen[-10:]
+        return len(last) == 10 and last[0] is not None and len(set(last)) == 1
+
+    return parked
+
+
 def _waiting(task: "asyncio.Task[object]") -> bool:
     """Whether ``task`` is parked on an await (so cancelling it now cancels
     that await, not a task that has not run yet)."""
@@ -868,15 +880,28 @@ class TestALockHolderNeverWaitsOnALazyStart:
         """G3. A lazy start that failed has released the lock before its
         done-callback runs, so the caller it wakes found the dead task still
         registered, joined it, and reported its failure without trying. The
-        start now drops its own entry before it releases the lock, and a
-        finished entry is never joined."""
+        start now drops its own entry before it ends, and a finished entry is
+        never joined. The start holds no lock while it runs, so the test
+        takes it, and gives it up in the last step of the failing start."""
         manager, config = _lazy_manager()
         start = _CountedStart(manager, failing=1)
         start.gate = asyncio.Event()
-        with patch.object(manager, "_connect_with_retry", new=start):
+        real_start = manager._connect_lazy
+
+        async def start_then_release(*args: object) -> None:
+            try:
+                await real_start(*args)  # type: ignore[arg-type]
+            except RuntimeError:
+                manager._lifecycle_lock.release()
+                raise
+
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            patch.object(manager, "_connect_lazy", new=start_then_release),
+        ):
             first = asyncio.create_task(manager.ensure_connected("lazy-server"))
             await asyncio.wait_for(start.began.wait(), _LOCK_HANG_GUARD_S)
-            # Queued for the lock the failing start holds: the next holder.
+            await manager._lifecycle_lock.acquire()
             second = asyncio.create_task(manager.ensure_connected("lazy-server"))
             await _until(
                 lambda: _lock_waiters(manager) == 1,
@@ -926,10 +951,9 @@ class TestALockHolderNeverWaitsOnALazyStart:
             lazy = asyncio.create_task(manager.ensure_connected("lazy-server"))
             await asyncio.wait_for(start.began.wait(), _LOCK_HANG_GUARD_S)
             connecting = asyncio.create_task(manager.connect_server(config))
-            await _until(
-                lambda: _lock_waiters(manager) == 1,
-                "connect_server never queued for the lock",
-            )
+            # It waits for the lazy start itself, which holds no lock.
+            await _until(_parked(connecting), "connect_server never waited")
+            assert _lock_waiters(manager) == 0
             start.gate.set()
             await _settle(lazy, connecting)
             # Let anything the waiter still had queued for the lock run.
@@ -1586,15 +1610,13 @@ class TestAWithdrawnStartLeavesNothingBehind:
         stdio = _FakeStdio(manager)
         stdio.handshake_gate = asyncio.Event()
         real_drop = manager._drop_client
-        registered: list[tuple[object, bool]] = []
+        registered: list[object] = []
 
         def drop_then_register(name: str, managed: object) -> None:
             real_drop(name, managed)
             # Inside the cancelled connect, so before the start resumes.
             manager.register_lazy_configs([replacement])
-            registered.append(
-                (manager._servers[name], manager._lifecycle_lock.locked())
-            )
+            registered.append(manager._servers[name])
 
         with stdio, patch.object(manager, "_drop_client", new=drop_then_register):
             waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
@@ -1607,8 +1629,7 @@ class TestAWithdrawnStartLeavesNothingBehind:
                 "the cancelled start never unwound",
             )
             await stdio.drain()
-        ((status, start_held_the_lock),) = registered
-        assert start_held_the_lock
+        (status,) = registered
         assert manager._lazy_configs["lazy-server"] is replacement
         assert manager._servers["lazy-server"] is status
         assert status.status == ServerStatusEnum.LAZY
@@ -1700,6 +1721,11 @@ class TestWithdrawingOneServerLeavesTheOthersStarts:
 
         async def prune_every_lazy_name_but_another() -> None:
             async with manager._lifecycle_lock:
+                # The other caller's start runs without the lock.
+                await _until(
+                    lambda: manager._connect_tasks == {},
+                    "the other caller's start never ended",
+                )
                 seen.append(
                     (
                         _queued_start(manager),

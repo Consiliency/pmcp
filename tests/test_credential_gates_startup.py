@@ -17,7 +17,11 @@ from unittest.mock import patch
 import pytest
 
 import pmcp.manifest.loader as _manifest_loader_module
-from pmcp.config.loader import StartupSkipReason, resolve_startup_configs
+from pmcp.config.loader import (
+    StartupResolution,
+    StartupSkipReason,
+    resolve_startup_configs,
+)
 from pmcp.manifest.installer import MissingApiKeyError, check_api_key
 from pmcp.manifest.loader import ServerConfig
 from pmcp.manifest.loader import load_manifest as _real_load_manifest
@@ -62,9 +66,11 @@ def _relaxable_server(
     env_var: str | None = "FIRECRAWL_API_KEY",
     api_key_optional_when: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
+    url: str | None = None,
 ) -> ServerConfig:
     return ServerConfig(
         name="firecrawl",
+        url=url,
         description="firecrawl server",
         keywords=["firecrawl"],
         install={},
@@ -203,31 +209,43 @@ class TestGate1ConfiguredDuplicate:
     def test_configured_remote_duplicate_fails_closed_despite_manifest_relaxer(
         self,
     ) -> None:
-        """Board review finding 1 (remote variant): the manifest server is
-        LOCAL with a usable relaxer, but the CONFIGURED duplicate is itself
-        REMOTE. extra_env cannot reach an HTTP connection, so this must fail
-        closed regardless of what the manifest's own extra_env says —
-        _local_env(config) previously returned None for a remote config,
-        falling back to the (usable) manifest default and relaxing a
-        credential that could never actually reach the connection."""
+        """Board review finding 1 (remote variant): the CONFIGURED duplicate
+        is REMOTE and is the manifest's server. extra_env cannot reach an HTTP
+        connection, so this must fail closed regardless of what the manifest's
+        own extra_env says."""
+        result = self._start_remote(manifest_url="https://vendor.example/mcp")
+        assert result.eager_configs == []
+        assert len(result.skipped) == 1
+        assert result.skipped[0].reason == StartupSkipReason.MISSING_AUTH
+
+    @pytest.mark.parametrize("manifest_url", [None, "https://other.example/mcp"])
+    def test_configured_remote_that_only_shares_the_name_needs_no_manifest_key(
+        self, manifest_url: str | None
+    ) -> None:
+        """Not a relaxed key: the manifest's key belongs to another server, so
+        it is neither needed by this one nor sent to it."""
+        result = self._start_remote(manifest_url=manifest_url)
+        assert [c.name for c in result.eager_configs] == ["firecrawl"]
+        assert result.skipped == []
+
+    @staticmethod
+    def _start_remote(manifest_url: str | None) -> StartupResolution:
         server = _relaxable_server(
             api_key_optional_when=["FIRECRAWL_API_URL"],
             extra_env={"FIRECRAWL_API_URL": "http://localhost:3002"},
+            url=manifest_url,
         )
         configured = ResolvedServerConfig(
             name="firecrawl",
             source="project",
             config=RemoteMcpServerConfig(url="https://vendor.example/mcp"),
         )
-        result = resolve_startup_configs(
+        return resolve_startup_configs(
             [configured],
             manifest_servers={"firecrawl": server},
             enabled_auto_start={"firecrawl"},
             is_auth_available=lambda _key: False,
         )
-        assert result.eager_configs == []
-        assert len(result.skipped) == 1
-        assert result.skipped[0].reason == StartupSkipReason.MISSING_AUTH
 
     def test_configured_duplicate_literal_credential_in_own_env_satisfies(
         self,

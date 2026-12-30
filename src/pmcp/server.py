@@ -9,7 +9,6 @@ import json
 import logging
 import math
 import os
-import re
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -36,7 +35,6 @@ from mcp.types import (
     PaginatedRequestParams,
     Prompt,
     PromptArgument,
-    PromptMessage,
     ReadResourceRequestParams,
     ReadResourceResult,
     Resource,
@@ -45,6 +43,7 @@ from mcp.types import (
     Tool,
 )
 
+from pmcp import __version__
 from pmcp.argument_errors import (
     describe_model_error,
     describe_schema_error,
@@ -57,6 +56,7 @@ from pmcp.env_store import (
     bind_project_root,
     credential_value,
     first_party_skills_setting,
+    host_safe_tool_names_enabled,
 )
 from pmcp.secret_registry import (
     install_log_redaction,
@@ -87,9 +87,9 @@ from pmcp.client.result_guard import UnsupportedResult
 from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
 from pmcp.config.loader import (
-    startup_skip_message,
     build_startup_observation_snapshot,
     is_legacy_manifest_auto_start_enabled,
+    log_startup_skips,
     load_configs,
     load_disabled_auto_start,
     load_enabled_auto_start,
@@ -101,7 +101,7 @@ from pmcp.identity import (
     acquire_singleton_lock,
     release_singleton_lock,
 )
-from pmcp.errors import ErrorCode, GatewayException
+from pmcp.errors import ErrorCode, GatewayException, StdioLineLimitExceeded
 from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import (
     DEFAULT_CACHE_DIR,
@@ -110,6 +110,12 @@ from pmcp.manifest.refresher import (
     refresh_all,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.prompt_content import (
+    PromptContentError,
+    build_prompt_result,
+    redact_prompt_result,
+)
+from pmcp.provision_gate import manifest_refusal
 from pmcp.resource_routing import (
     GUIDANCE_RESOURCE_ID,
     GUIDANCE_RESOURCE_URI,
@@ -131,6 +137,7 @@ from pmcp.scoped_advisor_audit import (
 )
 from pmcp.skills.upstream import FirstPartyRoute, SkillsStatus
 from pmcp.subscriptions import BusCatalogEventSink
+from pmcp.servers_off import ServersOff, find_servers_off
 from pmcp.summary import generate_capability_summary
 from pmcp.sdk_rejections import (
     PMCP_HANDLER_MARK,
@@ -142,6 +149,12 @@ from pmcp.tools.handlers import (
     GATEWAY_TOOL_INPUT_MODELS,
     GatewayTools,
     get_gateway_tool_definitions,
+)
+from pmcp.tools.names import (
+    canonical_tool_name,
+    host_safe_text,
+    host_safe_tool,
+    respell_result,
 )
 from pmcp.tools.schema import gate_error_for, validate_at_gate
 from pmcp.types import (
@@ -190,6 +203,15 @@ def _literal_loopback_bind(host: str) -> bool:
     ):
         return False
     return address.is_loopback
+
+
+def _names_this_computer(host: str) -> bool:
+    """Does a gateway bound to ``host`` listen on this computer only?
+
+    A literal loopback address, or ``localhost`` -- which only decides whether
+    the start warns, so the name is enough here.
+    """
+    return _literal_loopback_bind(host) or host.strip().lower() == "localhost"
 
 
 def _manifest_for(project_root: Path | None) -> Any:
@@ -300,6 +322,7 @@ _REVIEWED_REASONS: tuple[type[Exception], ...] = (
     ResourceReadRefused,
     ScopedAdvisorAuditError,
     SseEventLimitExceeded,
+    StdioLineLimitExceeded,
     UnknownResource,
     UnsupportedResult,
 )
@@ -310,14 +333,8 @@ _FAILURE_LEVELS: dict[type[Exception], int] = {
     _GatewayFault: logging.ERROR,
     ScopedAdvisorAuditError: logging.ERROR,
     SseEventLimitExceeded: logging.WARNING,
+    StdioLineLimitExceeded: logging.WARNING,
 }
-
-#: `ClientManager._fail_oversized_line`'s text.
-_OVERSIZED_LINE = re.compile(
-    r"Downstream response exceeded the [0-9]+-byte stdout line limit and was "
-    r"dropped; the server stays connected\. Raise PMCP_STDIO_READ_LIMIT or "
-    r"reduce the tool's output size\."
-)
 
 
 def _is_manager_failure(
@@ -330,13 +347,11 @@ def _is_manager_failure(
     """Whether an exception of class ``kind`` and text ``text`` is one of the
     failures `ClientManager` reports as a builtin exception for a request to
     ``server_name``: the exact class and the whole text, whose only parts are
-    the server's name, the method, a status word, a byte count and the prompt
-    the caller named. A builtin exception raised by anything else (an
+    the server's name, the method, a status word and the prompt the caller
+    named. A builtin exception raised by anything else (an
     `OSError` naming a path, say) is not one."""
     if kind is ValueError:
         return prompt_id is not None and text == f"Unknown prompt: {prompt_id}"
-    if kind is Exception:
-        return _OVERSIZED_LINE.fullmatch(text) is not None
     if kind is ConnectionError:
         return text == f"Server {server_name} disconnected"
     if kind is TimeoutError:
@@ -570,6 +585,11 @@ def _modern_stage(
 class GatewayServer:
     """MCP Gateway Server."""
 
+    #: Advertise ``gateway_invoke`` instead of ``gateway.invoke``. Read once, at
+    #: construction: the tools and instructions a caller was given must not
+    #: change under it.
+    _host_safe_tool_names: bool = False
+
     def __init__(
         self,
         project_root: Path | None = None,
@@ -617,6 +637,7 @@ class GatewayServer:
         self._max_concurrent_spawns = max_concurrent_spawns
         self._rate_limit_rpm = rate_limit_rpm
         self._request_timeout = request_timeout
+        self._host_safe_tool_names = host_safe_tool_names_enabled()
         self._auth_mode = auth_mode
         self._resource_server_issuer = resource_server_issuer
         self._resource_server_jwks_url = resource_server_jwks_url
@@ -693,6 +714,7 @@ class GatewayServer:
             guidance_config=self._guidance_config,
             descriptions_cache_path=self._descriptions_cache_path,
         )
+        self._client_manager.set_start_check(self._gateway_tools.start_refusal)
         self._client_manager.set_result_guard_sink(
             self._gateway_tools.record_result_guard
         )
@@ -741,6 +763,7 @@ class GatewayServer:
         """Create the MCP server with optional capability instructions."""
         self._server = Server(
             "mcp-gateway",
+            version=__version__,
             instructions=instructions,
             on_list_tools=_described_errors(self._handle_list_tools),
             on_call_tool=_described_errors(self._handle_call_tool),
@@ -792,6 +815,10 @@ class GatewayServer:
         if self._scoped_advisor_audit is not None:
             self._scoped_advisor_audit.require_available()
 
+    def _advertised(self, text: str) -> str:
+        """pmcp's own ``text`` with its tools named as this gateway lists them."""
+        return host_safe_text(text) if self._host_safe_tool_names else text
+
     async def _handle_list_tools(
         self,
         ctx: ServerRequestContext[Any, Any],
@@ -803,7 +830,7 @@ class GatewayServer:
             self._require_scoped_audit()
             return sorted(
                 (
-                    tool
+                    host_safe_tool(tool) if self._host_safe_tool_names else tool
                     for tool in get_gateway_tool_definitions()
                     if self._policy_manager.is_gateway_tool_allowed(tool.name)
                 ),
@@ -831,7 +858,10 @@ class GatewayServer:
         (2.0.0's low-level ``Server`` does none), and wrapping the domain
         body's bare ``list[TextContent]`` into a ``CallToolResult``.
         """
-        name = params.name
+        # Either spelling is accepted, whichever is advertised. From here on
+        # there is only the dotted name: policy, the schema gate, dispatch, the
+        # audit and the logs never see the other one (Consiliency/pmcp#368).
+        name = canonical_tool_name(params.name)
         arguments = params.arguments or {}
 
         tool = self._find_gateway_tool(name)
@@ -845,8 +875,7 @@ class GatewayServer:
         # (never the caller's string), and only the top-level keys the tool's
         # schema declares, of arguments that passed the gate. A blocked or
         # unregistered call never met a schema, so nothing in it is vouched
-        # for; and until the gate forbids undeclared keys (piece B of
-        # Consiliency/pmcp#236), an undeclared key passes it unexamined.
+        # for. The gate refuses an undeclared key (Consiliency/pmcp#236).
         audited_name = tool.name if tool is not None else None
         audited_arguments: dict[str, Any] | None = None
         if tool is not None and allowed:
@@ -884,7 +913,12 @@ class GatewayServer:
                         TextContent(
                             type="text",
                             text="Input validation error: "
-                            + describe_schema_error(e, tool.input_schema, arguments),
+                            + describe_schema_error(
+                                e,
+                                tool.input_schema,
+                                arguments,
+                                tool_name=self._advertised(tool.name),
+                            ),
                         )
                     ],
                 )
@@ -901,7 +935,8 @@ class GatewayServer:
                 if not allowed:
                     payload = {
                         "error": True,
-                        "message": f"Gateway tool blocked by policy: {name}",
+                        "message": "Gateway tool blocked by policy: "
+                        + self._advertised(name),
                     }
                     # Nothing from the call: `audited_arguments` is None
                     # here, and `payload` echoes the caller's name.
@@ -1043,6 +1078,7 @@ class GatewayServer:
                 else:
                     raise ValueError(f"Unknown tool: {name}")
 
+                output = result
                 # Convert Pydantic model to dict if needed
                 if hasattr(result, "model_dump"):
                     result = result.model_dump()
@@ -1078,6 +1114,10 @@ class GatewayServer:
                     ):
                         # The old excerpt may end midway through a new match.
                         result["summary"] = None
+                # After the redaction, which must see the text as it was
+                # written, and before the audit's digest of what is sent.
+                if self._host_safe_tool_names:
+                    respell_result(output, result)
 
                 terminal_status = "success"
                 if isinstance(result, dict) and result.get("ok") is False:
@@ -1206,7 +1246,9 @@ class GatewayServer:
                             {
                                 "error": True,
                                 # Redacted BEFORE the truncation (plan 3.7).
-                                "message": redact_registered(described)[:400],
+                                "message": self._advertised(
+                                    redact_registered(described)
+                                )[:400],
                             }
                         ),
                     )
@@ -1256,11 +1298,14 @@ class GatewayServer:
                 audited_arguments: dict[str, Any] | None = None
                 parsed: InvokeInput | None = None
                 target: str | None = None
+                # As the caller spelled it: the mirrored `Mcp-Name` header is
+                # compared with it below.
                 name = params.get("name")
                 allowed = True
                 if (
                     method == "tools/call"
-                    and name == "gateway.invoke"
+                    and isinstance(name, str)
+                    and canonical_tool_name(name) == "gateway.invoke"
                     and self._targets_modern_peer(params.get("arguments"))
                 ):
                     arguments = params["arguments"]
@@ -1613,7 +1658,7 @@ class GatewayServer:
                     raise _GatewayFault("Code execution guide not found")
 
                 with open(guidance_path, encoding="utf-8") as f:
-                    content = f.read()
+                    content = self._advertised(f.read())
 
                 return [
                     TextResourceContents(
@@ -1688,9 +1733,9 @@ class GatewayServer:
             # modern resource the policy hides answers exactly what a
             # nonexistent one does; only its qualified form, which names the
             # origin itself, gets the adapter's access_denied.
-            resource_allowed = self._policy_manager.is_server_allowed(
-                resolved.server_name
-            ) and self._policy_manager.is_resource_allowed(resolved.resource_id)
+            resource_allowed = self._policy_manager.may_read_resource(
+                resolved.server_name, resolved.uri, listed=True
+            )
             if (
                 not resource_allowed
                 and decode_qualified_resource_uri(uri_str) is None
@@ -1703,18 +1748,30 @@ class GatewayServer:
             _modern_stage(
                 self._client_manager,
                 resolved.resource_id,
-                allowed=self._policy_manager.is_server_allowed(resolved.server_name)
-                and self._policy_manager.is_resource_allowed(resolved.resource_id),
+                allowed=resource_allowed,
                 method="resources/read",
             )
+            # A resource its server does not list is refused once a deny
+            # pattern could match that server: the pattern sees only the
+            # caller's spelling of the URI, not what the server reads it as
+            # (#522). After the stage above, which answers `unavailable` when
+            # this caller's modern listing could not be fetched.
+            if not resolved.listed:
+                resource_allowed = self._policy_manager.may_read_resource(
+                    resolved.server_name, resolved.uri, listed=False
+                )
+                _modern_stage(
+                    self._client_manager,
+                    resolved.resource_id,
+                    allowed=resource_allowed,
+                    method="resources/read",
+                )
             # Both policies, on the RESOLVED origin and ID, for a listed, a
             # legacy and an unlisted qualified read alike. Being listed is not
             # authorization, and a denied server is refused even when the
-            # resource policy alone allows the ID.
-            if not (
-                self._policy_manager.is_server_allowed(resolved.server_name)
-                and self._policy_manager.is_resource_allowed(resolved.resource_id)
-            ):
+            # resource policy alone allows the ID. One text for every case: it
+            # does not say whether the resource exists.
+            if not resource_allowed:
                 raise _RequestRefused("Resource blocked by policy")
 
             # The origin must already be online. A resource read never
@@ -1894,30 +1951,32 @@ class GatewayServer:
             ):
                 raise _RequestRefused(f"Prompt blocked by policy: {name}")
 
-            result = await _modern_wire(
-                _proxied(
-                    self._client_manager.get_prompt(name, arguments),
-                    prompt_server,
-                    "prompts/get",
-                    prompt_id=name,
+            def may_read(uri: str, listed: bool) -> bool:
+                return self._policy_manager.may_read_resource(
+                    prompt_server, uri, listed=listed
                 )
-            )
-            result = redact_registered_in(result)
 
-            # Convert result to GetPromptResult
-            messages = result.get("messages", [])
-            return GetPromptResult(
-                description=result.get("description"),
-                messages=[
-                    PromptMessage(
-                        role=m.get("role", "user"),
-                        content=TextContent(
-                            type="text", text=m.get("content", {}).get("text", "")
-                        ),
+            try:
+                result = await _modern_wire(
+                    _proxied(
+                        self._client_manager.get_prompt(name, arguments),
+                        prompt_server,
+                        "prompts/get",
+                        prompt_id=name,
                     )
-                    for m in messages
-                ],
-            )
+                )
+                # The manager checked the base64 payloads of the answer; they
+                # are held out of the redaction and passed on unchanged.
+                return build_prompt_result(
+                    redact_prompt_result(result),
+                    prompt_server,
+                    listed_resource_uris(self._client_manager.get_all_resources()),
+                    may_read=may_read,
+                    redact=self._policy_manager.redact_configured_patterns,
+                )
+            except PromptContentError as error:
+                logger.warning(f"[{prompt_server}] {exception_text(error)}")
+                raise
 
         return await self._audited_modern_wire(
             "prompts/get", get_prompt(params.name, params.arguments)
@@ -1996,6 +2055,7 @@ class GatewayServer:
             manifest_servers=manifest_servers,
             enabled_auto_start=enabled_auto_start,
             disabled_auto_start=disabled_auto_start,
+            provisioned_server_names=self._gateway_tools._provisioned_registry,
             is_server_allowed=self._policy_manager.is_server_allowed,
             # May raise a typed CredentialUnavailableError, which the resolver
             # contains to the entry that asked (Consiliency/pmcp#342, #487).
@@ -2004,6 +2064,9 @@ class GatewayServer:
             ),
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
+            package_refusal=lambda server: manifest_refusal(
+                server, self._policy_manager
+            ),
         )
         self._gateway_tools.set_startup_observations(
             build_startup_observation_snapshot(resolution)
@@ -2018,8 +2081,21 @@ class GatewayServer:
             f"credential_unavailable={counts['credential_unavailable']}, "
             f"unknown_auto_start={counts['unknown_auto_start']}"
         )
-        for skipped in resolution.skipped:
-            logger.info(startup_skip_message("startup", skipped))
+        servers_off = ServersOff()
+        if manifest is not None:
+            try:
+                servers_off = find_servers_off(
+                    manifest,
+                    configs,
+                    enabled_auto_start - disabled_auto_start,
+                    policy=self._policy_manager,
+                    project_root=self._project_root,
+                )
+            except Exception as exc:  # only advice: it must not stop the start
+                logger.warning(
+                    f"Cannot list servers that are off: {type(exc).__name__}"
+                )
+        log_startup_skips(logger, "startup", resolution.skipped, servers_off.in_use)
 
         # Register lazy configs FIRST (before connecting auto-start)
         self._client_manager.register_lazy_configs(resolution.lazy_configs)
@@ -2058,7 +2134,7 @@ class GatewayServer:
         # Use cached descriptions when available, otherwise the startup index.
         logger.info("Generating capability summary...")
         if self._policy_manager.scoped_advisor_active:
-            self._capability_summary = (
+            self._capability_summary = self._advertised(
                 "PMCP scoped advisor research: only approved Firecrawl and Bright "
                 "Data tools are available. Use gateway.catalog_search, "
                 "gateway.describe, and correlated gateway.invoke calls."
@@ -2070,23 +2146,32 @@ class GatewayServer:
                 include_code_guidance=self._guidance_config.include_mcp_instructions,
                 custom_instructions=self._guidance_config.custom_instructions,
                 is_gateway_tool_allowed=self._policy_manager.is_gateway_tool_allowed,
-                provisionable_categories=manifest.get_category_summary()
+                spell_gateway_tools=self._advertised,
+                provisionable_categories=manifest.get_category_summary(servers_off.all)
                 if manifest
                 else None,
             )
 
-        # If no cache and we have tools, auto-generate cache for next time
-        if not self._descriptions_cache and tools and manifest:
+        # If no cache and we have tools, auto-generate cache for next time.
+        # Only for connected (auto_start) servers that run the manifest's own
+        # definition: refresh_all starts the manifest's server of each name,
+        # which for a configured server is not what the operator runs.
+        started_from_manifest = {
+            c.name for c in resolution.eager_configs if c.source == "manifest"
+        }
+        connected_names = [
+            s.name
+            for s in statuses
+            if s.status.value == "online" and s.name in started_from_manifest
+        ]
+        if not self._descriptions_cache and tools and manifest and connected_names:
             logger.info("Auto-generating descriptions cache for future startups...")
             try:
-                # Only cache for connected servers (auto_start ones)
-                connected_names = [
-                    s.name for s in statuses if s.status.value == "online"
-                ]
                 self._descriptions_cache = await refresh_all(
                     manifest=manifest,
                     cache_path=cache_path,
                     servers=connected_names,
+                    policy=self._policy_manager,
                 )
                 # Update GatewayTools with newly generated cache
                 self._gateway_tools._descriptions_cache = self._descriptions_cache
@@ -2150,7 +2235,7 @@ class GatewayServer:
         """Run with HTTP/SSE transport."""
         import uvicorn
 
-        from pmcp.transport.http import create_http_app
+        from pmcp.transport.http import create_http_app, resolved_auth_mode
 
         # Acquire singleton lock to prevent multiple gateway instances
         # Uses self._lock_dir (None = global lock at ~/.pmcp)
@@ -2195,6 +2280,18 @@ class GatewayServer:
             logger.info(
                 f"MCP Gateway server started (http://{self._host}:{self._port})"
             )
+
+            if resolved_auth_mode(
+                self._auth_mode, self._auth_token
+            ) == "none" and not _names_this_computer(self._host):
+                logger.warning(
+                    "This gateway listens beyond this computer and has no login. "
+                    "/mcp serves only requests addressed to localhost, 127.0.0.1, "
+                    "[::1] or a listed --allowed-origin host, but that is not a "
+                    "login: anyone who can reach the port may be able to use the "
+                    "gateway. Set PMCP_AUTH_TOKEN, or use --host 127.0.0.1. In a "
+                    "container, publish the port on 127.0.0.1 only."
+                )
 
             config = uvicorn.Config(
                 app,

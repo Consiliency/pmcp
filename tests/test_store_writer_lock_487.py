@@ -767,6 +767,7 @@ def test_the_callers_of_set_env_value_are_the_known_writers() -> None:
         )
     }
     assert callers == {
+        "cli_commands/secrets.py:_set_package_key",
         "cli_commands/secrets.py:run_secrets_set",
         "tools/handlers.py:_write_secret",
     }

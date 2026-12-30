@@ -1,5 +1,8 @@
 # Detailed plan: deterministic test timing — slice C1 of #235 (helper + #226 + the wall-clock upper bounds)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#268). Unticked boxes below
+> were never updated.
+
 > **Bounded-plan verdict: slice C EXCEEDS the threshold and is split.** The
 > full slice touches 29 test files (98 `sleep(` lines, ~90 real call sites).
 > This document plans **C1** — the shared helper, the #226 fix and its sibling,

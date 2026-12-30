@@ -29,14 +29,17 @@ INPUTS: tuple[tuple[str, Callable[[int], str]], ...] = (
 )
 
 
-def grew_nonlinearly(previous: list[float], current: list[float]) -> bool:
-    """Whether CPU cost outgrew the limit between two sizes.
+def grew_nonlinearly(
+    previous: list[float], current: list[float], limit: float = GROWTH_LIMIT
+) -> bool:
+    """Whether CPU cost outgrew the limit between two sizes; the default is for
+    sizes a factor of 4 apart.
 
     Each size is judged by its cheapest sample. Contention only ever adds CPU
     time, so the cheapest is the closest to the matcher's own cost; a median
     is wrong as soon as most samples are contended (Consiliency/pmcp#400).
     """
-    return min(current) > min(previous) * GROWTH_LIMIT + CPU_NOISE_S
+    return min(current) > min(previous) * limit + CPU_NOISE_S
 
 
 def _line_copy_mutant(text: str) -> str | None:

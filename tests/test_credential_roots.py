@@ -113,7 +113,7 @@ def test_secrets_check_for_another_project_reads_that_project(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([key], {"brave-search": [key]}, {}, {}),
+        lambda *_: ([key], {"brave-search": [key]}, {}, {}),
     )
     _startup(roots)
     report = asyncio.run(
@@ -364,7 +364,7 @@ def _consumers(
         monkeypatch.setattr(
             secrets,
             "_extract_required_keys",
-            lambda _: (
+            lambda *_: (
                 ["ONLY_A_TOKEN", "ONLY_B_TOKEN"],
                 {"x": ["ONLY_A_TOKEN", "ONLY_B_TOKEN"]},
                 {},
@@ -403,6 +403,16 @@ def _consumers(
         return any(
             "BRAVE_API_KEY from project files: an op:// reference" in message
             for _check, _status, message in collect_credential_sources(p)
+        )
+
+    def doctor_entries(p: Path | None) -> object:
+        from pmcp.cli_commands.doctor import collect_config_entry_diagnostics
+
+        monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
+        (roots["b"] / ".env.pmcp").write_text("DATABRICKS_TOKEN=x\n")
+        return any(
+            "databricks" in message and "url_not_set" in message
+            for _check, _status, message in collect_config_entry_diagnostics(p)
         )
 
     def modern_credential(p: Path | None) -> object:
@@ -457,7 +467,16 @@ def _consumers(
             probe_eligible_target(config, timeout=0, project_root=p)
         ).reason
 
+    def servers_off(p: Path | None) -> object:
+        from pmcp.servers_off import find_servers_off
+
+        for name, key in (("a", "LINEAR_API_KEY"), ("b", "SLACK_BOT_TOKEN")):
+            monkeypatch.delenv(key, raising=False)
+            (roots[name] / ".env.pmcp").write_text(f"{key}=x\n")
+        return list(find_servers_off(manifest, [], [], project_root=p).project_key)
+
     return {
+        "servers off": servers_off,
         "modern probe credential": modern_probe_credential,
         "modern credential": modern_credential,
         "install child": install_child,
@@ -475,11 +494,13 @@ def _consumers(
         "credential_lookup": lookup,
         "doctor credentials": doctor_credentials,
         "doctor sources": doctor_sources,
+        "doctor entries": doctor_entries,
     }
 
 
 #: What each consumer answers when it answers for B.
 B_ANSWERS: dict[str, object] = {
+    "servers off": ["slack"],
     "modern probe credential": "credential_unavailable",
     # Not B's answer, nor A's: no project file is read at all.
     "modern credential": "operator sources only",
@@ -498,6 +519,7 @@ B_ANSWERS: dict[str, object] = {
     "credential_lookup": "from-b",
     "doctor credentials": True,
     "doctor sources": True,
+    "doctor entries": True,
 }
 
 #: Consumers whose project is the one their caller names, never an implicit
@@ -581,11 +603,13 @@ def test_the_grid_covers_every_consumer_in_the_inventory() -> None:
                     if called in (
                         "credential_value",
                         "credential_value_sourced",
+                        "credential_as_set",
                         "credential_lookup",
                     ):
                         consumers.add(f"{module}:{name}")
-    # The gate itself delegates to its provenance variant: not a consumer.
+    # The gate itself delegates to its provenance variants: not a consumer.
     consumers.discard("pmcp.env_store:credential_value")
+    consumers.discard("pmcp.env_store:credential_value_sourced")
     assert consumers == set(GRID_COVERAGE)
 
 
@@ -606,9 +630,11 @@ GRID_COVERAGE = {
     "pmcp.env_store:credential_unavailable_reason": "lifecycle connect",
     "pmcp.cli_commands.doctor:collect_credential_diagnostics": "doctor credentials",
     "pmcp.cli_commands.doctor:collect_credential_sources": "doctor sources",
+    "pmcp.cli_commands.doctor:collect_config_entry_diagnostics": "doctor entries",
     "pmcp.server:GatewayServer.initialize": "gateway availability",
     "pmcp.cli:run_init": "init",
     "pmcp.cli_commands.secrets:run_secrets_check": "secrets check",
+    "pmcp.servers_off:_key_source": "servers off",
     "pmcp.remote_auth:build_remote_header_env_lookup": "header lookup",
     "pmcp.remote_auth:resolve_remote_headers_for_tenant": "tenant headers",
     "pmcp.env_store:credential_lookup": "credential_lookup",
@@ -1141,6 +1167,87 @@ def test_every_project_scoped_input_comes_from_the_served_project(
         "https://b.example.invalid/mcp",
         {"Authorization": "Bearer credential-b"},
     )
+
+
+@pytest.mark.parametrize("mode", ["served", "explicit"])
+def test_serving_b_from_a_moves_no_operator_server_into_b(
+    mode: str, roots: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Consiliency/pmcp#381: a user-scope or manifest server without ``cwd``
+    starts in the gateway's own working directory, not in the served project.
+
+    Such a server can hold the operator's credentials; started in B, it would
+    read B's ``.env``, ``.npmrc`` and ``node_modules``. ``cwd`` still moves it.
+    """
+    import json
+    from unittest.mock import AsyncMock
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.config.loader import load_configs, resolve_startup_configs
+    from pmcp.manifest.loader import load_manifest
+
+    monkeypatch.delenv("PMCP_MANIFEST_PATH", raising=False)
+    home, a, b = roots["home"], roots["a"], roots["b"]
+    (home / "tools").mkdir()
+    (home / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "user-server": {"command": "true"},
+                    "user-relative": {"command": "true", "cwd": "tools"},
+                    "user-moved": {"command": "true", "cwd": str(b)},
+                }
+            }
+        )
+    )
+    overlay = home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "manifest-server": {
+                        "description": "An operator's local server",
+                        "keywords": ["operator"],
+                        "command": "true",
+                    }
+                }
+            }
+        )
+    )
+    _startup(roots)  # in a
+    project = b
+    if mode == "served":
+        cli.serve_project(b)
+        project = None
+
+    resolution = resolve_startup_configs(
+        load_configs(project_root=project),
+        manifest_servers=load_manifest(project_root=project).servers,
+        enabled_auto_start={"manifest-server"},
+        project_root=project,
+    )
+    configs = {c.name: c for c in resolution.eager_configs + resolution.lazy_configs}
+    spawn = AsyncMock(side_effect=RuntimeError("abort"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    def started_in(name: str) -> Path:
+        with pytest.raises(RuntimeError, match="abort"):
+            asyncio.run(
+                ClientManager(project_root=project)._connect_stdio(configs[name])
+            )
+        # None: the child inherits the gateway's own working directory.
+        return Path(spawn.call_args.kwargs["cwd"] or os.getcwd())
+
+    assert {
+        name: started_in(name)
+        for name in ("user-server", "manifest-server", "user-relative", "user-moved")
+    } == {
+        "user-server": a,
+        "manifest-server": a,
+        "user-relative": home / "tools",
+        "user-moved": b,
+    }
 
 
 def test_codex_r11_f001_manifest_and_credentials_stay_together(

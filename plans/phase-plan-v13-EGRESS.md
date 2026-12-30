@@ -2,10 +2,13 @@
 phase_loop_plan_version: 1
 phase: EGRESS
 roadmap: specs/phase-plans-v13.md
-roadmap_sha256: f47a054b8457e3683d498fde9be7a3dadb1aa2fe2eeb5671932c093c9c813adb
+roadmap_sha256: 9daeb15e8270f5f816af380c9e699ddc32a9acc8304c14355fe4ef72b45dde96
 ---
 
 # PHASE-4-EGRESS: Outbound actions need explicit authority
+
+> **Status (2026-12-26):** shipped in 3.0.0 (Consiliency/pmcp#249). Unticked
+> boxes below were never updated.
 
 ## Context
 

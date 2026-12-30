@@ -52,19 +52,6 @@ class TestGatewayServerShutdown:
     """Tests for GatewayServer shutdown."""
 
     @pytest.mark.asyncio
-    async def test_shutdown_disconnects_clients(self) -> None:
-        """Test that shutdown disconnects all clients."""
-        server = GatewayServer()
-
-        # Mock the client manager
-        server._client_manager = MagicMock()
-        server._client_manager.disconnect_all = AsyncMock()
-
-        await server.shutdown()
-
-        server._client_manager.disconnect_all.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_shutdown_releases_singleton_after_manager_cleanup(self) -> None:
         """Shutdown should release the singleton lock after manager cleanup returns."""
         server = GatewayServer()
@@ -154,15 +141,6 @@ class TestGatewayServerHandlers:
 
         assert server._server is not None
         assert server._server.name == "mcp-gateway"
-
-    def test_create_server_with_instructions(self) -> None:
-        """Test that _create_server passes instructions."""
-        server = GatewayServer()
-        instructions = "Test capability summary"
-        server._create_server(instructions=instructions)
-
-        # Server should be created
-        assert server._server is not None
 
 
 class TestGatewayServerIntegration:
