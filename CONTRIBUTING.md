@@ -247,7 +247,7 @@ See the [README Architecture section](README.md#architecture) for a visual overv
 3. Gateway checks policy for tool access
 4. Gateway starts the server if it is not running yet, and checks that required arguments are present
 5. Gateway forwards the request to the downstream server
-6. Known secret values are removed and the response is cut to the policy's size limit. Pattern redaction runs only with `options.redact_secrets`, or by default for a task's result when no `options` are sent
+6. Known secret values are removed and the response is cut to the policy's size limit. Pattern redaction runs with `options.redact_secrets: true`, and for a task's result unless that is `false`
 7. Result returned to Claude Code
 
 ## Pull Request Guidelines

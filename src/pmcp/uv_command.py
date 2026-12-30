@@ -165,6 +165,20 @@ def uvx_run_args(args: list[str]) -> tuple[list[str], str | None]:
     return (args[: index + 1] if index < len(args) else []), None
 
 
+def uvx_download_args(args: list[str]) -> list[str]:
+    """``args``, as :func:`uvx_run_args` gives them, to install the same and run
+    only ``python --version``. An env file is for the server, so it is left out."""
+    kept: list[str] = []
+    start, source = 0, ["--from", args[-1]]
+    for name, _value, index in _options(args):
+        if name == "--from":
+            source = []
+        if name != "--env-file":
+            kept += args[start:index]
+        start = index
+    return [*kept, *source, "python", "--version"]
+
+
 def _tool_run_args(command: str, args: list[str]) -> tuple[list[str], str | None]:
     """The arguments of ``uvx``, or those after ``uv tool run``, and the
     option that hides whether this is one. ``[]`` for any other command."""

@@ -42,6 +42,7 @@ from pmcp.store_lock import StoreLock, StoreLockError, store_write_lock
 
 if TYPE_CHECKING:
     from pmcp.home_identity import HomePin
+    from pmcp.types import ResolvedServerConfig
 
 ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -665,7 +666,7 @@ def _root_entry(root: Path | None) -> _RootEntry | None:
 PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
     {
         # Where files are: Path.home()/expanduser, tempfile, XDG and Windows
-        # profile directories, the uv tool directory, PMCP's own paths.
+        # profile directories, uv's tool directory and env file, PMCP's own paths.
         "HOME",
         "USERPROFILE",
         "HOMEDRIVE",
@@ -681,6 +682,7 @@ PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
         "TEMP",
         "TMP",
         "UV_TOOL_DIR",
+        "UV_ENV_FILE",
         # systemd's credential directory: where the 1Password service-account
         # token is read from (Consiliency/pmcp#487 plan 3.1). Captured once at
         # startup, then removed from the environment.
@@ -2727,6 +2729,51 @@ def sanitized_subprocess_env(
     if own_env:
         env.update(own_env)
     return env
+
+
+#: Read by the programs that download a package, besides the paths, proxies and
+#: certificates of :data:`PATH_AND_TRUST_ENV_VARS`.
+_FOR_THE_DOWNLOAD = re.compile(
+    r"(?:UV|PIP|NPM|CARGO|DOCKER)_\w+|SYSTEMROOT"
+    r"|NODE_(?:AUTH_TOKEN|EXTRA_CA_CERTS|USE_SYSTEM_CA)",
+    re.IGNORECASE,
+)
+
+
+def _for_the_download(name: str) -> bool:
+    if _PMCP_NAMESPACE.match(name):
+        return False
+    return bool(_FOR_THE_DOWNLOAD.fullmatch(name)) or is_pmcp_environment_name(name)
+
+
+def download_env(
+    config: ResolvedServerConfig,
+    secrets: Mapping[str, str],
+    named: Collection[str],
+    project: Path | None = None,
+) -> dict[str, str]:
+    """The environment that only downloads a local server's package: that of a
+    start, without what the server's entry or an overlay sets, what pmcp looked up
+    for it, what its references resolved to (``secrets``) and the variables its
+    catalog entry names (``named``), exported or not.
+
+    What the download may need stays, by its name: the settings of the package
+    managers, paths, proxies and certificates. Another exported variable stays
+    unless its value is one of those left out, of 8 characters or more: other
+    settings have a short one, such as ``true``, too.
+    """
+    own = {**(getattr(config.config, "env", None) or {}), **secrets}
+    lookup = config.credential_lookup
+    keys = set(lookup.fills if lookup is not None else ())
+    keys.update(name for name in named if not _for_the_download(name))
+    needed = {k: v for k, v in own.items() if k not in keys and _for_the_download(k)}
+    names = keys.union(own).difference(needed)
+    values = {own.get(name) or os.environ.get(name) or "" for name in names}
+    values = {value for value in values if len(value) >= 8}
+    withheld = {*config.withheld_env, *names}
+    env = sanitized_subprocess_env(needed, project, withheld=withheld)
+    env.pop("UV_ENV_FILE", None)  # names a file with more variables
+    return {k: v for k, v in env.items() if v not in values or _for_the_download(k)}
 
 
 def set_env_value(

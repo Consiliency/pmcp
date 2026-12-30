@@ -768,9 +768,11 @@ derivation only inlines local `#/$defs/` references and rejects other `$ref`
 values locally. Downstream schemas containing external references remain data;
 PMCP does not fetch them.
 
-The policy's redaction patterns apply to a `gateway.invoke` result only when the
-call sets `options.redact_secrets: true`; without `options`, only task results
-get them. Values PMCP resolved from `op://` references are always removed.
+The policy's redaction patterns apply to a task's result, and to a plain
+`gateway.invoke` result only when the call sets `options.redact_secrets: true`.
+Only `options.redact_secrets: false` turns them off for a task's result; other
+`options`, such as `max_output_chars`, change nothing about it. Values PMCP
+resolved from `op://` references are always removed.
 
 Resources in the `content` of a tool result follow the rules of
 [prompts](#prompts), also in a task result and in a task's `raw`:
@@ -928,6 +930,27 @@ URL-mode gateway calls.
 - After an update, the message names the newest published version and the one pmcp had on record before, or says that it is unchanged or not known.
 - **npm package identity comes from npm's own parser, or not at all.** For an `npx`/`npm` server the gateway asks the host npm's own `nopt`, config definitions and `npm-package-arg` which package that command line would run, and **refuses** rather than guess when anything could redirect resolution — a `cwd` inside a node project, `NODE_OPTIONS` or an `npm_config_*` variable in the server's env or the gateway's own, `PATH`, `HOME`, `NODE_PATH`, `PREFIX` or an `nvm_*` variable in the server's env, or any flag beyond `--yes`/`--package`. A refused server keeps working; it just loses auto-update and version reporting, and refreshes its cached descriptions every cycle. Where node is not installed the gateway falls back to its own flag tables, which is the pre-2.5.2 behaviour (Consiliency/pmcp#195).
 
+**What runs before the restart.** `gateway.update_server` fetches the newest
+version first, and asks the policy again right before that.
+
+- **A server with variables of its own** is only downloaded. It is one if its
+  entry or your overlay sets a variable, if its catalog entry names one, such as a
+  key, or if `uvx` starts it with an env file. For an npm or Python package pmcp
+  runs `node --version` or `python --version` with the new package installed, not
+  the server. A new version that does not start is noticed at the restart.
+- **Any other npm or Python server** is run once with `--help`. If that fails, the
+  update ends and the server keeps running as before.
+
+The download gets none of these: what the entry or overlay sets, the key pmcp
+looked up, what an `op://` reference stands for, the variables that the server's
+catalog entry names, and an exported variable with the same value as one of
+them, if that has 8 characters or more. What the download may need stays, also
+from the entry: `PATH`, `HOME`, proxies, certificates, and the settings of the
+package managers (`UV_*` except `UV_ENV_FILE`, `PIP_*`, `NPM_*`, `CARGO_*`,
+`DOCKER_*`, `NODE_AUTH_TOKEN`). Install scripts of the package and its
+dependencies can read those, and any other variable that you exported for the
+gateway.
+
 **The environment across the update's probe window.** `gateway.update_server`
 probes for a new package version and then re-resolves the server config before
 restarting anything. Two different kinds of environment change behave
@@ -940,8 +963,7 @@ differently across that window, and they are not one rule:
   does **not** restart: the package is fetched but not activated, and no version
   is recorded. The guarantee is that *the config restarted onto is the config
   that was probed* (Consiliency/pmcp#151). Your change is not lost — rotate a
-  credential mid-update and it applies on the **next** update, rather than to a
-  process that was probed with the old value.
+  credential mid-update and it applies on the **next** update.
 - A **genuinely ambient** variable — one set in the gateway's own environment
   rather than in a server's config — is **live at spawn**. It can never cause a
   refusal (both sides of the check derive from the same base environment, so an

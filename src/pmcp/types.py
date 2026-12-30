@@ -1426,13 +1426,13 @@ class InvokeOptions(GatewayArguments):
             "The policy's max_output_bytes ceiling still applies."
         ),
     )
-    redact_secrets: bool = Field(
-        default=False,
+    redact_secrets: bool | None = Field(
+        default=None,
         description=(
-            "Redact text that looks like a secret. Values pmcp resolved from "
-            "1Password references are always redacted; other keys are not. "
-            "Without options, task results are redacted and plain results are "
-            "not; with options, only this flag decides"
+            "Redact text that looks like a secret. Left out, task results are "
+            "redacted and plain results are not; false turns it off for a task "
+            "result too. Values pmcp resolved from 1Password references are "
+            "always redacted; other keys are not"
         ),
     )
 

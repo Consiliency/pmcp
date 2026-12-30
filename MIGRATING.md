@@ -2415,8 +2415,8 @@ chat needs no change.
 
 - `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool itself
   answered `isError: true`. In 5.0.0 they answered `ok: true`, and only `result.isError` told you.
-  The tool's own answer is still in `result`, and `errors` now has an entry. Audit records and
-  the log say failure, where they said success.
+  The tool's own answer is still in `result`, and `errors` now has an entry. Audit records say
+  failure, where they said success, and for `gateway.invoke` the log does too.
 - The MCP result of every gateway tool has `isError: true` when the answer has `ok: false`, or is
   only `{"error": true, "message": ...}`. In 5.0.0 only arguments that the gateway tool's schema
   refuses had it. The text is the same JSON as before.
@@ -2434,6 +2434,23 @@ A program that checks both `ok` and `result.isError` works with both versions.
 
 **How to verify.** Call a tool in a way that makes it fail, for example to read a file that does
 not exist. The answer has `ok: false`, the tool's message in `result`, and `isError: true` around it.
+
+### Other options leave the redaction of a task's result on
+
+**Am I affected?** You are if you call `gateway.tasks_result`, or `gateway.invoke` with `task`, and
+pass `options` without `redact_secrets`.
+
+**What changed.** In 5.0.0 the patterns that find secrets were applied to a task's result only
+without `options`, or with `redact_secrets: true`. Now they are applied unless you pass
+`redact_secrets: false`. For a plain `gateway.invoke` nothing changes: it still needs
+`redact_secrets: true`.
+
+**What to do.** Nothing, if you want secrets removed. If you need such a result as the server sent
+it, add `"redact_secrets": false` to `options`. Values that pmcp read from 1Password are removed all
+the same. 5.0.0 accepts this value, too.
+
+**How to verify.** Collect a task's result with `"options": {"max_output_chars": 5000}`. Text that
+looks like a secret, such as `api_key=...`, arrives as `[REDACTED]`.
 
 ### Catalog servers get more of your stored values
 

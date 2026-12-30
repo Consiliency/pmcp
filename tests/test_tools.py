@@ -5566,11 +5566,7 @@ class TestUpdateServerVersionRepair:
 
         async def _probe_that_changes_the_credential(command, env=None):
             assert env is not None
-            expected = "value" if direction == "drop" else None
-            assert env.get("SECRET_TOKEN") == expected, (
-                f"probe env should start {direction!r}-side: "
-                f"expected {expected!r}, got {env.get('SECRET_TOKEN')!r}"
-            )
+            assert "SECRET_TOKEN" not in env
             monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: after)
             return (True, "ok")
 
@@ -7215,14 +7211,9 @@ class TestUpdateServerAmbientEnvironment:
         async def _probe_that_rotates_the_credential(
             command: list[str], env: dict[str, str] | None = None
         ) -> tuple[bool, str]:
-            # The probe env is built from the config resolved BEFORE the probe;
-            # asserting the old value here is what proves the rotation below
-            # lands strictly inside the probe window rather than before it.
+            # The probe runs without the credential, old or new.
             assert env is not None
-            assert env.get(self._CREDENTIAL_KEY) == "OLD-TOKEN", (
-                f"probe env should carry the pre-rotation credential, "
-                f"got {env.get(self._CREDENTIAL_KEY)!r}"
-            )
+            assert self._CREDENTIAL_KEY not in env
             monkeypatch.setenv(self._CREDENTIAL_KEY, "ROTATED-TOKEN")
             return (True, "ok")
 

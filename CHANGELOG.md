@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **`options` without `redact_secrets` no longer turns off the redaction of a task's result.** If you pass `options` for another reason, such as `max_output_chars`, and need the result of a task unredacted, add `"redact_secrets": false`. [Steps](MIGRATING.md#other-options-leave-the-redaction-of-a-tasks-result-on)
 - **A failed call is reported as failed.** `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the tool itself answered `isError: true`; it was `ok: true`. The MCP result of every gateway call whose answer has `ok: false` or is only an error now has `isError: true`. If your client takes `ok: false` to mean that the tool did not run, or raises an exception on `isError` without reading the text, change it before the upgrade. [Steps](MIGRATING.md#a-failed-call-is-reported-as-failed)
 - **Catalog servers get more of your stored values.** 27 catalog entries now list further variables that their server reads, such as `SENTRY_HOST` or `GRAFANA_SERVICE_ACCOUNT_TOKEN`. pmcp passes them from your user store or `~/.env`, where 5.0.0 held them back. A value you stored for something else now reaches the server too: `browserbase` gets a stored `GEMINI_API_KEY`, `aws-kb-retrieval` a stored `AWS_SECRET_ACCESS_KEY`. `slack`, `aws-kb-retrieval`, `plane` and `elasticsearch` no longer start without the second variable they need. [Steps](MIGRATING.md#catalog-servers-get-more-of-your-stored-values)
 
@@ -20,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool reports a failure. `result` still holds the tool's own answer, and `errors` says that the tool failed (`E302` for `gateway.invoke`). Audit events, scoped-advisor audit records and the `tool_call` log line say failure too.
+- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool reports a failure. `result` still holds the tool's own answer, and `errors` says that the tool failed (`E302` for `gateway.invoke`). Audit events and scoped-advisor audit records say failure too, and for `gateway.invoke` also the `tool_call` log line.
+- `options.redact_secrets` of `gateway.invoke` and `gateway.tasks_result` has no default value any more. Left out, or `null`, the result of a task is redacted and a plain result is not, with or without other `options`. Only `false` turns it off for a task's result.
+- **`gateway.update_server` and `pmcp update` only download the new version of a server that has variables of its own, such as a key.** They used to run it once with `--help`. The download does not get those variables, and a version that does not start is noticed at the restart. Other npm and Python servers are still run once first. The policy is asked again right before the download. [Details](README.md#subordinate-mcp-updates)
 - The MCP result of a gateway tool has `isError: true` when its answer has `ok: false` or is only `{"error": true, "message": ...}`, for example for a tool that your policy blocks. The JSON text is the same as before.
 - The code execution guide reads the answer of a failed call, too, instead of stopping at `isError`.
 

@@ -143,6 +143,7 @@ from pmcp.env_store import (
     credential_layers,
     credential_unavailable_reason,
     credential_value,
+    download_env,
     package_key_values,
     env_origin,
     publish_auth_connect_value,
@@ -256,7 +257,7 @@ from pmcp.remote_auth import (
     collect_remote_header_env_vars,
     resolve_remote_headers,
 )
-from pmcp.uv_command import is_version, uvx_run_args
+from pmcp.uv_command import is_version, uvx_download_args, uvx_run_args
 from pmcp.types import (
     ArgInfo,
     AuthState,
@@ -281,6 +282,7 @@ from pmcp.types import (
     GatewayDiagnosticsInfo,
     HealthOutput,
     InvokeInput,
+    InvokeOptions,
     InvokeOutput,
     InvokeTemplate,
     ConnectServerInput,
@@ -339,6 +341,7 @@ from pmcp.manifest.loader import (
     Manifest,
     ServerConfig,
     child_credential_names,
+    named_variables,
     credential_lookup_keys,
     credential_name,
     credential_storage_key,
@@ -354,7 +357,6 @@ from pmcp.manifest.loader import (
 from pmcp.auth_check import SpawnEvidence
 from pmcp.secret_refs import (
     apply_health_capability,
-    apply_overlay,
     is_op_control_name,
     is_reference_shaped,
     resolve_spawn_env,
@@ -1406,6 +1408,13 @@ class _CapabilityRequest:
 TOOL_FAILED = (
     "The tool reported a failure (isError: true). Its own answer is in result."
 )
+
+
+def _redacts_patterns(options: InvokeOptions | None, *, task: bool) -> bool:
+    """Whether the policy's patterns are applied to a tool's result: as the caller
+    says, and else only to the result of a task."""
+    asked = options.redact_secrets if options is not None else None
+    return task if asked is None else asked
 
 
 def _tool_failed(answer: Any) -> bool:
@@ -3331,13 +3340,9 @@ class GatewayTools:
                 max_bytes = parsed.options.max_output_chars * 4  # Rough bytes estimate
 
             # Redacted by default when this call produced a task record: a task
-            # was requested and the reply carries one. That is main's rule; the
-            # record is now this reply's, stored or not (rev 6).
-            redact = (
-                parsed.options.redact_secrets
-                if parsed.options
-                else task_info is not None
-            )
+            # was requested and the reply carries one. The record is this
+            # reply's, stored or not (rev 6).
+            redact = _redacts_patterns(parsed.options, task=task_info is not None)
 
             processed = self._process_tool_result(
                 tool_info.server_name, result, redact=redact, max_bytes=max_bytes
@@ -8681,6 +8686,11 @@ class GatewayTools:
     async def update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
         """gateway.update_server - Update a subordinate MCP package and restart it.
 
+        A server that has variables of its own, such as a key, is not run by the
+        probe: that only downloads the newest version, without those variables
+        (``env_store.download_env``), and the restart is its first start. Any
+        other server's program is run once with ``--help``.
+
         The probe below is a 60-second await, and the config is re-resolved
         after it before anything restarts. Two DIFFERENT things happen to the
         child environment across that window, and they must not be described as
@@ -8689,13 +8699,12 @@ class GatewayTools:
         1. A CONFIG-DRIVEN environment change is REFUSED. This includes every
            manifest credential -- ``_manifest_server_to_config`` resolves it
            into ``LocalMcpServerConfig.env`` at load time, so rotating it during
-           the probe makes the recheck's child environment differ from the
-           probe's and this tool returns ``ok=False`` without restarting: the
-           package is fetched but NOT activated and no version is recorded. The
-           guarantee is "the config restarted onto is the config that was
-           probed" (Consiliency/pmcp#151), so the operator's rotation applies on
-           the next update rather than to a process that was probed with the old
-           value.
+           the probe makes the recheck's child environment differ from the one
+           resolved before it, and this tool returns ``ok=False`` without
+           restarting: the package is fetched but NOT activated and no version
+           is recorded. The guarantee is "the config restarted onto is the config
+           that was probed" (Consiliency/pmcp#151), so the operator's rotation
+           applies on the next update.
 
         2. A GENUINELY AMBIENT variable is LIVE at spawn. Both sides of the
            guard below derive from ONE ``stripped_base``, so an ambient change
@@ -8887,13 +8896,30 @@ class GatewayTools:
                 ),
             )
 
+        # A server with variables of its own is not tried out: its program might
+        # stop, or wait, only because they are missing, and is restarted whether
+        # it does or not. Its package is downloaded, and only `node` or `python`
+        # runs with it.
+        own_env = getattr(resolved_config.config, "env", None)
+        listed = self._read_manifest().get_server(server_name)
+        named = named_variables(listed) if listed is not None else set()
+        named.update(resolved_config.further_vars)
+        env_file = is_uvx and (
+            "UV_ENV_FILE" in os.environ
+            or any(arg.split("=")[0] == "--env-file" for arg in uvx_args)
+        )
+        only_download = bool(
+            own_env or named or resolved_config.credential_lookup or env_file
+        )
         if package_type == "npm":
             latest = f"{package_name}@latest"
             # `npx -p <package> <command>`: keep both. npx cannot choose for
             # itself when the package has several executables, or one that is
             # not named after it.
             run = npx_selected_command(args) if command == "npx" else None
-            if run is None:
+            if only_download:
+                update_cmd = ["npx", "-y", "-p", latest, "node", "--version"]
+            elif run is None:
                 update_cmd = ["npx", "-y", latest, "--help"]
             else:
                 update_cmd = ["npx", "-y", "-p", latest, run, "--help"]
@@ -8901,55 +8927,61 @@ class GatewayTools:
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
             update_cmd = ["docker", "pull", f"{package_name}:latest"]
-        elif uvx_args:
+        else:
             # As the entry starts it: `--with`, `--python` or `--from` decide
             # whether it runs at all. uvx refuses a second `--refresh`.
-            refresh = ["--refresh"] if "--refresh" not in uvx_args else []
-            update_cmd = ["uvx", *refresh, *uvx_args, "--help"]
-        else:
-            update_cmd = ["uvx", "--refresh", package_name, "--help"]
+            run_args = uvx_args or [package_name]
+            refresh = ["--refresh"] if "--refresh" not in run_args else []
+            tail = (
+                uvx_download_args(run_args) if only_download else [*run_args, "--help"]
+            )
+            update_cmd = ["uvx", *refresh, *tail]
 
         try:
-            # Sanitized env: the probe executes the server's own package code, so
-            # it gets only this server's resolved credential, never other
-            # servers'. resolved_config.config.env already carries this
-            # server's fully-resolved credential -- for a manifest server,
-            # _manifest_server_to_config injects it the same way
-            # build_install_child_env used to (same credential_lookup_keys
-            # scan); for a .mcp.json server it's whatever that entry declares.
-            # Using it here means the probe's env can never diverge from the
-            # restart's env either, for the same reason command/args can't.
-            #
-            # The probe loads the server's package (``@brightdata/mcp`` throws
-            # at load without API_TOKEN), so it is a credential-injecting spawn
-            # like the others (Consiliency/pmcp#487 plan 3.5): its references
-            # are resolved into a FRESH env, failing closed before the spawn;
-            # resolved_config.config.env is never mutated, so the post-probe
-            # check below still compares reference strings.
-            probe_overlay: dict[str, str] = {}
-            if isinstance(resolved_config.config, LocalMcpServerConfig):
-                try:
-                    probe_overlay = await resolve_spawn_env(resolved_config)
-                except CredentialUnavailableError as exc:
-                    return UpdateServerOutput(
-                        ok=False,
-                        server=server_name,
-                        package_type=package_type,
-                        package_name=package_name,
-                        message=with_next_step(
-                            "Update probe not started: "
-                            f"credential_unavailable ({exc.reason})",
-                            exc.reason,
-                        ),
-                    )
-            probe_env = sanitized_subprocess_env(
-                apply_overlay(resolved_config.config.env, probe_overlay)
-                if isinstance(resolved_config.config, LocalMcpServerConfig)
-                else None,
-                self._project_root,
-                withheld=resolved_config.withheld_env,
+            # References are resolved for the package managers' settings, and to
+            # leave out copies (Consiliency/pmcp#487 plan 3.5). One that cannot be
+            # would stop the restart below, so nothing is fetched for it.
+            # resolved_config.config.env is never mutated, so the post-probe check
+            # below still compares reference strings.
+            try:
+                resolved_secrets = await resolve_spawn_env(resolved_config)
+            except CredentialUnavailableError as exc:
+                return UpdateServerOutput(
+                    ok=False,
+                    server=server_name,
+                    package_type=package_type,
+                    package_name=package_name,
+                    message=with_next_step(
+                        "Update probe not started: "
+                        f"credential_unavailable ({exc.reason})",
+                        exc.reason,
+                    ),
+                )
+            # The policy, and whether the user allows the server, once more: the
+            # steps above took time, and what follows downloads and runs code.
+            _config, refusal, _lookup = self._resolve_lifecycle_target(
+                server_name,
+                action="restart",
+                prior_status=self._status_value(server_name),
             )
-            del probe_overlay
+            if refusal is not None:
+                return UpdateServerOutput(
+                    ok=False,
+                    server=server_name,
+                    package_type=package_type,
+                    package_name=package_name,
+                    message=refusal.message,
+                    refusal_reason=refusal.refusal_reason,
+                    approve_command=refusal.approve_command,
+                )
+            probe_env = (
+                download_env(
+                    resolved_config, resolved_secrets, named, self._project_root
+                )
+                if only_download
+                else sanitized_subprocess_env(None, self._project_root)
+            )
+            del resolved_secrets
             run_probe = self._run_update_probe_command
             if server_cwd is not None:
                 # As a start does: an option may name a file or folder there.
@@ -10325,7 +10357,7 @@ class GatewayTools:
             max_bytes = None
             if parsed.options and parsed.options.max_output_chars:
                 max_bytes = parsed.options.max_output_chars * 4
-            redact = parsed.options.redact_secrets if parsed.options else True
+            redact = _redacts_patterns(parsed.options, task=True)
             processed = self._process_tool_result(
                 parsed.server_name, result_payload, redact=redact, max_bytes=max_bytes
             )

@@ -358,10 +358,10 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   tokens (`sk-`, `ghp_`, `github_pat_`), common secrets, URL userinfo,
   authorization codes, and auth-bearing query parameters) always applies to
   status/doctor diagnostics, feedback payloads, HTTP diagnostics, and task
-  `status_message` and raw fields. For a tool's result the caller decides:
-  without `options`, a task's result is pattern-redacted and a plain
-  `gateway.invoke` result is not; with `options`, for `gateway.invoke` and
-  `gateway.tasks_result` alike, only `redact_secrets: true` turns it on.
+  `status_message` and raw fields. For a tool's result the caller decides with
+  `options.redact_secrets`, for `gateway.invoke` and `gateway.tasks_result`
+  alike. Left out, a task's result is pattern-redacted and a plain
+  `gateway.invoke` result is not, whatever else is in `options`.
   Truncation summaries are built from the text these rules leave. On top of
   those keyword rules, additive shape-based rules run over their output and can
   only replace more of it: vendor token shapes (AWS, Slack, Google, prefixed tokens such as `glpat-`), JWTs, PEM

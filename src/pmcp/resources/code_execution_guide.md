@@ -189,9 +189,8 @@ print(f"Received {len(customers)} update replies")
 ```
 
 To request pattern redaction, pass `"options": {"redact_secrets": true}`
-to `gateway.invoke`. Pass it with any `options` for `gateway.tasks_result` too:
-that tool redacts by default only when `options` is left out. Review results
-before sharing them.
+to `gateway.invoke`. The result of a task is redacted unless you pass
+`"redact_secrets": false`. Review results before sharing them.
 
 ## Progressive Disclosure Methodology
 
