@@ -1638,10 +1638,8 @@ def fill_further_vars(
             if value is None or not (exported or required is not None):
                 continue
             only = LocalMcpServerConfig(command=run.command, env={name: str(value)})
-            trial = ResolvedServerConfig(
-                name=config.name, source=config.source, config=only
-            )
-            trial.credential_sources = {name: value.source}
+            trial = config.model_copy()
+            trial.config, trial.credential_sources = only, {name: value.source}
             reason = _static_reference_failure(trial)
             if reason is not None and not required:
                 raise CredentialUnavailableError(reason)
