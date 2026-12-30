@@ -105,8 +105,9 @@ from pmcp.config.loader import (
     provisioned_registry_path,
     resolve_startup_configs,
     set_startup_policy,
-    summarize_startup_resolution,
     missing_vars,
+    store_var_command,
+    summarize_startup_resolution,
     was_looked_up,
     with_current_credential,
 )
@@ -2337,11 +2338,11 @@ class GatewayTools:
         if not missing or action == "disconnect":
             return None
         names = ", ".join(missing)
-        command = f"pmcp secrets set {missing[0]} --scope user"
+        command = store_var_command(config, missing[0])
         message = (
-            f"Server '{config.name}' also needs {names}. Ask the user to run `{command}` "
-            "in their own terminal, or to export it "
-            "where the gateway starts. pmcp does not take it from a project's file."
+            f"Server '{config.name}' also needs {names}. Ask the user to run "
+            f"`{command}` in their own terminal, or to export it where the gateway "
+            "starts."
         )
         return self._lifecycle_output(
             ok=False,

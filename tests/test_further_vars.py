@@ -334,6 +334,21 @@ def test_a_restart_without_a_required_one_is_refused(box: Box, gone: str) -> Non
     assert len(box.spawns()) == 1
 
 
+def test_the_hint_names_the_scope_that_helps(box: Box) -> None:
+    """With the main key in the project's file, only the project's value counts."""
+    file = box.project / ".env.pmcp"
+    file.write_text("SLACK_BOT_TOKEN=projects\n")
+    box.store(SLACK_TEAM_ID="users")
+    connect = ("connect_server", {"server_name": "slack"})
+    refused, started = box.run(
+        connect,
+        lambda: file.write_text(file.read_text() + "SLACK_TEAM_ID=projects\n"),
+        connect,
+    )
+    assert "pmcp secrets set SLACK_TEAM_ID --scope project" in refused.next_step
+    assert started.ok and box.child()["SLACK_TEAM_ID"] == "projects"
+
+
 def test_a_changed_value_counts_at_the_next_start(box: Box) -> None:
     box.store(SENTRY_AUTH_TOKEN="token", SENTRY_HOST="first.example")
     call = ("invoke", {"tool_id": "sentry::t", "arguments": {}})

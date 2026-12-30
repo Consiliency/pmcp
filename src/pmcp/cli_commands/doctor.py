@@ -938,6 +938,7 @@ def collect_credential_sources(
         load_configs,
         manifest_server_to_config,
         missing_vars,
+        store_var_command,
     )
     from pmcp.env_store import (
         CredentialUnavailableError,
@@ -1037,8 +1038,8 @@ def collect_credential_sources(
                     "credential-source",
                     "warn",
                     f"{_manifest_name(name)}: {plain_name(key)} is not set, and the "
-                    f"server does not start without it. Run `pmcp secrets set {key} "
-                    "--scope user`; a project's file does not count.",
+                    "server does not start without it. Run "
+                    f"`{store_var_command(config, key)}`.",
                 )
             )
     return checks

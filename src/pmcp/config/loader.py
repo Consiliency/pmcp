@@ -1591,9 +1591,7 @@ def fill_further_vars(
     from pmcp.manifest.loader import is_usable_config_value
 
     env, sources = {**(run.env or {})}, {**config.credential_sources}
-    if key is None and config.credential_lookup is not None:
-        key = config.credential_lookup.fills[0]
-    projects = sources.get(key or "") in ("project_files", "auth_connect_project")
+    projects = _key_from_project(config, key)
     for name, required in config.further_vars.items():
         if was_looked_up(config, name):
             del sources[name]
@@ -1613,6 +1611,14 @@ def fill_further_vars(
     config.credential_sources = sources
 
 
+def _key_from_project(config: ResolvedServerConfig, key: str | None = None) -> bool:
+    """Is the main key from a project's file? Then its further ones are, too."""
+    if key is None and config.credential_lookup is not None:
+        key = config.credential_lookup.fills[0]
+    kind = config.credential_sources.get(key or "")
+    return kind in ("project_files", "auth_connect_project")
+
+
 def was_looked_up(config: ResolvedServerConfig, name: str) -> bool:
     """Is the value of ``name`` one pmcp found, not one its definition sets?"""
     source = config.credential_sources.get(name, "shipped_manifest")
@@ -1630,6 +1636,12 @@ def missing_vars(config: ResolvedServerConfig) -> list[str]:
         for name, required in config.further_vars.items()
         if required and not is_usable_credential_value(env.get(name), name)
     ]
+
+
+def store_var_command(config: ResolvedServerConfig, name: str) -> str:
+    """What the user runs so that ``config`` gets its further variable ``name``."""
+    scope = "project" if _key_from_project(config) else "user"
+    return f"pmcp secrets set {name} --scope {scope}"
 
 
 def _merge_manifest_defaults(
