@@ -38,6 +38,7 @@ from pmcp.credential_state import (
     URL_NOT_SET,
     VariableReason,
     CredentialUnavailableError,
+    next_step_for,
     with_next_step,
 )
 from pmcp.display import display_safe
@@ -159,8 +160,8 @@ class StartupSkip:
     #: logged only when ``remedy_loggable``: the entry is pmcp's own.
     remedy: str | None = None
     remedy_loggable: bool = False
-    #: What the user does about a stored value that is held back (``var_hint``).
-    held_back: str | None = None
+    #: What the user does if only a further variable is missing (``var_hint``).
+    advice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1757,8 +1758,39 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
             f"{name} is {stored}: a project configures this server. Ask the user to "
             "export it where the gateway starts, or to set it in the project's entry."
         )
-    scope = "project" if _key_from_project(config) else "user"
+    return _store_hint(name, "project" if _key_from_project(config) else "user")
+
+
+def _store_hint(name: str, scope: str) -> str:
     return f"Ask the user to run: pmcp secrets set {name} --scope {scope}"
+
+
+def is_store_hint(text: str) -> bool:
+    """Is ``text``, as a whole, what :func:`var_hint` says about a variable of
+    pmcp's catalog? Then nothing in it is from a server or a user."""
+    from pmcp.manifest.loader import shipped_servers
+
+    return any(
+        text == _store_hint(name, scope)
+        for server in shipped_servers().values()
+        for name in server.further_vars
+        for scope in ("user", "project")
+    )
+
+
+def lacking_var(
+    config: ResolvedServerConfig | None, unavailable: str | None
+) -> tuple[str, str] | None:
+    """The further variable for which a server does not start, and what the user
+    does about it. ``unavailable``: the typed reason, if a value cannot be had."""
+    if isinstance(unavailable, VariableReason):
+        step = next_step_for(unavailable) or (
+            "Make ~/.config/pmcp/pmcp.env a readable regular file."
+        )
+        return unavailable.variable, step
+    if config is None or unavailable is not None:
+        return None
+    return next(((name, var_hint(config, name)) for name in missing_vars(config)), None)
 
 
 def _merge_manifest_defaults(
@@ -2598,8 +2630,8 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             shown: str | None = skipped.env_var
         else:
             shown = shipped_env_var(skipped.name, skipped.env_var)
-        if skipped.held_back is not None:
-            return f"{head}missing_auth; {skipped.held_back}"
+        if skipped.advice is not None:
+            return f"{head}missing_auth; {skipped.advice}"
         target = shown or "its credential variable"
         return f"{head}missing_auth; set {target} to enable eager startup"
     if skipped.reason == StartupSkipReason.UNKNOWN_AUTO_START:
@@ -3635,9 +3667,7 @@ def resolve_startup_configs(
                     source=source,
                     env_var=missing[0],
                     missing_env_vars=missing,
-                    held_back=var_hint(config, missing[0])
-                    if is_held_back(config, missing[0])
-                    else None,
+                    advice=var_hint(config, missing[0]),
                 )
             )
             classified_names.add(config.name)
