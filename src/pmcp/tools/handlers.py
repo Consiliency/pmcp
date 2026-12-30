@@ -8592,10 +8592,9 @@ class GatewayTools:
            the probe makes the recheck's child environment differ from the one
            resolved before it, and this tool returns ``ok=False`` without
            restarting: the package is fetched but NOT activated and no version
-           is recorded. The
-           guarantee is "the config restarted onto is the config that was
-           probed" (Consiliency/pmcp#151), so the operator's rotation applies on
-           the next update.
+           is recorded. The guarantee is "the config restarted onto is the config
+           that was probed" (Consiliency/pmcp#151), so the operator's rotation
+           applies on the next update.
 
         2. A GENUINELY AMBIENT variable is LIVE at spawn. Both sides of the
            guard below derive from ONE ``stripped_base``, so an ambient change
@@ -8817,19 +8816,15 @@ class GatewayTools:
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
             update_cmd = ["docker", "pull", f"{package_name}:latest"]
-        elif uvx_args:
+        else:
             # As the entry starts it: `--with`, `--python` or `--from` decide
             # whether it runs at all. uvx refuses a second `--refresh`.
-            refresh = ["--refresh"] if "--refresh" not in uvx_args else []
-            update_cmd = (
-                ["uvx", *refresh, *uvx_download_args(uvx_args)]
-                if only_download
-                else ["uvx", *refresh, *uvx_args, "--help"]
+            run_args = uvx_args or [package_name]
+            refresh = ["--refresh"] if "--refresh" not in run_args else []
+            tail = (
+                uvx_download_args(run_args) if only_download else [*run_args, "--help"]
             )
-        elif only_download:
-            update_cmd = ["uvx", "--refresh", *uvx_download_args([package_name])]
-        else:
-            update_cmd = ["uvx", "--refresh", package_name, "--help"]
+            update_cmd = ["uvx", *refresh, *tail]
 
         try:
             # References are resolved for the package managers' settings, and to
