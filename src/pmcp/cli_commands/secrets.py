@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 from collections.abc import Iterable
@@ -13,6 +14,9 @@ from urllib.parse import SplitResult, urlsplit
 from pmcp.config.loader import (
     configured_requires_credential,
     load_configs,
+    load_disabled_auto_start,
+    load_enabled_auto_start,
+    load_provisioned_registry,
     manifest_server_to_config,
     manifest_servers_in_use,
     missing_vars,
@@ -49,9 +53,9 @@ from pmcp.package_keys import (
     is_package_key_name,
     storage_name,
 )
-from pmcp.provision_gate import server_off
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.secret_refs import is_reference_shaped
+from pmcp.server_approvals import server_approvals
 from pmcp.trust_store import TrustStoreError
 from pmcp.types import (
     LocalMcpServerConfig,
@@ -111,30 +115,25 @@ def _manifest_for(project_root: Path | None) -> Any:
     return load_manifest(project_root=project_root)
 
 
-def _catalog_servers_with_key(
-    project_root: Path | None, configs: Iterable[ResolvedServerConfig]
+def _servers_in_use(
+    configs: list[ResolvedServerConfig], root: Path, custom: Path | None
 ) -> list[ResolvedServerConfig]:
-    """The catalog's servers that cannot start without a further variable, for which
-    there is a main key and no entry in ``configs``, and that are not off."""
-    try:
-        servers = _manifest_for(project_root).servers
-    except Exception:
-        return []
-    own = {config.name for config in configs}
-    found = []
-    for name, server in servers.items():
-        if name in own or not any(server.further_vars.values()):
-            continue
-        try:
-            config = manifest_server_to_config(server, project_root)
-        except CredentialUnavailableError:
-            continue
-        env = getattr(config.config, "env", None) or {}
-        if (
-            is_usable_credential_value(env.get(server.env_var), str(server.env_var))
-            and server_off(server, project_root=project_root) is None
-        ):
-            found.append(config)
+    """``configs``, and the catalog's servers without an entry there that the user
+    turned on (in ``autoStart``, provisioned or allowed) and that have their key."""
+    used = load_enabled_auto_start(project_root=root, custom_config_path=custom)
+    used = used - load_disabled_auto_start(project_root=root, custom_config_path=custom)
+    used |= set(load_provisioned_registry())
+    with contextlib.suppress(Exception):  # an unreadable list allows nothing
+        used |= set(server_approvals(project_root=root))
+    found = [config for config in configs if config.credential_unavailable is None]
+    with contextlib.suppress(Exception):
+        servers = _manifest_for(root).servers
+        for name in sorted(used & servers.keys() - {c.name for c in configs}):
+            with contextlib.suppress(CredentialUnavailableError):
+                config = manifest_server_to_config(servers[name], root)
+                key = servers[name].env_var
+                if key is None or key in (getattr(config.config, "env", None) or {}):
+                    found.append(config)
     return found
 
 
@@ -161,8 +160,6 @@ def _extract_required_keys(
     """
     from pmcp.config.loader import (
         is_unresolved_reference,
-        load_disabled_auto_start,
-        load_enabled_auto_start,
         may_need_stored_key,
         was_looked_up,
     )
@@ -220,8 +217,6 @@ def _extract_required_keys(
         credential_names = (
             set(child_credential_names(manifest_server)) if manifest_server else set()
         ).union(name for name in cfg.further_vars if was_looked_up(cfg, name))
-        server_keys.update(missing_vars(cfg))
-        all_keys.update(server_keys)
 
         # The credential requirement is INTRINSIC to a configured server that
         # matches a manifest api-key server — it holds whether or not a credential
@@ -305,11 +300,6 @@ def _extract_required_keys(
         if header_keys and server.name in in_use:
             per_server.setdefault(server.name, set()).update(header_keys)
             all_keys.update(header_keys)
-
-    for config in _catalog_servers_with_key(project_root, configs):
-        if missing := missing_vars(config):
-            per_server.setdefault(config.name, set()).update(missing)
-            all_keys.update(missing)
 
     server_required = {
         server_name: sorted(keys) for server_name, keys in per_server.items()
@@ -898,12 +888,14 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         fallback = credential_fallbacks.get(key)
         return bool(fallback and _available(fallback))
 
-    # Judged where the server gets them: no project file counts for these.
-    further = {
-        key
-        for config in (*configs, *_catalog_servers_with_key(project_root, configs))
-        for key in missing_vars(config)
-    }
+    # Not judged by the lookup above: a server gets these from fewer places.
+    further: set[str] = set()
+    for config in _servers_in_use(configs, project_root, custom_config_path):
+        if missing := missing_vars(config):
+            further.update(missing)
+            keys = {*required_by_server.get(config.name, ()), *missing}
+            required_by_server[config.name] = sorted(keys)
+    required_keys = sorted({*required_keys, *further})
     missing_keys = sorted(
         key
         for key in required_keys

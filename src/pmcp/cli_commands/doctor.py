@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
@@ -935,10 +936,11 @@ def collect_credential_sources(
     """
     from pmcp.cli_commands.migrate_op import reference_is_id_based
     from pmcp.config.loader import (
+        has_further_vars,
         load_configs,
         manifest_server_to_config,
         missing_vars,
-        store_var_command,
+        var_hint,
     )
     from pmcp.env_store import (
         CredentialUnavailableError,
@@ -964,9 +966,14 @@ def collect_credential_sources(
     for name, server in sorted(_manifest_servers(project_root).items()):
         if name in held or own_overlay_key(server) is not None:
             continue
+        config = configured.get(name)
+        if config is None and has_further_vars(name):
+            with contextlib.suppress(CredentialUnavailableError):  # reported below
+                config = manifest_server_to_config(server, project_root)
+        further = config.further_vars if config else server.further_vars
         answered = False
         main_keys = credential_lookup_keys(server)
-        for key in (*main_keys, *server.further_vars):
+        for key in (*main_keys, *further):
             if answered and key in main_keys:
                 continue
             try:
@@ -1015,8 +1022,9 @@ def collect_credential_sources(
                         "an op:// reference (name-based: about three 1Password "
                         "reads per lookup; prefer vault and item ids)"
                     )
-            if level == "fail" and server.further_vars.get(key) is False:
-                level = "warn"  # the server starts without it
+            if config and key in config.stored_unused:
+                level = "warn"
+                what = "stored, not used: a project configures this server"
             checks.append(
                 (
                     "credential-source",
@@ -1026,24 +1034,11 @@ def collect_credential_sources(
             )
             if level != "warn" and key in main_keys:
                 answered = True  # the lookup goes on after what is no key
-        if not answered or not any(server.further_vars.values()):
-            continue
-        try:
-            config = configured.get(name) or manifest_server_to_config(
-                server, project_root
-            )
-        except CredentialUnavailableError:
-            continue  # reported above
-        for key in missing_vars(config):
-            checks.append(
-                (
-                    "credential-source",
-                    "warn",
-                    f"{_manifest_name(name)}: {plain_name(key)} is not set, and the "
-                    "server does not start without it. Run "
-                    f"`{store_var_command(config, key)}`.",
-                )
-            )
+        if config and answered:
+            for key in missing_vars(config):
+                needs = f"{_manifest_name(name)} does not start without {key}"
+                text = f"{needs}. {var_hint(config, key)}"
+                checks.append(("credential-source", "warn", text))
     return checks
 
 

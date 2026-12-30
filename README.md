@@ -2625,16 +2625,17 @@ pmcp secrets set SLACK_TEAM_ID --scope user
 
 - PMCP takes the value from its environment, the user store or `~/.env`, and gives it to that
   server only. A value in the `env` of your own entry wins.
-- It does not take one from a project's `.env` or `.env.pmcp`, which could otherwise name the
-  address that gets your key. It is the other way round if the project says where the server
-  connects: its main variable (its `env_var`) comes from the project's files, or a project's
-  `.mcp.json` or overlay sets a variable, other arguments or a `cwd` for it. The server then gets
-  the project's values, and not the ones in your store.
+- It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
+  (its `env_var`) comes from there too: then those files count, and your store does not.
+- If a project's `.mcp.json` or overlay says more about the server than its name, such as another
+  variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back.
+  The server then does not start until you export the value or the project's entry sets it, and the
+  answer, the log and `pmcp doctor` say "stored, not used: a project configures this server".
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
   does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing
-  optional one never stops a server. One whose `op://` reference cannot be resolved is left out,
-  with a warning in the log.
+  optional one never stops a server, but one you stored as an `op://` reference that cannot be
+  resolved does.
 - An entry of your own with the name of a catalog server gets the stored values if it runs the
   same package. If it runs another program, it gets only what you export.
 - `gateway.auth_connect` stores a further variable only if it is a key, such as

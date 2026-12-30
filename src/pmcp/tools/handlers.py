@@ -105,9 +105,10 @@ from pmcp.config.loader import (
     provisioned_registry_path,
     resolve_startup_configs,
     set_startup_policy,
+    has_further_vars,
     missing_vars,
-    store_var_command,
     summarize_startup_resolution,
+    var_hint,
     was_looked_up,
     with_current_credential,
 )
@@ -598,8 +599,10 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
             env.pop(name, None)
             declared.pop(name, None)
     for name in config.further_vars:
-        if was_looked_up(config, name):
+        if was_looked_up(config, name) or not is_usable_config_value(env.get(name)):
             env.pop(name, None)
+        if not is_usable_config_value(declared.get(name)):
+            declared.pop(name, None)
     lookup = config.credential_lookup
     keys = lookup.keys if lookup else ()
     looked_up = entry.env_var and own_overlay_key(entry) is None
@@ -2340,24 +2343,19 @@ class GatewayTools:
         if not missing or action == "disconnect":
             return None
         names = ", ".join(missing)
-        command = store_var_command(config, missing[0])
-        message = (
-            f"Server '{config.name}' also needs {names}. Ask the user to run "
-            f"`{command}` in their own terminal, or to export it where the gateway "
-            "starts."
-        )
+        hint = var_hint(config, missing[0])
         return self._lifecycle_output(
             ok=False,
             server=config.name,
             action=action,
             prior_status=prior_status,
-            message=message,
+            message=f"Server '{config.name}' does not start without {names}. {hint}",
             errors=[f"Missing environment variable for '{config.name}': {names}"],
             missing_env_vars=missing,
             auth_state="missing_auth",
             auth_event="missing_credential",
             auth_methods=self._auth_methods_for_server(config.name),
-            next_step=f"Ask the user to run: {command}",
+            next_step=hint,
         )
 
     async def _recheck_lazy_start(self, server_name: str) -> None:
@@ -5056,7 +5054,7 @@ class GatewayTools:
         ):
             return False
         server = self._read_manifest().get_server(server_name)
-        if server is None or not any(server.further_vars.values()):
+        if server is None or not has_further_vars(server_name):
             return True
         try:
             return not missing_vars(
@@ -7738,6 +7736,7 @@ class GatewayTools:
             return self._credential_unavailable_provision_output(server_name, e.reason)
 
         except MissingApiKeyError as e:
+            lacks = e.next_step and f"does not start without {e.env_var}. {e.next_step}"
             self._record_feedback_event(
                 "provision_failure",
                 {
@@ -7750,7 +7749,7 @@ class GatewayTools:
                 ok=False,
                 server=server_name,
                 status="failed",
-                message=f"Server '{server_name}' requires API key. Set {e.env_var}.",
+                message=f"Server '{server_name}' {lacks or 'requires API key.'}",
                 needs_api_key=True,
                 env_var=e.env_var,
                 missing_env_vars=[e.env_var],
@@ -8283,45 +8282,31 @@ class GatewayTools:
         )
 
     def _further_var_refusal(
-        self,
-        server: ServerConfig | None,
-        env_var: str,
-        scope: str,
-        storage_key: str | None,
+        self, server: ServerConfig | None, env_var: str, scope: str, main: str | None
     ) -> str | None:
         """Why ``gateway.auth_connect`` does not store ``env_var`` for a server with
-        further variables, else ``None``.
+        further variables, else ``None``. ``main``: the name its own key has.
 
         The value comes from an agent. One that is no key, such as an address, can
         decide who gets the user's keys, so only the user sets it.
         """
         further = server.further_vars if server is not None else {}
-
-        def is_key(name: str) -> bool:
-            return is_credential_shaped(name) or name.endswith("_PASS")
-
-        by_hand = (
-            f"Ask the user to run `pmcp secrets set {env_var} --scope user` in their "
-            "own terminal."
+        keys = [n for n in further if is_credential_shaped(n) or n.endswith("_PASS")]
+        if env_var in keys and scope != "user":
+            return (
+                f"{env_var} is read from the user's own store only: call "
+                "gateway.auth_connect again with scope='user'."
+            )
+        why = None
+        if env_var in further and env_var not in keys:
+            why = f"{env_var} is not a key"
+        elif env_var == main and is_address_name(env_var):
+            sent = next(filter(self._check_api_key_available, keys), None)
+            why = sent and f"{env_var} decides where {sent}, already set, is sent"
+        return why and (
+            f"{why}, so pmcp does not take it here. Ask the user to run `pmcp secrets "
+            f"set {env_var} --scope user` in their own terminal."
         )
-        if env_var in further:
-            if not is_key(env_var):
-                return (
-                    f"{env_var} is not a key, so pmcp does not take it here. {by_hand}"
-                )
-            if scope != "user":
-                return (
-                    f"{env_var} is read from the user's own store only: call "
-                    "gateway.auth_connect again with scope='user'."
-                )
-        elif env_var == storage_key and is_address_name(env_var):
-            for name in filter(is_key, further):
-                if self._check_api_key_available(name):
-                    return (
-                        f"{env_var} decides where {name} is sent, which is already "
-                        f"set, so pmcp does not take it here. {by_hand}"
-                    )
-        return None
 
     async def _store_package_key(
         self,

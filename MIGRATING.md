@@ -2486,8 +2486,10 @@ asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant`
   the server. A value in the `env` of your own entry wins over the stored one, also an empty one.
 - For the four servers with a required variable, store it, such as with
   `pmcp secrets set SLACK_TEAM_ID --scope user`. A value in a project's `.env` or `.env.pmcp`
-  counts only if the server's main variable is in there too, or if a project's `.mcp.json` or
-  overlay sets something for the server. Your stored value does not count then.
+  counts only if the server's main variable is in there too, and then your stored one does not.
+- If a project's `.mcp.json` or overlay sets a variable, argument, `cwd` or inexact version for one
+  of these servers, pmcp does not give it your stored value, and does not start it without. Export
+  the value, or set it in the project's entry.
 - If you exported a variable because the store did not work, you can now store it instead.
 - If an agent of yours sets addresses such as `GRAFANA_URL` or `MYSQL_HOST` with
   `gateway.auth_connect`, set them yourself: it refuses them once the server's token or password is

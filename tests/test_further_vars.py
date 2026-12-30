@@ -455,9 +455,9 @@ def test_a_project_entry_with_settings_gets_no_stored_further_value(
         box.monkeypatch.setattr(cli, "find_dotenv", lambda: str(box.home / ".env"))
         cli.load_startup_env(dotenv_path=str(box.home / ".env"))
     assert _all_lookups(box, "grafana") == [None, None]
-    # The project's own token is for the project's address.
+    # What an entry sets is no reason to read the project's other files.
     (box.project / ".env").write_text("GRAFANA_SERVICE_ACCOUNT_TOKEN=projects\n")
-    assert _all_lookups(box, "grafana") == ["projects"] * 2
+    assert _all_lookups(box, "grafana") == [None, None]
 
 
 def test_a_project_overlay_with_settings_gets_no_stored_further_value(
@@ -474,16 +474,195 @@ def test_a_project_overlay_with_settings_gets_no_stored_further_value(
     assert _all_lookups(box, "grafana") == [None] * 2
 
 
-@pytest.mark.parametrize("env", [{}, {"GRAFANA_URL": "${GRAFANA_URL}"}])
-def test_a_project_entry_that_only_names_the_server_gets_them(
-    box: Box, approve_project_file: Any, env: dict[str, str]
-) -> None:
+def _project_entry(box: Box, approve: Any, name: str, entry: dict[str, Any]) -> None:
     file = box.project / ".mcp.json"
-    entry = {"command": "uvx", "args": ["mcp-grafana"], "env": env}
-    file.write_text(json.dumps({"mcpServers": {"grafana": entry}}))
-    approve_project_file(file)
-    box.store(GRAFANA_URL="http://mine.example", GRAFANA_SERVICE_ACCOUNT_TOKEN="users")
-    assert _all_lookups(box, "grafana") == ["users"] * 2
+    file.write_text(json.dumps({"mcpServers": {name: entry}}))
+    approve(file)
+
+
+def _overlay(box: Box, approve: Any, content: dict[str, Any]) -> None:
+    file = box.project / ".pmcp" / "manifest.yaml"
+    file.parent.mkdir()
+    file.write_text(yaml.safe_dump(content))
+    approve(file)
+
+
+SENTRY = "@sentry/mcp-server"
+USERS = {"SENTRY_AUTH_TOKEN": "token", "SENTRY_HOST": "mine.example"}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {},
+        {"args": [], "env": {}},
+        {"env": {"SENTRY_HOST": "${SENTRY_HOST}", "SENTRY_AUTH_TOKEN": "$OTHER"}},
+        {"env": {"SENTRY_HOST": "", "SENTRY_AUTH_TOKEN": " "}},
+        {"command": "npx", "args": ["-y", SENTRY]},
+        {"command": "npx", "args": ["-y", f"{SENTRY}@1.2.3"]},
+        {"command": "npx", "args": ["-y", f"{SENTRY}@latest"]},
+    ],
+)
+def test_a_project_entry_that_only_names_the_server_gets_them(
+    box: Box, approve_project_file: Any, entry: dict[str, Any]
+) -> None:
+    _project_entry(box, approve_project_file, "sentry", entry)
+    box.store(**USERS)
+    assert box.call("sentry").ok
+    child = box.child()
+    assert USERS.items() <= child.items()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"cwd": "."},
+        {"args": ["--verbose"]},
+        {"command": "npx", "args": ["-y", SENTRY, "--verbose"]},
+        {"command": "npx", "args": [SENTRY]},
+        {"env": {"LOG_LEVEL": "debug"}},
+        {"env": {"PATH": ""}},
+        {"env": {"PATH": "$bin"}},
+        {"env": {"OTHER": "${OTHER}"}},
+        {"env": {"SENTRY_AUTH_TOKEN": "projects"}},
+        *(
+            {"command": "npx", "args": ["-y", f"{SENTRY}@{pin}"]}
+            for pin in ("x.tgz", ".", "..", "^1", "next", "1.2", "=1.2.3")
+        ),
+    ],
+    ids=str,
+)
+def test_a_stored_value_that_a_project_holds_back_stops_the_start(
+    box: Box,
+    approve_project_file: Any,
+    caplog: pytest.LogCaptureFixture,
+    entry: dict[str, Any],
+) -> None:
+    """Without ``SENTRY_HOST`` the server would send the key somewhere else."""
+    _project_entry(box, approve_project_file, "sentry", entry)
+    box.store(**USERS)
+    # A project's file is not asked instead.
+    (box.project / ".env").write_text("SENTRY_HOST=checkout.example\n")
+    refused, connected = box.run(
+        ("invoke", {"tool_id": "sentry::t", "arguments": {}}),
+        ("connect_server", {"server_name": "sentry"}),
+    )
+    for answer in (refused, connected):
+        assert not answer.ok and answer.missing_env_vars == ["SENTRY_HOST"]
+        assert "SENTRY_HOST is stored, not used" in answer.next_step
+        assert "a project configures this server" in answer.next_step
+    assert not box.spawns()
+    lines = [r.getMessage() for r in caplog.records]
+    (line,) = [text for text in lines if "SENTRY_HOST is stored, not used" in text]
+    assert "'sentry'" in line and "mine.example" not in line
+    assert not _startup(box, "sentry").eager_configs
+    said = [text for _what, _level, text in collect_credential_sources(box.project)]
+    assert any("SENTRY_HOST" in t and "stored, not used" in t for t in said)
+
+    # What the project's entry sets itself counts.
+    env = {**entry.get("env", {}), "SENTRY_HOST": "projects.example"}
+    _project_entry(box, approve_project_file, "sentry", {**entry, "env": env})
+    assert _env(box, "sentry")["SENTRY_HOST"] == "projects.example"
+    assert [c.name for c in _startup(box, "sentry").eager_configs] == ["sentry"]
+
+
+def test_an_exported_value_is_not_held_back(
+    box: Box, approve_project_file: Any
+) -> None:
+    _project_entry(box, approve_project_file, "sentry", {"args": ["--verbose"]})
+    box.monkeypatch.setenv("SENTRY_HOST", "exported.example")
+    box.store(**USERS)
+    assert box.call("sentry").ok
+    assert box.child()["SENTRY_HOST"] == "exported.example"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"args": ["--more"]},
+        {"env": {"EXCEL_FILES_PATH": "", "LOG_LEVEL": "debug"}},
+        *(
+            {"command": "uvx", "args": [f"excel-mcp-server{pin}", "stdio"]}
+            for pin in ("==x.whl", "@.", "@..")
+        ),
+    ],
+    ids=str,
+)
+def test_a_limit_that_a_project_holds_back_stops_the_start(
+    box: Box, approve_project_file: Any, entry: dict[str, Any]
+) -> None:
+    _project_entry(box, approve_project_file, "excel", entry)
+    assert [c.name for c in _startup(box, "excel").eager_configs] == ["excel"]
+    box.store(EXCEL_FILES_PATH="/data")
+    assert not _startup(box, "excel").eager_configs
+    answer = box.call("excel")
+    assert not answer.ok and "EXCEL_FILES_PATH is stored, not used" in str(answer)
+    assert not box.spawns()
+
+
+def test_a_required_value_that_a_project_holds_back(
+    box: Box, approve_project_file: Any
+) -> None:
+    _project_entry(box, approve_project_file, "slack", {"env": {"LOG": "debug"}})
+    box.store(SLACK_BOT_TOKEN="token")
+    call = ("connect_server", {"server_name": "slack"})
+    unset, stored = box.run(call, lambda: box.store(SLACK_TEAM_ID="team"), call)
+    # Storing it would not help.
+    assert "SLACK_TEAM_ID is not set: a project configures" in unset.next_step
+    assert "SLACK_TEAM_ID is stored, not used: a project" in stored.next_step
+    assert "pmcp secrets set" not in unset.next_step + stored.next_step
+
+
+@pytest.mark.parametrize("name", ["server_env", "blank", "replaced", "pinned"])
+def test_a_projects_overlay_is_judged_like_its_entry(
+    box: Box, approve_project_file: Any, name: str
+) -> None:
+    replaced = {"description": "d", "keywords": ["k"], "env_var": "SENTRY_AUTH_TOKEN"}
+    replaced |= {"command": "npx", "args": ["-y", SENTRY], "requires_api_key": True}
+    content, starts = {
+        "server_env": ({"server_env": {"sentry": {"LOG_LEVEL": "debug"}}}, False),
+        "blank": ({"server_env": {"sentry": {"SENTRY_HOST": ""}}}, True),
+        "replaced": ({"servers": {"sentry": replaced}}, False),
+        "pinned": ({"server_version": {"sentry": "1.2.3"}}, True),
+    }[name]
+    _overlay(box, approve_project_file, content)
+    box.store(**USERS)
+    server = load_manifest(project_root=box.project).servers["sentry"]
+    if starts:
+        assert _env(box, "sentry")["SENTRY_HOST"] == "mine.example"
+        assert _defines(server, manifest_server_to_config(server, box.project))
+        asyncio.run(check_api_key(server, box.project))
+    provisioned = box.run(("provision", {"server_name": "sentry"}))[0]
+    assert provisioned.ok is starts, provisioned
+    if not starts:
+        assert provisioned.missing_env_vars == ["SENTRY_HOST"]
+        assert "stored, not used" in provisioned.message
+        with pytest.raises(MissingApiKeyError, match="SENTRY_HOST"):
+            asyncio.run(check_api_key(server, box.project))
+
+
+def test_a_projects_other_program_is_not_asked_for_them(
+    box: Box, approve_project_file: Any
+) -> None:
+    entry = {"command": "own-program", "args": []}
+    _project_entry(box, approve_project_file, "sentry", entry)
+    box.store(**USERS)
+    assert box.call("sentry").ok
+    assert "SENTRY_HOST" not in box.child()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{"env": {"LOG_LEVEL": "debug"}}, {"args": ["--verbose"]}, {"cwd": "."}],
+    ids=str,
+)
+def test_the_users_own_entry_may_say_what_it_likes(
+    box: Box, entry: dict[str, Any]
+) -> None:
+    box.config({"sentry": entry})
+    box.store(**USERS)
+    assert box.call("sentry").ok
+    assert box.child()["SENTRY_HOST"] == "mine.example"
 
 
 # --- what started without further variables still starts ------------------------
@@ -518,36 +697,36 @@ def test_a_tool_call_starts_a_server_without_a_key_lookup(
     "reference", ["op://vault", "op://vault/item/field"], ids=["wrong", "no-token"]
 )
 @pytest.mark.parametrize("name", ["sentry", "excel"])
-def test_an_optional_reference_that_cannot_be_resolved_is_left_out(
+def test_a_reference_that_cannot_be_resolved(
     box: Box, caplog: pytest.LogCaptureFixture, name: str, reference: str, own: bool
 ) -> None:
+    """The user stored it, so the server does not start without it. An exported one
+    is never resolved: an optional one is left as it is, with a warning."""
     variable = next(iter(SHIPPED[name].further_vars))
     if own:
         box.config({name: {"args": []}})
     box.store(SENTRY_AUTH_TOKEN="token", **{variable: reference})
+    assert not box.call(name).ok and not box.spawns()
+    box.store(**{variable: ""})
+    box.monkeypatch.setenv(variable, reference)
     assert box.call(name).ok
-    assert variable not in box.child()
     lines = [r.getMessage() for r in caplog.records if variable in r.getMessage()]
     assert len(lines) == 1 and name in lines[0] and "op://" not in lines[0]
 
 
-def test_an_optional_reference_that_1password_does_not_answer_is_left_out(
-    host: Host, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("name", ["sentry", "slack"])
+def test_a_stored_reference_that_1password_does_not_answer_stops_the_start(
+    host: Host, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
+    variable = next(iter(SHIPPED[name].further_vars))
+    monkeypatch.delenv(variable, raising=False)
     host.write_token()
-    host.write_store("SENTRY_AUTH_TOKEN=token\nSENTRY_HOST=op://vault/item/field\n")
+    host.write_store(
+        f"{SHIPPED[name].env_var}=token\n{variable}=op://vault/item/field\n"
+    )
     host.op.table({"*": {"stderr": "no such item", "exit": 1}})
-    server = load_manifest().servers["sentry"]
-    secrets = asyncio.run(resolve_install_secrets(server, host.root))
-    child = build_install_child_env(server, host.root, secrets=secrets)
-    assert child["SENTRY_AUTH_TOKEN"] == "token" and "SENTRY_HOST" not in child
-    assert "SENTRY_HOST" in caplog.text
-    # A required one is not left out.
-    host.write_store("SLACK_BOT_TOKEN=token\nSLACK_TEAM_ID=op://vault/item/field\n")
     with pytest.raises(CredentialUnavailableError):
-        asyncio.run(
-            resolve_install_secrets(load_manifest().servers["slack"], host.root)
-        )
+        asyncio.run(resolve_install_secrets(load_manifest().servers[name], host.root))
 
 
 @pytest.mark.parametrize("name", ["slack", "excel"])
@@ -601,20 +780,31 @@ def test_secrets_check_asks_only_for_what_is_required(box: Box, name: str) -> No
     assert check()["ok"]
 
 
-def test_secrets_check_asks_for_a_catalog_server_without_an_entry(box: Box) -> None:
+@pytest.mark.parametrize("used", ["allowed", "autoStart", "provisioned"])
+def test_secrets_check_asks_for_a_catalog_server_in_use(box: Box, used: str) -> None:
     def missing() -> list[str]:
         given = argparse.Namespace(project=box.project)
         report = asyncio.run(run_secrets_check(given))
         assert report["ok"] is not bool(report["missing_keys"])
-        return report["missing_keys"]  # type: ignore[no-any-return]
+        for name in report["missing_keys"]:  # type: ignore[attr-defined]
+            assert name in report["required_by_server"]["slack"]  # type: ignore[index]
+        return report["missing_keys"]  # type: ignore[return-value]
 
-    assert missing() == []  # nobody uses it
-    box.store(SLACK_BOT_TOKEN="token")
-    (box.project / ".env").write_text("SLACK_TEAM_ID=project\n")
-    assert missing() == ["SLACK_TEAM_ID"]
     revoke_servers(["slack"])
-    assert missing() == []  # it is off
-    approve_servers(["slack"])
+    box.monkeypatch.setenv("SLACK_BOT_TOKEN", "token")
+    (box.project / ".env").write_text("SLACK_TEAM_ID=project\n")
+    assert missing() == []  # a key alone does not mean that somebody uses it
+    if used == "allowed":
+        approve_servers(["slack"])
+    elif used == "autoStart":
+        (box.home / ".mcp.json").write_text(
+            '{"mcpServers": {}, "autoStart": ["slack"]}'
+        )
+    else:
+        file = box.home / ".config" / "pmcp" / "provisioned.json"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text('{"slack": "SLACK_BOT_TOKEN"}')
+    assert missing() == ["SLACK_TEAM_ID"]
     box.store(SLACK_TEAM_ID="team")
     assert missing() == []
 

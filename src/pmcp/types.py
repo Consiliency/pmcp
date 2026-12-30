@@ -722,9 +722,11 @@ class ResolvedServerConfig(BaseModel):
     #: ``True``: the server does not start without it. ``None``: the entry runs
     #: another program, which gets only what is exported. Not serialized.
     further_vars: dict[str, bool | None] = Field(default_factory=dict, exclude=True)
-    #: A project's file says how this server runs or what it connects to, so the
-    #: user's stored values of ``further_vars`` are not for it. Not serialized.
+    #: A project's file says more about this server than its name, so the user's
+    #: stored values of ``further_vars`` are not for it. Not serialized.
     project_decides: bool = Field(default=False, exclude=True)
+    #: The ``further_vars`` held back for that reason. Not serialized.
+    stored_unused: tuple[str, ...] = Field(default=(), exclude=True)
     #: An agent found and registered this server: its process inherits no key
     #: (``env_store.sanitized_subprocess_env``). Not serialized.
     found: bool = Field(default=False, exclude=True)

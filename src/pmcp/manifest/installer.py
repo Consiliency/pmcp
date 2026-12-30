@@ -33,17 +33,17 @@ from pmcp.env_store import (
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
 from pmcp.config.loader import (
+    add_further_vars,
     consumer_source_kind,
-    fill_further_vars,
+    has_further_vars,
     manifest_auth_check,
     missing_vars,
-    store_var_command,
+    var_hint,
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
     SpawnSecrets,
-    apply_overlay,
     require_resolved,
     resolve_spawn_env,
     static_failure,
@@ -1007,15 +1007,19 @@ def build_install_child_env(
     call omits it.
     """
     spawn = _install_spawn_config(server_config, project_root)
+    own_env = (
+        dict(spawn.config.env or {})
+        if isinstance(spawn.config, LocalMcpServerConfig)
+        else {}
+    )
     # ``secrets``: the values its references resolved to
     # (:func:`resolve_install_secrets`, awaited before the spawn). A reference
     # due for resolution with no resolved value fails CLOSED
     # (``resolution_required``): the child never gets the literal reference.
-    own_env = apply_overlay(
-        getattr(spawn.config, "env", None),
+    own_env.update(
         require_resolved(
             spawn, None if secrets is None else SpawnSecrets(dict(secrets))
-        ),
+        )
     )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
@@ -1087,10 +1091,8 @@ def _install_spawn_config(
             server_config, server_config.command, server_config.args
         ),
         found=found_keys is not None,
-        further_vars={**server_config.further_vars},
-        project_decides="project_overlay" in server_config.extra_env_sources.values(),
     )
-    fill_further_vars(spawn, project_root, env_var)
+    add_further_vars(spawn, server_config, project_root)
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
     reason = static_failure(spawn)
@@ -1125,16 +1127,18 @@ async def check_api_key(
             the legacy key (Consiliency/pmcp#487)
     """
     _check_main_key(server_config, project_root)
-    if not any(server_config.further_vars.values()):
+    if not has_further_vars(server_config.name):
         return
-    spawn = _install_spawn_config(server_config, project_root)
+    try:
+        spawn = _install_spawn_config(server_config, project_root)
+    except CredentialUnavailableError:
+        return  # the spawn itself is refused with it
     if missing := missing_vars(spawn):
-        command = store_var_command(spawn, missing[0], server_config.env_var)
         raise MissingApiKeyError(
             env_var=missing[0],
             env_instructions=server_config.env_instructions or f"Set {missing[0]}",
             env_path=resolve_scope_path("user"),
-            next_step=f"Ask the user to run: {command}",
+            next_step=var_hint(spawn, missing[0]),
         )
 
 

@@ -3084,11 +3084,6 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("config/loader.py", "_manifest_server_to_config"): (
         "raises CredentialUnavailableError with a credential_state reason constant"
     ),
-    # The same check for a further variable; its warning prints the server's
-    # name, the variable's name from the shipped catalog and that constant.
-    ("config/loader.py", "fill_further_vars"): (
-        "raises CredentialUnavailableError with a credential_state reason constant"
-    ),
     ("manifest/installer.py", "_install_spawn_config"): _PROVISION,
 }
 
