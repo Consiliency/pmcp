@@ -23,6 +23,8 @@ import pytest
 import yaml
 
 from pmcp import cli, env_store
+from pmcp.auth import sanitize_auth_diagnostic
+from pmcp.client.manager import ClientManager
 from pmcp.cli_commands.doctor import (
     collect_credential_sources,
     probe_eligible_target,
@@ -47,7 +49,9 @@ from pmcp.manifest.installer import (
 from pmcp.manifest.loader import credential_name, load_manifest
 from pmcp.server_approvals import approve_servers, revoke_servers
 from pmcp.servers_off import find_servers_off
-from pmcp.tools.handlers import _defines
+from pmcp.policy.policy import PolicyManager
+from pmcp.tools.handlers import GatewayTools, _defines
+from pmcp.types import ServerStatus, ServerStatusEnum
 from pmcp.validation import is_address_name, is_credential_shaped
 from tests.test_generic_credential_names import Box, _startup
 from tests.test_secret_refs_487 import Host, host  # noqa: F401 - `host` is a fixture
@@ -1075,6 +1079,112 @@ def test_the_gateway_does_not_ask_for_the_main_key_that_is_there(
     assert _named(startup_skip_message("startup", skip), name)
 
 
+@pytest.mark.parametrize("seen", ["", "tracked", "provisioned"])
+@ONLY_A_FURTHER_ONE
+def test_health_says_what_is_missing_now(box: Box, name: str, seen: str) -> None:
+    """Not what was missing at the last start or refresh, however the server is
+    known: by a status, as an earlier provisioned one, or only from ``autoStart``."""
+    status = ServerStatus(name=name, status=ServerStatusEnum.OFFLINE, tool_count=0)
+    tracked = [status] if seen == "tracked" else []
+    provisioned = {name: None} if seen == "provisioned" else {}
+    box.monkeypatch.setattr(
+        ClientManager, "get_all_server_statuses", lambda _self: tracked
+    )
+    box.monkeypatch.setattr(
+        GatewayTools, "_load_provisioned_registry", lambda _self: provisioned
+    )
+    box.config({}, autoStart=[name])
+    main, further = str(SHIPPED[name].env_var), REQUIRED[name]
+    healths = box.run(
+        ("health", None),
+        ("auth_connect", {"server_name": name, "credential": "token"}),
+        ("health", None),
+        lambda: box.store(**{further: "value"}),
+        ("health", None),
+        lambda: box.store(**{main: ""}),
+        ("health", None),
+    )
+    del healths[1]
+    steps = []
+    for health in healths:
+        (server,) = [s for s in health.servers if s.name == name]
+        assert server.auth_state == "missing_auth"
+        steps.append(server.next_step)
+    ask = f"gateway.auth_connect(server_name='{name}')"
+    assert steps[0] == ask and _named(steps[1], name)
+    # The main key is there: it must not be asked for again.
+    assert steps[2] == "Nothing is missing now. Run gateway.refresh."
+    assert steps[3] == ask
+
+
+@ONLY_A_FURTHER_ONE
+def test_a_refresh_starts_the_server_when_nothing_is_missing(
+    box: Box, name: str
+) -> None:
+    box.config({}, autoStart=[name])
+    main, further = str(SHIPPED[name].env_var), REQUIRED[name]
+    box.run(
+        lambda: box.store(**{main: "token", further: "value"}),
+        ("refresh", {}),
+    )
+    assert box.child()[further] == "value"
+
+
+@ONLY_A_FURTHER_ONE
+def test_a_main_key_in_the_entry_itself_is_there(box: Box, name: str) -> None:
+    main = str(SHIPPED[name].env_var)
+    box.config({name: {"env": {main: "own-value"}}}, autoStart=[name])
+    health, asked = box.run(("health", None), ("request_capability", {"query": name}))
+    (server,) = [s for s in health.servers if s.name == name]
+    assert _named(server.next_step, name) and _named(asked.message, name)
+
+
+@ONLY_A_FURTHER_ONE
+def test_a_further_reference_that_cannot_be_resolved_is_named(
+    box: Box, name: str
+) -> None:
+    main, further = str(SHIPPED[name].env_var), REQUIRED[name]
+    box.store(**{main: "token", further: "op://vault"})
+    (asked,) = box.run(("request_capability", {"query": name}))
+    (candidate,) = [c for c in asked.candidates if c.name == name]
+    assert candidate.env_var == further and not candidate.api_key_available
+    for text in (asked.message, candidate.env_instructions):
+        assert f"{further} is stored as an op:// reference" in text
+        assert _named(text, name) and "op://vault" not in text
+
+
+@ONLY_A_FURTHER_ONE
+@pytest.mark.parametrize("scope", ["user", "project"])
+def test_status_prints_pmcps_own_command(name: str, scope: str) -> None:
+    hint = f"Ask the user to run: pmcp secrets set {REQUIRED[name]} --scope {scope}"
+    entry = {"name": name, "auth_state": "missing_auth", "next_step": hint}
+    shown = cli._sanitize_cli_payload({"servers": [entry]})["servers"][0]
+    assert shown == entry
+    assert f"next={hint}" in str(cli._format_auth_evidence(shown, verbose=True))
+    # Any other text is redacted as before, also one that contains the command.
+    unlisted = hint.replace(REQUIRED[name], "NOT_IN_THE_CATALOG")
+    for text in (f"{hint} secret=hunter2", f"secret {hint}", hint + "\n", unlisted):
+        assert cli._sanitize_cli_payload(text) == sanitize_auth_diagnostic(text) != text
+
+
+def test_a_category_with_only_a_lacking_server(
+    box: Box, approve_project_file: Any
+) -> None:
+    """One that is on is not to be turned on; and a hint may end in a full stop."""
+    box.monkeypatch.setattr(
+        PolicyManager,
+        "is_server_allowed",
+        lambda _self, name: name in ("slack", "gitlab"),
+    )
+    entry = {"env": {"SLACK_BOT_TOKEN": "projects"}}
+    _project_entry(box, approve_project_file, "slack", entry)
+    (answer,) = box.run(("request_capability", {"query": "team chat"}))
+    assert "Off until the user turns them on: gitlab" in answer.message
+    assert "in the project's entry. Off" in answer.message
+    assert "turn on" not in answer.recommendation
+    assert answer.recommendation.startswith("Choose based on")
+
+
 def test_a_category_names_the_further_variable(box: Box) -> None:
     ask = ("request_capability", {"query": "team chat"})
     before, after = box.run(ask, lambda: box.store(SLACK_BOT_TOKEN="token"), ask)
@@ -1147,9 +1257,12 @@ def test_the_command_line_does_not_take_the_further_variable_for_the_key(
     assert connect(credential="new") == 0
     assert _stored(box) == {**before, main: "new"}
     assert _named(capsys.readouterr().err, name)
+    # So does one that is typed for a variable the user named.
+    assert connect(env_var=main) == 0 and len(typed) == 1
+    assert _stored(box) == {**before, main: "http://x.example"}
     # Without the main key it is asked for.
     box.store(**{main: ""})
-    assert connect() == 0 and len(typed) == 1
+    assert connect() == 0 and len(typed) == 2
     assert _stored(box)[main] == "http://x.example"
 
 

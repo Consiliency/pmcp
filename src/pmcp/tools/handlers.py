@@ -4328,9 +4328,7 @@ class GatewayTools:
                         == StartupSkipReason.MISSING_AUTH.value
                     ):
                         info.auth_methods = self._auth_methods_for_server(status.name)
-                        info.next_step = observation.advice or (
-                            f"gateway.auth_connect(server_name='{status.name}')"
-                        )
+                        info.next_step = self._missing_auth_step(status.name)
             observed, observed_step = info.auth_state, info.next_step
             if status.last_error:
                 auth_challenge = self._auth_challenge_from_message(status.last_error)
@@ -4380,9 +4378,7 @@ class GatewayTools:
                         == StartupSkipReason.MISSING_AUTH.value
                     ):
                         info.auth_methods = self._auth_methods_for_server(prov_name)
-                        info.next_step = observation.advice or (
-                            f"gateway.auth_connect(server_name='{prov_name}')"
-                        )
+                        info.next_step = self._missing_auth_step(prov_name)
             servers.append(info)
             known_names.add(prov_name)
 
@@ -4426,8 +4422,7 @@ class GatewayTools:
                         else "none",
                     ),
                     next_step=(
-                        observation.advice
-                        or f"gateway.auth_connect(server_name='{name}')"
+                        self._missing_auth_step(name)
                         if observation.startup_skip_reason
                         == StartupSkipReason.MISSING_AUTH.value
                         else None
@@ -4556,7 +4551,8 @@ class GatewayTools:
         )
         observations = build_startup_observation_snapshot(resolution)
         # The first of a name wins, as at startup.
-        configured_sources = {c.name: c.source for c in reversed(configured)}
+        by_name = {c.name: c for c in reversed(configured)}
+        configured_sources = {name: c.source for name, c in by_name.items()}
         source_paths = self._config_source_paths_by_server()
         health_by_name = {
             server.name: server for server in (await self.health()).servers
@@ -4620,8 +4616,10 @@ class GatewayTools:
                 diagnostics.append(skip_reason)
             if observation and isinstance(observation.remedy, ServerOff):
                 diagnostics.append(observation.remedy)
-            if observation and observation.advice:
-                diagnostics.append(observation.advice)
+            if skip_reason == StartupSkipReason.MISSING_AUTH.value and (
+                lacks := self._lacking_var(name, by_name)
+            ):
+                diagnostics.append(lacks[1])
             if credential_reason in HELD_NAME_REASONS:
                 diagnostics.append(next_step_for(credential_reason) or "")
             refused = refused_auth_checks.get(name)
@@ -5094,15 +5092,40 @@ class GatewayTools:
             reason = config.credential_unavailable
         except CredentialUnavailableError as exc:
             reason = exc.reason
+        if not self._main_key_there(server, config):
+            return None
+        return lacking_var(config, reason)
+
+    def _main_key_there(
+        self, server: ServerConfig, config: ResolvedServerConfig | None
+    ) -> bool:
+        """Is the server's own key in its entry or stored, or does it have none?"""
         env = getattr(config and config.config, "env", None) or {}
-        has_its_key = (
+        return (
             server.env_var is None
             or is_usable_config_value(env.get(server.env_var))
             or self._check_any_api_key_available(
-                self._auth_env_options(server_name, server.env_var)
+                self._auth_env_options(server.name, server.env_var)
             )
         )
-        return lacking_var(config, reason) if has_its_key else None
+
+    def _missing_auth_step(self, server_name: str) -> str:
+        """What to do now about a start that was skipped for ``missing_auth``. A
+        value may have been stored since then."""
+        ask = f"gateway.auth_connect(server_name='{server_name}')"
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not has_further_vars(server_name):
+            return ask
+        configured = self._load_all_configured_servers()
+        lacks = self._lacking_var(server_name, configured)
+        if lacks is not None:
+            return lacks[1]
+        # Such a server is not asked for a main key that is there.
+        if any(server.further_vars.values()) and self._main_key_there(
+            server, configured.get(server_name)
+        ):
+            return "Nothing is missing now. Run gateway.refresh."
+        return ask
 
     def _credential_unavailable_reason(self, env_vars: list[str]) -> str | None:
         """The typed reason ``env_vars``' lookup fails with, or ``None``."""
@@ -7172,7 +7195,8 @@ class GatewayTools:
                 "Provide the key or call gateway.auth_connect first."
             )
         for c in lacking_one:
-            parts.append(f"{c.name} needs {c.env_var}. {lacking[c.name]}.")
+            hint = lacking[c.name].removesuffix(".")
+            parts.append(f"{c.name} needs {c.env_var}. {hint}.")
         if off_names:
             parts.append(
                 f"Off until the user turns them on: {', '.join(off_names)}. For one "
@@ -7194,7 +7218,7 @@ class GatewayTools:
             recommendation=(
                 "Ask the user which of these to turn on. When they have, call "
                 "gateway.provision(server_name='<chosen>')."
-                if not startable
+                if not (startable or lacking_one)
                 else "Choose based on your needs and API key availability. "
                 "Call gateway.provision(server_name='<chosen>') to install"
                 + (" one that is on." if off_names else ".")

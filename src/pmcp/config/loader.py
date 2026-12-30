@@ -185,7 +185,6 @@ class StartupObservation:
     missing_env_vars: list[str] | None = None
     credential_reason: str | None = None
     remedy: str | None = None
-    advice: str | None = None
 
 
 StartupObservationSnapshot = dict[str, StartupObservation]
@@ -238,7 +237,6 @@ def build_startup_observation_snapshot(
             missing_env_vars=skipped.missing_env_vars or [],
             credential_reason=skipped.credential_reason,
             remedy=skipped.remedy,
-            advice=skipped.advice,
         )
     return snapshot
 
@@ -1760,8 +1758,24 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
             f"{name} is {stored}: a project configures this server. Ask the user to "
             "export it where the gateway starts, or to set it in the project's entry."
         )
-    scope = "project" if _key_from_project(config) else "user"
+    return _store_hint(name, "project" if _key_from_project(config) else "user")
+
+
+def _store_hint(name: str, scope: str) -> str:
     return f"Ask the user to run: pmcp secrets set {name} --scope {scope}"
+
+
+def is_store_hint(text: str) -> bool:
+    """Is ``text``, as a whole, what :func:`var_hint` says about a variable of
+    pmcp's catalog? Then nothing in it is from a server or a user."""
+    from pmcp.manifest.loader import shipped_servers
+
+    return any(
+        text == _store_hint(name, scope)
+        for server in shipped_servers().values()
+        for name in server.further_vars
+        for scope in ("user", "project")
+    )
 
 
 def lacking_var(
