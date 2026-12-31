@@ -2689,10 +2689,10 @@ does not name is just left out. Export the variable where pmcp starts. If the se
 project's, you can store it for the project instead, in the same way as the key. A value that the
 project's file sets itself counts, as before.
 
-Nor does pmcp run the command line of your own `~/.pmcp/manifest.yaml` with what a project adds. If
-the entry there has other arguments than the catalog's, apart from a version, and the project's file
-says more about the server but has no `command` for it, the server does not start. The reason is
-`own_command_line`. Write the full `command` and `args` in the project's `.mcp.json`, or take out
+If the server's entry in your own `~/.pmcp/manifest.yaml` has other arguments than the catalog's,
+apart from a version, or any arguments if the catalog does not have the server, and the project's
+file says more about the server but has no `command` for it, the server does not start. The reason
+is `own_command_line`. Write the full `command` and `args` in the project's `.mcp.json`, or take out
 what the project's file says about the server.
 
 - An entry that only names the server still gets your stored key: one with no `command` and no

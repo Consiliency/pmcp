@@ -112,6 +112,7 @@ from pmcp.config.loader import (
     main_key_lookup,
     project_decides,
     missing_vars,
+    mixes_command_lines,
     summarize_startup_resolution,
     var_hint,
     was_looked_up,
@@ -121,6 +122,7 @@ from pmcp.credential_state import (
     CONFIG_CHANGED,
     CONFIG_UNREADABLE,
     HELD_NAME_REASONS,
+    OWN_COMMAND_LINE,
     PROJECT_CONFIGURED,
     REASONS,
     VariableReason,
@@ -7655,6 +7657,11 @@ class GatewayTools:
                 refusal_reason=off and off.refusal_reason,
                 approve_command=off and off.approve_command,
                 auth_state=refusal_auth_state,
+            )
+
+        if mixes_command_lines(server_config):
+            return self._credential_unavailable_provision_output(
+                server_name, OWN_COMMAND_LINE
             )
 
         # Check API key if required

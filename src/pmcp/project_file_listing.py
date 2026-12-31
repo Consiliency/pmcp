@@ -187,16 +187,19 @@ def _entry(
     if entry.credential_unavailable == URL_NOT_SET:
         return [f"  {name}: does not start: its address has a variable, not filled in"]
     if isinstance(run, LocalMcpServerConfig):
-        runs = _command(run.command, run.args, root)
+        # A held entry may have no command.
+        runs = f": {_command(run.command, run.args, root)}" if run.command else ""
         more += [f"runs in {_shown(run.cwd)}"] if run.cwd else []
-    elif (runs := _address(run.url) or "") == "":
+    elif address := _address(run.url):
+        runs = f": {address}"
+    else:
         raise CannotListError(f"pmcp cannot read the address of {name}")
     if sets:
         # The addresses first: they say where a key would go.
         shown = [_set(name, value) for name, value in sets.items()]
         more.append(f"sets {', '.join(sorted(shown, key=lambda s: '=' not in s))}")
     more += _keys(entry, server, root)
-    return [f"  {name}: {runs}", *(f"    {line}" for line in more)]
+    return [f"  {name}{runs}", *(f"    {line}" for line in more)]
 
 
 def _started(server: ServerConfig, root: Path) -> ResolvedServerConfig:

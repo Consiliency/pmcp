@@ -172,13 +172,15 @@ def _more(box: Box, approve: Any, how: str, name: str = "github") -> str:
     return file
 
 
+@pytest.mark.parametrize("key", [GITHUB, None])
 @pytest.mark.parametrize("name", ["github", "mine"])
 @pytest.mark.parametrize("how", MORE)
 def test_it_does_not_start_with_what_a_project_adds(
-    box: Box, approve_project_file: Any, how: str, name: str
+    box: Box, approve_project_file: Any, how: str, name: str, key: str | None
 ) -> None:
+    """With a key, and without: then only the command line is a reason."""
     file = _more(box, approve_project_file, how, name)
-    box.overlay(servers={name: {**USERS, "env_var": GITHUB}})
+    box.overlay(servers={name: {**USERS, "env_var": key}})
     box.store(**{GITHUB: "users-key"})  # the key is not what is missing
     server = {"server_name": name}
     invoked, *answers, found, health = box.run(
@@ -196,7 +198,7 @@ def test_it_does_not_start_with_what_a_project_adds(
         assert not answer.ok and step.partition(' "')[0] in _text(answer), answer
     for answer in answers:
         assert answer.credential_reason == REASON, answer
-    assert not [
+    assert not key or not [
         c for c in found.candidates or () if c.name == name and c.api_key_available
     ]
     [row] = [row for row in health.servers if row.name == name] or [None]
@@ -207,6 +209,7 @@ def test_it_does_not_start_with_what_a_project_adds(
     assert report["unavailable_servers"][name]["next_step"] == step
     listing = _listing(box, file)
     assert f"does not start now: credential_unavailable ({REASON})" in listing
+    assert "''" not in listing
     texts = (invoked, *answers, found, health, report, listing)
     assert not [text for text in texts if "users-argument" in str(text)]
 
