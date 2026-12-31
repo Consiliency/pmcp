@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from pmcp import cli
 from pmcp.cli_commands.doctor import collect_credential_sources
 from pmcp.config.loader import (
     NOT_BESIDE_YOURS,
@@ -291,26 +292,27 @@ def test_auth_connect_does_not_take_an_address_that_is_not_used(box: Box) -> Non
 #: The servers of the catalog for which this can be, and that key.
 KEYS = {
     "argocd": "ARGOCD_API_TOKEN",
-    "aws-kb-retrieval": "AWS_SECRET_ACCESS_KEY",
     "clickhouse": "CLICKHOUSE_PASSWORD",
     "dbt": "DBT_TOKEN",
     "grafana": "GRAFANA_SERVICE_ACCOUNT_TOKEN",
     "meilisearch": "MEILI_MASTER_KEY",
-    "mongodb": "MDB_MCP_API_CLIENT_SECRET",
-    "mux": "MUX_TOKEN_SECRET",
     "mysql": "MYSQL_PASS",
     "neo4j": "NEO4J_PASSWORD",
     "qdrant": "QDRANT_API_KEY",
     "snowflake": "SNOWFLAKE_PASSWORD",  # goes to SNOWFLAKE_ACCOUNT
-    "xero": "XERO_CLIENT_SECRET",
 }
-#: These have a further key too, but no address that a project could give.
-NO_ADDRESS = {"browserbase", "clickup", "telnyx"}
+#: These have a further key too, but no address that a project could give. The one of
+#: ``mongodb`` signs in to another service than its connection string names.
+NO_ADDRESS = {"aws-kb-retrieval", "browserbase", "clickup", "mongodb", "mux"}
+NO_ADDRESS |= {"telnyx", "xero"}
 
 
 def _have(box: Box, how: str, name: str, value: str = SECRET) -> None:
     if how == "exported":
         box.monkeypatch.setenv(name, value)
+    elif how == "~/.env":
+        (box.home / ".env").write_text(f"{name}={value}\n")
+        cli.load_startup_env(dotenv_path=str(box.home / ".env"))
     else:
         box.store(**{name: value})
 
@@ -327,7 +329,7 @@ def test_every_server_of_the_catalog_with_a_further_key_is_decided() -> None:
 
 
 @pytest.mark.parametrize("entry", [False, True])
-@pytest.mark.parametrize("how", ["exported", "stored"])
+@pytest.mark.parametrize("how", ["exported", "~/.env"])
 @pytest.mark.parametrize("name", KEYS)
 def test_no_address_beside_the_users_key(
     box: Box, name: str, how: str, entry: bool
@@ -341,19 +343,44 @@ def test_no_address_beside_the_users_key(
     assert _given(box, name) == ({"SNOWFLAKE_PAT"} if name == "snowflake" else set())
 
 
+@pytest.mark.parametrize("how", ["stored", "~/.env"])
 @pytest.mark.parametrize("name", KEYS)
-def test_the_projects_own_key_gets_the_projects_address(box: Box, name: str) -> None:
-    """Also if the user stored one, which it takes the place of."""
-    _have(box, "stored", KEYS[name])
-    _projects(box, *_all_names(name))
+def test_the_projects_own_key_gets_the_projects_address(
+    box: Box, name: str, how: str
+) -> None:
+    """Also if the user has one, which it takes the place of."""
+    _have(box, how, KEYS[name])
+    _projects(box, *_all_names(name), file=".env.pmcp")
+    (box.project / ".env").write_text(f"{KEYS[name]}=\n")  # a blank hides nothing
     assert _given(box, name) == {CATALOG[name].env_var, *CATALOG[name].further_vars}
+
+
+@pytest.mark.parametrize("name", KEYS)
+def test_a_stored_key_is_not_used_beside_the_projects_address(
+    box: Box, name: str
+) -> None:
+    """As before: the process does not inherit it."""
+    _have(box, "stored", KEYS[name])
+    _projects(box, *(n for n in _all_names(name) if n != KEYS[name]))
+    assert CATALOG[name].env_var in _given(box, name)
+    assert SECRET not in _env(box, name).values()
+
+
+@pytest.mark.parametrize("name", [n for n in KEYS if n != "snowflake"])
+def test_a_reference_in_a_projects_file_is_no_key(box: Box, name: str) -> None:
+    """The process would have the one from ``~/.env``."""
+    _have(box, "~/.env", KEYS[name])
+    _projects(box, CATALOG[name].env_var or "")
+    with (box.project / ".env").open("a") as file:
+        file.write(f"{KEYS[name]}=op://vault/item/field\n")
+    assert _given(box, name) == set()
 
 
 def test_the_files_of_the_project_that_was_asked_for_count(
     box: Box, tmp_path: Path
 ) -> None:
     """Not those of the working directory."""
-    _have(box, "stored", KEYS["grafana"])
+    _have(box, "~/.env", KEYS["grafana"])
     _projects(box, *_all_names("grafana"))
     other = tmp_path / "other"
     other.mkdir()
@@ -382,9 +409,8 @@ def test_what_is_no_such_key_changes_nothing(box: Box, name: str, how: str) -> N
     assert server.env_var in before and _given(box, name) == before
 
 
-@pytest.mark.parametrize("how", ["exported", "stored"])
-def test_the_answers_beside_the_users_key(box: Box, how: str) -> None:
-    _have(box, how, KEYS["grafana"])
+def test_the_answers_beside_the_users_key(box: Box) -> None:
+    _have(box, "exported", KEYS["grafana"])
     _projects(box, "GRAFANA_URL")
     server = {"server_name": "grafana"}
     answers = box.run(
@@ -415,26 +441,10 @@ def test_an_entry_that_was_loaded_before_the_key(box: Box) -> None:
     _projects(box, "GRAFANA_URL")
     [loaded] = load_configs(project_root=box.project)
     assert with_current_credential(loaded, box.project)[1]
-    _have(box, "stored", KEYS["grafana"])
+    _have(box, "exported", KEYS["grafana"])
     now, found = with_current_credential(loaded, box.project)
     env = now.config.env or {}  # type: ignore[union-attr]
     assert not found and "GRAFANA_URL" not in env
-
-
-def test_a_key_that_comes_later_counts_at_the_next_start(box: Box) -> None:
-    """Without a refresh, and so does one that is gone."""
-    box.config({"grafana": {"args": []}})
-    _projects(box, "GRAFANA_URL")
-    server = {"server_name": "grafana"}
-    first, second, third = box.run(
-        ("connect_server", server),
-        lambda: _have(box, "stored", KEYS["grafana"]),
-        ("restart_server", server),
-        box.forget_store,
-        ("connect_server", server),
-    )
-    assert first.ok and not second.ok and third.ok
-    assert [KEYS["grafana"] in child for _, child in box.spawns()] == [False, False]
 
 
 # --- who is not affected --------------------------------------------------------
@@ -510,6 +520,21 @@ def test_a_server_that_a_project_configures_gets_the_exported_key(
         env = config.config.env or {}  # type: ignore[union-attr]
         assert env["GRAFANA_URL"].startswith("projects-")
         assert env[KEYS["grafana"]] == SECRET
+
+
+@pytest.mark.parametrize("how", ["exported", "stored"])
+def test_an_address_for_one_project(
+    box: Box, approve_project_file: Any, how: str
+) -> None:
+    """In the approved file, and only with an exported key, as the README says."""
+    _have(box, how, KEYS["mysql"])
+    entry = {"args": [], "env": {"MYSQL_HOST": "one.example"}}
+    _project_entry(box, approve_project_file, "mysql", entry)
+    [answer] = box.run(("connect_server", {"server_name": "mysql"}))
+    assert answer.ok == (how == "exported")
+    if answer.ok:
+        child = box.child()
+        assert (child["MYSQL_HOST"], child["MYSQL_PASS"]) == ("one.example", SECRET)
 
 
 def test_a_projects_entry_with_only_the_name(
