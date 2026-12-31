@@ -36,7 +36,9 @@ connection may be simpler.
 
 ### Installation
 
-pmcp needs Python 3.12 or newer.
+pmcp needs Python 3.12 or newer. With an older one, these commands report no
+error and give you an old version of pmcp. `uvx --python 3.12 pmcp` always takes
+a Python that fits, and downloads it if you have none.
 
 ```bash
 # With uv (recommended)

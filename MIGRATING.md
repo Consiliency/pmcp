@@ -96,12 +96,12 @@ Debian 12 or Ubuntu 22.04. To see which one it is, run the line for your install
 python3 --version                              # a pip install, in its environment
 ```
 
-If you start pmcp with `uvx pmcp`, uv takes a Python that fits, unless you name an older one with
-`--python`.
+If you start pmcp with `uvx pmcp`, you are affected when the computer has only an older Python: uv
+uses the one it finds, and the last pmcp that runs on it.
 
 **What changed.** pmcp 7.x also runs on 3.10 and 3.11; the next major version does not. Nothing
-tells you: on an older Python, `pip install --upgrade pmcp` and `uv tool upgrade pmcp` report no
-error and stay on the last 7.x, which gets no more fixes.
+tells you: on an older Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp` and `uvx pmcp`
+report no error and stay on the last 7.x, which gets no more fixes.
 
 **What to do.** For a uv tool, install it again with a newer Python. uv downloads one if you have
 none:
@@ -110,12 +110,18 @@ none:
 uv tool install --python 3.12 pmcp
 ```
 
+Where a client or service runs `uvx pmcp`, name the Python there. uv downloads this one too:
+
+```bash
+uvx --python 3.12 pmcp
+```
+
 For pip, make a new environment with Python 3.12 or newer and install pmcp there. If a service or a
 client starts pmcp by its path, give it the new path. Your configuration, approvals and stored keys
 stay as they are. You can do all this before the upgrade: 7.x runs on 3.12 too.
 
-**How to verify.** Restart the gateway. `pmcp --version` prints the new version, and the command
-above prints Python 3.12 or newer.
+**How to verify.** Restart the gateway. `pmcp --version`, or `uvx --python 3.12 pmcp --version`,
+prints the new version, and the command at the top prints Python 3.12 or newer.
 
 To stay on 7.x for now, pin a version below 8.
 

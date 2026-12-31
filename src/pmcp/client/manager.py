@@ -5669,8 +5669,9 @@ class ClientManager:
             raise ValueError(f"Server {config.name} has unsupported remote config type")
 
         # Read first, so an unusable setting stops the connect before
-        # anything is resolved or opened. `sse_client` takes no event limit
-        # in any supported SDK, so none is passed and none is claimed.
+        # anything is resolved or opened. `sse_client` takes an event limit,
+        # but pmcp does not pass it yet, so none is claimed; the SDK's own
+        # limit of 1 MiB applies.
         limit = sse_limit_bytes()
         remote_config = config.config
         headers = _remote_headers(
