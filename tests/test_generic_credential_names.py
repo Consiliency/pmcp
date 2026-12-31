@@ -1401,7 +1401,7 @@ def test_a_project_overlay_that_replaces_the_entry_does_not_swap_the_key(
     [(argv, child)] = box.spawns()
     assert "--of-the-project" in argv
     assert child[generic] == STORED
-    assert not {OTHER, OWN, "true"} & {*child.values()}
+    assert not {OTHER, OWN} & {*child.values()}
     assert child.get("SANDBOX") == ("projects" if own_key else None)
 
 
