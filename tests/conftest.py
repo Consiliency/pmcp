@@ -281,12 +281,8 @@ def isolate_trust_store(
     below is the shorthand.
 
     The fake home is **beside** the test's own ``tmp_path`` (``_private_dir``),
-    never inside it. Measured, not stylistic: with the home nested under ``tmp_path``,
-    `tests/test_registry.py::test_default_cache_path_is_not_cwd_relative`
-    started failing, because it uses ``tmp_path`` as its stand-in for the cwd
-    and asserts a ``~``-derived path does not sit under it. A home inside
-    ``tmp_path`` makes every home-derived path look cwd-relative to any test
-    asking that question.
+    never inside it. A home inside ``tmp_path`` makes every home-derived path
+    look cwd-relative to a test that uses ``tmp_path`` as its cwd.
     """
     fake_home = _private_dir(tmp_path_factory, "trust-home")
     monkeypatch.setenv("HOME", str(fake_home))

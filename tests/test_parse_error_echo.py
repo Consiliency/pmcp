@@ -451,7 +451,7 @@ def _cases() -> list[tuple[str, str, Callable[[Path, str], Callable[[], Any]]]]:
     from pmcp.config import guidance
     from pmcp.config import loader as config_loader
     from pmcp.manifest import loader as manifest_loader
-    from pmcp.manifest import refresher, registry
+    from pmcp.manifest import refresher
     from pmcp.manifest.code_patterns_loader import CodePatternsLoader
     from pmcp.templates.code_snippets_loader import CodeSnippetsLoader
 
@@ -507,11 +507,6 @@ def _cases() -> list[tuple[str, str, Callable[[Path, str], Callable[[], Any]]]]:
             lambda t, c: lambda: refresher.load_descriptions_cache(
                 _write(t, "d.yaml", c)
             ),
-        ),
-        (
-            "registry cache",
-            "json",
-            lambda t, c: lambda: registry.load_registry_cache(_write(t, "r.json", c)),
         ),
         (
             "trust store",

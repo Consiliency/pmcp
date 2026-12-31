@@ -2489,8 +2489,9 @@ gateway_tools:
     - gateway.search_registry
 ```
 
-**How to verify.** The answer lists the words in `searched_words`; they are sent unless you
-have a registry cache file. `truncated` and `note` say when servers can be missing.
+**How to verify.** The answer lists the words in `searched_words`, which are sent. (Up to
+7.0.0 they are not sent if you have a `~/.cache/pmcp/registry-cache.json` that lists servers:
+pmcp reads that file instead.) `truncated` and `note` say when servers can be missing.
 
 ### Auth URLs with port 0 or a loopback name are refused
 

@@ -10,10 +10,7 @@ from pathlib import Path
 
 from pmcp.manifest.registry import (
     RegistryCache,
-    default_registry_cache_path,
     fetch_registry_servers,
-    load_registry_cache,
-    save_registry_cache,
 )
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -240,30 +237,6 @@ async def test_fetch_registry_servers_coalesces_in_process_callers(monkeypatch) 
     assert calls == ["https://registry.example/coalesce?version=latest"]
 
 
-def test_default_cache_path_is_not_cwd_relative(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.chdir(tmp_path)
-    path = default_registry_cache_path()
-
-    assert path.is_absolute()
-    assert not str(path).startswith(str(tmp_path))
-
-
-def test_registry_cache_round_trip_is_deterministic(tmp_path: Path) -> None:
-    path = tmp_path / "registry-cache.json"
-    cache = RegistryCache(
-        schema_version="registry-cache.v1",
-        source_endpoint="https://registry.example/v0/servers",
-        fetched_at="2026-06-15T00:00:00Z",
-    )
-
-    save_registry_cache(cache, path)
-    loaded = load_registry_cache(path)
-
-    assert loaded is not None
-    assert loaded.schema_version == "registry-cache.v1"
-    assert path.read_text().endswith("\n")
-
-
 def _delta_page(name: str, identifier: str, cursor: str | None) -> dict[str, object]:
     page: dict[str, object] = {
         "servers": [
@@ -305,28 +278,6 @@ async def test_fetch_registry_incremental_uses_updated_since(monkeypatch) -> Non
     ]
     assert {s.name for s in cache.servers} == {"Updated Server", "New Server"}
     assert cache.last_synced_at is not None
-
-
-def test_registry_cache_round_trips_last_synced_at(tmp_path: Path) -> None:
-    path = tmp_path / "registry-cache.json"
-    cache = RegistryCache(
-        schema_version="registry-cache.v1",
-        source_endpoint="https://registry.example/v0/servers",
-        fetched_at="2026-06-25T00:00:00Z",
-        last_synced_at="2026-06-25T00:00:00Z",
-    )
-    save_registry_cache(cache, path)
-    loaded = load_registry_cache(path)
-    assert loaded is not None
-    assert loaded.last_synced_at == "2026-06-25T00:00:00Z"
-
-    # Old cache JSON without the field loads with last_synced_at == None.
-    legacy = json.loads(path.read_text())
-    legacy.pop("last_synced_at", None)
-    path.write_text(json.dumps(legacy))
-    loaded_legacy = load_registry_cache(path)
-    assert loaded_legacy is not None
-    assert loaded_legacy.last_synced_at is None
 
 
 async def test_incremental_failure_degrades_to_fallback_cache(monkeypatch) -> None:

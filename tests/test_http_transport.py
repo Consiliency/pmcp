@@ -4365,6 +4365,8 @@ _REQUEST_PROPAGATORS: dict[str, str] = {
     "int": "a Content-Length for the cap comparison",
     "str": "text for a comparison",
     "_check_rate_limit": "keys a per-client counter; never logged",
+    "_refused_too_often": "keys a per-client counter of refusals; never logged",
+    "_login_limited": "None or the fixed 429, from that counter",
     "_read_body_capped": "reads the body against the cap",
     "bounded_wait": "awaits the body read or the SDK under a timeout",
     "load_json": "parses the body for its method (a decision)",

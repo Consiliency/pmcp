@@ -13,8 +13,6 @@ from pmcp.manifest.registry import (
     RegistryPackage,
     RegistryServerEntry,
     fetch_registry_servers,
-    load_registry_cache,
-    save_registry_cache,
 )
 from pmcp.manifest.sync import RegistrySyncResult, sync_registry_to_manifest
 
@@ -32,8 +30,6 @@ __all__ = [
     "RegistryPackage",
     "RegistryServerEntry",
     "fetch_registry_servers",
-    "load_registry_cache",
-    "save_registry_cache",
     "RegistrySyncResult",
     "sync_registry_to_manifest",
 ]
