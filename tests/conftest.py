@@ -44,6 +44,7 @@ passes for the wrong reason and looks green forever. So:
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys as _sys
 import tempfile
@@ -237,6 +238,23 @@ def assert_clean_ancestor_chain(tmp_path_factory: pytest.TempPathFactory) -> Non
         )
 
 
+_DIR_SERIAL = itertools.count()
+
+
+def _private_dir(factory: pytest.TempPathFactory, kind: str) -> Path:
+    """A new directory ``<basetemp>/<kind>/<n>``, in constant time.
+
+    ``factory.mktemp`` lists the whole base directory to pick its next number,
+    so the two autouse fixtures below cost more with every test already run.
+    Each xdist worker has its own base directory, so a plain counter is enough.
+    """
+    parent = factory.getbasetemp() / kind
+    parent.mkdir(mode=0o700, exist_ok=True)
+    path = parent / str(next(_DIR_SERIAL))
+    path.mkdir(mode=0o700)  # never exist_ok: a reused home must fail
+    return path
+
+
 @pytest.fixture(autouse=True)
 def isolate_trust_store(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
@@ -262,15 +280,15 @@ def isolate_trust_store(
     Tests needing an approval record one explicitly; ``approve_project_file``
     below is the shorthand.
 
-    The fake home is a **sibling** of the test's own ``tmp_path``, never inside
-    it. Measured, not stylistic: with the home nested under ``tmp_path``,
+    The fake home is **beside** the test's own ``tmp_path`` (``_private_dir``),
+    never inside it. Measured, not stylistic: with the home nested under ``tmp_path``,
     `tests/test_registry.py::test_default_cache_path_is_not_cwd_relative`
     started failing, because it uses ``tmp_path`` as its stand-in for the cwd
     and asserts a ``~``-derived path does not sit under it. A home inside
     ``tmp_path`` makes every home-derived path look cwd-relative to any test
     asking that question.
     """
-    fake_home = tmp_path_factory.mktemp("trust-home")
+    fake_home = _private_dir(tmp_path_factory, "trust-home")
     monkeypatch.setenv("HOME", str(fake_home))
     # Windows' `Path.home()` reads USERPROFILE, not HOME (the windows-smoke
     # job, Consiliency/pmcp#388 round 8).
@@ -351,11 +369,11 @@ def isolate_cwd(
       ``node_modules`` (a storage volume root, say) put that directory on every
       un-chdir'ed test's ancestor chain and inverted npm-identity assertions.
 
-    The directory is a **sibling** of ``tmp_path``, via ``mktemp``, never a child
+    The directory is **beside** ``tmp_path`` (``_private_dir``), never a child
     such as ``tmp_path / "cwd"``: a child would make every ``package.json`` /
     ``.mcp.json`` / ``pyproject.toml`` a test writes into ``tmp_path`` an
     *ancestor* of the working directory, re-creating the very hazard this closes.
-    The fake home is a sibling for the same measured reason.
+    The fake home is outside it for the same measured reason.
 
     ``isolate_trust_store`` is requested explicitly rather than relied on by
     declaration order -- pytest does not guarantee autouse ordering, and the
@@ -372,7 +390,7 @@ def isolate_cwd(
         yield None
         return
 
-    isolated = tmp_path_factory.mktemp("cwd")
+    isolated = _private_dir(tmp_path_factory, "cwd")
     monkeypatch.chdir(isolated)
     yield isolated
 
