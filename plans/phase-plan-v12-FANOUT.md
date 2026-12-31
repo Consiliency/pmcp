@@ -7,6 +7,9 @@ roadmap_sha256: 806fb51f50a493d1422c54e8d9ded14385525fcd2d3267fa4d39ed4f624ea2b3
 
 # FANOUT: Downstream catalog reconciliation and fan-out
 
+> **Status (2026-12-26):** shipped in 2.3.0 (Consiliency/pmcp#172). Unticked
+> boxes below were never updated.
+
 ## Context
 
 **The gateway's catalog is index-backed, not proxied.** `gateway.invoke` resolves through `ClientManager.get_tool` → `self._tools` (`manager.py:2698`), populated only by `_index_tools` (`:1167`), which runs from `_index_capabilities` (`:1289`) at connect and refresh. A client told "the catalog changed" refetches *the gateway's* catalog, not the downstream server's.

@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import socket
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from importlib.metadata import version as dist_version
@@ -7097,6 +7098,37 @@ async def _m1d_lifecycle(
     from pmcp.client import modern_adapter as adapter_module
     from pmcp.client import manager as manager_module
 
+    # In the timeout cases the peer moves the clock of the event loop, and only
+    # once the client has read what was sent: a slow host cannot use up a limit.
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    read = 0
+    parse = adapter_module.parse_bounded_json
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal read
+        read += 1
+        return parse(*args, **kwargs)
+
+    async def pass_time(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        for _ in range(2):  # a timer that is due runs before the next bytes
+            await asyncio.sleep(0)
+
+    async def was_read(before: int) -> bool:
+        """False once the call has ended, or if the client stopped reading."""
+        give_up = time.monotonic() + 5
+        while read == before:
+            if not gw.manager.get_pending_requests() or time.monotonic() > give_up:
+                return False
+            await asyncio.sleep(0)
+        return True
+
+    if case in ("control_deadline", "inactivity", "unrelated_progress", "absolute"):
+        monkeypatch.setattr(adapter_module, "parse_bounded_json", counted)
+        monkeypatch.setattr(loop, "time", lambda: now)
+
     if case == "control_deadline":
         gw.manager._modern_limits = dataclasses.replace(
             AdapterLimits(), control_seconds=0.06
@@ -7105,8 +7137,11 @@ async def _m1d_lifecycle(
         async def endless(seen: Seen) -> AsyncIterator[bytes]:
             yield sse_head()
             for _ in range(100):
+                before = read
                 yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}\n\n'
-                await asyncio.sleep(0.01)
+                if not await was_read(before):
+                    return
+                await pass_time(0.01)
             yield (
                 b"data: "
                 + rpc(
@@ -7122,10 +7157,9 @@ async def _m1d_lifecycle(
 
         peer.override["server/discover"] = endless
         gw.opt_in(peer.url)
-        started = asyncio.get_running_loop().time()
+        started = now
         await not_applied(gw)
-        elapsed = asyncio.get_running_loop().time() - started
-        assert 0.04 <= elapsed < 0.7
+        assert 0.055 <= now - started < 0.075
         assert len(peer.calls("server/discover")) == 1
         assert peer.calls("tools/list") == []
         del peer.override["server/discover"]
@@ -7214,20 +7248,23 @@ async def _m1d_lifecycle(
                             "progress": i,
                         },
                     }
+                    before = read
                     yield b"data: " + json.dumps(note).encode() + b"\n\n"
-                    await asyncio.sleep(0.015)
+                    if not await was_read(before):
+                        return
+                    await pass_time(0.03)
                 yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
 
             return stream
 
         peer.override["tools/call"] = progress(True)
         if case == "absolute":
-            started = asyncio.get_running_loop().time()
+            started = now
             assert (
                 await refused(gw.manager.call_tool("peer::echo", {}, timeout_ms=50))
                 == "request_timeout"
             )
-            assert asyncio.get_running_loop().time() - started >= 0.08
+            assert 0.095 <= now - started < 0.13
         else:
             assert (await gw.manager.call_tool("peer::echo", {}, timeout_ms=50))[
                 "resultType"
@@ -7235,7 +7272,7 @@ async def _m1d_lifecycle(
 
             async def silent(seen: Seen) -> AsyncIterator[bytes]:
                 yield sse_head()
-                await asyncio.sleep(0.15)
+                await pass_time(0.06)
                 yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
 
             peer.override["tools/call"] = (

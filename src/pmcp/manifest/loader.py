@@ -10,10 +10,11 @@ import pickle
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from types import MappingProxyType
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 import yaml
 
@@ -29,13 +30,17 @@ from pmcp.auth_check import (
 from pmcp.home_identity import home_is_unknown, optional_home_path, spelled_home
 
 from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
+from pmcp.package_keys import storage_name
 from pmcp.parsing import load_yaml, safe_yaml_loader
 from pmcp.project_consent import log_refusal, read_and_gate
+from pmcp.secret_refs import is_reference_shaped
 from pmcp.validation import (
     NPM_FILE_TYPE_RE,
     is_valid_package_version,
+    normalized_executable_name,
     parse_package_spec,
 )
+from pmcp.types import RISK_KINDS, ServerRisk
 
 logger = quiet_during_attribution(__name__)
 
@@ -135,29 +140,46 @@ def shipped_env_var(name: object, env_var: object) -> str | None:
     if not isinstance(name, str) or not isinstance(env_var, str):
         return None
     entry = _shipped_manifest_entries().get(name) or {}
-    return env_var if entry.get("env_var") == env_var else None
+    declared = entry.get("secret_key" if _is_generic(entry) else "env_var")
+    known = {declared, *(entry.get("further_vars") or {})}
+    return env_var if env_var in known else None
+
+
+def _is_generic(entry: Mapping[str, Any]) -> bool:
+    """Does this raw manifest entry mark its ``env_var`` as generic?"""
+    return entry.get("env_var_generic") is True
+
+
+#: Names pmcp shipped an entry for and has removed. They are pmcp's own words,
+#: so a log line may show them, as it shows a shipped name.
+REMOVED_ENTRY_NAMES = frozenset({"okta", "wordpress"})
 
 
 def _server_label(name: object) -> str:
     """How a version-pin log line names a server (Consiliency/pmcp#294 piece 1).
 
-    A name pmcp's SHIPPED manifest defines is shown; any other name is an
+    A name pmcp's SHIPPED manifest defines, or once did, is shown; any other is an
     overlay's own key, which could be anything an operator pasted (a token),
     so it is never shown. No grammar decides this: only the shipped list does.
     """
-    if isinstance(name, str) and name in _shipped_manifest_entries():
+    if isinstance(name, str) and (
+        name in _shipped_manifest_entries() or name in REMOVED_ENTRY_NAMES
+    ):
         return f"server '{name}'"
     return "an overlay server (name not shown)"
 
 
 def _shipped_declared_keys(name: str) -> frozenset[str]:
     """The env keys pmcp's SHIPPED manifest declares for *name*: its
-    ``env_var`` and its ``api_key_optional_when`` relaxers. An overlay's
-    declarations exempt nothing."""
+    ``env_var``, the ``secret_key`` an entry may set instead of a generic one,
+    its ``further_vars`` and its ``api_key_optional_when`` relaxers. An
+    overlay's declarations exempt nothing."""
     entry = _shipped_manifest_entries().get(name) or {}
-    keys: set[str] = set()
+    keys: set[str] = set(entry.get("further_vars") or {})
     if isinstance(entry.get("env_var"), str):
         keys.add(entry["env_var"])
+    if _is_generic(entry) and isinstance(entry.get("secret_key"), str):
+        keys.add(entry["secret_key"])
     relaxers = entry.get("api_key_optional_when") or []
     if isinstance(relaxers, list):
         keys.update(k for k in relaxers if isinstance(k, str))
@@ -279,6 +301,12 @@ class ServerConfig:
     # for servers whose runtime env_var is a generic name like API_TOKEN, so two
     # servers sharing that runtime name do not collide in the flat secret store.
     secret_key: str | None = None
+    # ``env_var`` is a name that servers of other vendors use too (ACCESS_TOKEN).
+    # Whatever is stored or exported under it may be another service's key, so
+    # only ``secret_key`` is looked up, asked for and named, and the child does
+    # not inherit ``env_var``. Needs both names. Without the marking, ``env_var``
+    # stays a fallback for keys stored before ``secret_key`` was added.
+    env_var_generic: bool = False
     env_instructions: str | None = None
     # Non-secret environment variables passed to the server process alongside its
     # credential — typically a base URL selecting a self-hosted deployment (e.g.
@@ -310,6 +338,14 @@ class ServerConfig:
     status: str | None = None
     source: str | None = None
     replacement: str | None = None
+    # What this server can do (send, spend, delete, computer). Set by the
+    # manifest build from pmcp's SHIPPED file only; a ``risk`` in an overlay is
+    # ignored. ``None``: no shipped entry, so nobody decided.
+    risk: ServerRisk | None = None
+    # Further variables that pmcp looks up and passes to this server only, and
+    # whether it cannot start without them. Set by the manifest build from
+    # pmcp's SHIPPED file only, as ``risk`` is.
+    further_vars: dict[str, bool] = field(default_factory=dict)
     # The exact client version this entry runs (Consiliency/pmcp#294). Set by
     # `version:` on an entry or by an overlay's `server_version:` patch, and
     # materialised by `load_manifest` into the npx package slot of `args` and
@@ -333,6 +369,24 @@ class ServerConfig:
     # declaration in an overlay is refused (``auth_check_refused``).
     auth_check: AuthCheck | None = None
     auth_check_refused: str | None = None
+    # Every variable a server that an agent registered (``entry_origin``
+    # "discovered") asks a key for; ``env_var`` is the first. Each value is the
+    # one stored for ``package`` (:func:`found_server_keys`).
+    package_env_vars: list[str] = field(default_factory=list)
+
+
+def found_server_keys(server: Any) -> dict[str, str] | None:
+    """The variables a server that an agent registered asks a key for, each with
+    the name its value is stored under for the server's npm package.
+
+    ``None`` for any other server. THE answer to "is this a found server, and
+    whose keys does it get": such a server gets no value stored or exported
+    under the plain name.
+    """
+    if getattr(server, "entry_origin", None) != "discovered":
+        return None
+    names = server.package_env_vars or ([server.env_var] if server.env_var else [])
+    return {name: storage_name(server.package or "", name) for name in names}
 
 
 def credential_storage_key(server: Any) -> str | None:
@@ -353,10 +407,18 @@ def credential_lookup_keys(server: Any) -> list[str]:
 
     The namespaced storage key comes first, followed by the runtime ``env_var``
     as a backward-compatible fallback so installs that stored the credential
-    under the legacy (un-namespaced) key keep working after an upgrade.
+    under the legacy (un-namespaced) key keep working after an upgrade. An
+    ``env_var`` marked generic is no such key: it may be another service's.
+    For a server that an agent registered: the stored name of every key it asks
+    for (:func:`found_server_keys`), each for a variable of its own.
     """
     if server is None:
         return []
+    found = found_server_keys(server)
+    if found is not None:
+        return list(found.values())
+    if generic_env_var(server):
+        return [server.secret_key]
     keys: list[str] = []
     for key in (
         getattr(server, "secret_key", None),
@@ -367,12 +429,288 @@ def credential_lookup_keys(server: Any) -> list[str]:
     return keys
 
 
-_PLACEHOLDER_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
+def generic_env_var(server: Any) -> str | None:
+    """*server*'s ``env_var`` if its entry marks that name as generic."""
+    if getattr(server, "env_var_generic", False) is not True:
+        return None
+    return getattr(server, "env_var", None)
 
 
-def is_usable_credential_value(value: Any) -> bool:
-    """True when *value* is a real, expanded value — not empty and not an
-    unexpanded ``${VAR}``/``$VAR`` placeholder token.
+_Value = TypeVar("_Value", bound=str)
+
+
+class Marking(NamedTuple):
+    """One marked key: the generic variable the program reads, the specific name
+    pmcp stores it by, and the command line the marking was written for."""
+
+    generic: str
+    specific: str
+    command: str
+    args: list[str]
+
+
+def shipped_marking(server: Any) -> Marking | None:
+    """The marking of pmcp's own entry of *server*'s name, if that has one."""
+    shipped = _shipped_manifest_entries().get(getattr(server, "name", "")) or {}
+    if not _is_generic(shipped):
+        return None
+    return Marking(
+        shipped["env_var"],
+        shipped["secret_key"],
+        shipped["command"],
+        list(shipped["args"]),
+    )
+
+
+def markings(server: Any) -> list[Marking]:
+    """Every marking that holds for *server*: that of its entry as it stands,
+    then that of pmcp's own entry of the same name.
+
+    THE answer to "which names are protected for this server". An overlay may
+    replace the entry with one that is written without the marking, and what
+    protects the operator's account must not go with it.
+    :func:`generic_env_var` answers something else: which variable pmcp passes
+    the looked-up key as, which only the entry as it stands can say.
+    """
+    found: list[Marking] = []
+    generic = generic_env_var(server)
+    if generic:
+        found.append(
+            Marking(generic, server.secret_key, server.command, list(server.args))
+        )
+    own = shipped_marking(server)
+    if own is not None and own not in found:
+        found.append(own)
+    return found
+
+
+def credential_name(server: Any) -> str | None:
+    """The one variable to show for *server*'s credential in any message.
+
+    ``env_var``, as always, or ``secret_key`` where ``env_var`` is generic: a
+    key stored under a generic name would reach the next server that reads it.
+    """
+    if generic_env_var(server):
+        return cast(str, server.secret_key)
+    return getattr(server, "env_var", None)
+
+
+def key_argument(server: Any, args: Iterable[Any]) -> str | None:
+    """The variable of *server*'s key if one of ``args`` is ``${NAME}`` of it: a
+    server that takes its key on the command line, such as ``postgres``."""
+    name = getattr(server, "env_var", None)
+    return name if name and f"${{{name}}}" in args else None
+
+
+def reads_references(line: Iterable[str]) -> bool:
+    """Does this command line run the 1Password CLI, which resolves ``op://``
+    text in the variables of the program it starts (``op run``)?"""
+    words = (word for part in line if isinstance(part, str) for word in part.split())
+    return any(normalized_executable_name(word) == "op" for word in words)
+
+
+def usable_key_env(
+    server: Any,
+    env: Mapping[str, str],
+    *,
+    resolves: bool,
+    fill_generic: bool = True,
+) -> dict[str, str]:
+    """``env`` with only the keys that count for a server with a generic
+    variable: THE rule for every source, the child and every gate.
+
+    An empty value, a placeholder, or ``op://`` text that nothing will resolve
+    (``resolves``) is no key, and is left out: so the next source is asked. A
+    usable value under the specific name is also set under the generic one,
+    which the server reads, unless that has its own. For any other server
+    ``env`` is returned as it is.
+    """
+    found = dict(env)
+    generic = generic_env_var(server)
+    if not generic:
+        return found
+    for name in (generic, server.secret_key):
+        value = found.get(name)
+        if not is_usable_config_value(value) or (
+            is_reference_shaped(value) and not resolves
+        ):
+            found.pop(name, None)
+    if fill_generic and generic not in found and server.secret_key in found:
+        found[generic] = found[server.secret_key]
+    return found
+
+
+def with_usable_key(
+    server: Any, *, resolves: bool | None = None, fill_generic: bool = True
+) -> Any:
+    """``server`` with :func:`usable_key_env` applied to what its overlays set.
+    For any other server, only text for its key that is none is left out.
+
+    ``resolves``: by default what holds when no config file has the server.
+    """
+    generic = generic_env_var(server)
+    if not generic:
+        own = getattr(server, "env_var", None)
+        env = getattr(server, "extra_env", None) or {}
+        if own not in env or is_usable_config_value(env[own]):
+            return server
+        return replace(server, extra_env={k: v for k, v in env.items() if k != own})
+    if resolves is None:
+        resolves = (
+            server.resolve_secret_refs and server.entry_origin in OPERATOR_OVERLAYS
+        ) or reads_references([server.command, *server.args])
+    env = usable_key_env(
+        server, server.extra_env, resolves=resolves, fill_generic=fill_generic
+    )
+    sources = dict(server.extra_env_sources)
+    if generic in env and env[generic] != server.extra_env.get(generic):
+        sources[generic] = sources.get(server.secret_key, "unknown")
+    return replace(server, extra_env=env, extra_env_sources=sources)
+
+
+def own_overlay_key(server: Any) -> str | None:
+    """The key the operator's own overlay gives a server with a generic variable.
+
+    It wins over the store, as a key in the ``env`` of an MCP config entry does,
+    and counts as the server's key at every gate. A project's overlay cannot
+    give one (:func:`_overlay_env`), and a hosted server does not use one.
+    """
+    generic = generic_env_var(server)
+    if not generic or getattr(server, "url", None):
+        return None
+    return with_usable_key(server).extra_env.get(generic)
+
+
+def operator_key(
+    server: Any, *, resolves: bool | None = None
+) -> tuple[Marking, dict[str, str]] | None:
+    """The key the operator's overlay gives *server*, under the names it is
+    written with, by any of the server's :func:`markings`: also in an entry
+    without one. ``resolves``: as for :func:`with_usable_key`."""
+    for marking in markings(server):
+        marked = replace(
+            server,
+            env_var=marking.generic,
+            secret_key=marking.specific,
+            env_var_generic=True,
+        )
+        env = with_usable_key(marked, resolves=resolves, fill_generic=False).extra_env
+        names = (marking.generic, marking.specific)
+        found = {name: env[name] for name in names if name in env}
+        if found and not getattr(server, "url", None):
+            return marking, found
+    return None
+
+
+def child_credential_names(server: Any) -> list[str]:
+    """Every variable that may hold *server*'s credential in its child."""
+    names = credential_lookup_keys(server)
+    generic = generic_env_var(server)
+    return [*names, generic] if generic else names
+
+
+def named_variables(server: Any) -> set[str]:
+    """Every variable that *server*'s entry names as its own: its key, its
+    ``further_vars``, and those that only the instructions for the user name, such
+    as ``AZURE_CLIENT_SECRET``: pmcp does not look these up, but they may be
+    exported."""
+    text = server.env_instructions or ""
+    named = re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text)
+    return {*child_credential_names(server), *server.further_vars, *named}
+
+
+def _runs_package_of(line: list[str], command: str, args: list[str]) -> bool:
+    """Does the command line ``line`` run the package ``command args`` runs?
+
+    By its name, wherever that stands: ``npx``, ``cmd /c npx``, ``bunx`` or a
+    path to a copy all count. It decides who may see a generic variable, so
+    the answer is also yes where pmcp cannot name the package.
+    """
+    from pmcp.provision_gate import npx_package_name
+
+    package = npx_package_name(args) if command == "npx" else None
+    if package is None or line == [command, *args]:
+        return True
+    name = package.rsplit("/", 1)[-1]
+    return any(name in part for part in line)
+
+
+def withheld_env_vars(
+    server: Any,
+    command: str,
+    args: Iterable[Any],
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """The variables a child with this command line must not inherit.
+
+    A generic variable in pmcp's own environment may be any service's key, and
+    this server would send it to its vendor. The shipped entry's marking counts
+    too, for an overlay entry that runs the same package under other names.
+    Any other name of the server's key is withheld if what pmcp's environment, or
+    ``env`` (the entry's, as its file has it), has for it is no key.
+    """
+    line = [command, *(arg for arg in args if isinstance(arg, str))]
+    given = env or {}
+    unfilled = [
+        name
+        for name in credential_lookup_keys(server)
+        if (name in given and not is_usable_config_value(given[name]))
+        or (
+            name in os.environ
+            and not is_usable_credential_value(os.environ[name], name)
+        )
+    ]
+    own = shipped_marking(server)
+    if own is not None and server.entry_origin == "project_overlay":
+        # What the project runs is its own command line only. Whether an entry in
+        # the operator's config runs the catalog's program is for pmcp's to say.
+        theirs = [server.command, *server.args]
+        if line[: len(theirs)] == theirs or _runs_package_of(
+            line, own.command, own.args
+        ):
+            return (own.generic, *unfilled)
+        return tuple(unfilled)
+    generic = [
+        marking.generic
+        for marking in markings(server)
+        if _runs_package_of(line, marking.command, marking.args)
+    ]
+    return tuple(dict.fromkeys([*generic, *unfilled]))
+
+
+#: ``extra_env_sources`` kinds of the operator's own overlays.
+OPERATOR_OVERLAYS = frozenset({"operator_overlay", "env_overlay"})
+
+_PLACEHOLDER_RE = re.compile(r"^\$(\{?)([A-Za-z_][A-Za-z0-9_]*)\}?$")
+
+
+def _names_of_the_key(name: str) -> set[str]:
+    """``name``, and what a shipped entry that has it also calls that key
+    (``API_TOKEN``, ``BRIGHTDATA_API_TOKEN``)."""
+    names = {name}
+    for entry in _shipped_manifest_entries().values():
+        own = [entry.get("env_var"), entry.get("secret_key")]
+        if name in own:
+            names.update(key for key in own if key)
+    return names
+
+
+def is_usable_config_value(value: Any) -> bool:
+    """:func:`is_usable_credential_value` for text in an entry's ``env`` or an
+    overlay: any whole ``$NAME`` is a placeholder there, for people write one."""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and _PLACEHOLDER_RE.match(value.strip()) is None
+    )
+
+
+def is_usable_credential_value(value: Any, name: str) -> bool:
+    """True when *value*, exported or stored as *name*, is a real, expanded value:
+    not blank and not an unexpanded placeholder.
+
+    ``${ANY_NAME}`` is one. ``$NAME`` is one only for *name* itself, or another
+    name of the same key: any other (``$ecretToken1``) may be a real key.
 
     Local stdio env is passed to child processes verbatim, with no shell
     expansion (see config/loader.py's env-merge comments), so a literal
@@ -388,9 +726,11 @@ def is_usable_credential_value(value: Any) -> bool:
     stripped = value.strip()
     if not stripped:
         return False
-    if _PLACEHOLDER_RE.match(stripped):
-        return False
-    return True
+    placeholder = _PLACEHOLDER_RE.match(stripped)
+    if placeholder is None:
+        return True
+    brace, inner = placeholder.groups()
+    return not brace and inner not in _names_of_the_key(name)
 
 
 @dataclass(frozen=True)
@@ -454,6 +794,13 @@ def credential_requirement(
 
     own_env_var = getattr(server, "env_var", None)
     own_secret_key = getattr(server, "secret_key", None)
+    own_key = own_overlay_key(server)
+    if own_key is not None and (
+        child_env is None or child_env.get(own_env_var or "") == own_key
+    ):
+        # The child gets this key whatever the store holds: none is missing.
+        return CredentialRequirement(required=False, declared=True, relaxed_by=None)
+
     optional_when = getattr(server, "api_key_optional_when", None) or []
 
     if child_env is not None:
@@ -468,7 +815,7 @@ def credential_requirement(
             # that parse step.
             continue
         value = source.get(candidate) if hasattr(source, "get") else None
-        if is_usable_credential_value(value):
+        if is_usable_config_value(value):
             return CredentialRequirement(
                 required=False, declared=True, relaxed_by=candidate
             )
@@ -603,7 +950,6 @@ _CATEGORY_MAP: dict[str, list[str]] = {
         "airtable",
         "contentful",
         "webflow",
-        "wordpress",
         "obsidian",
     ],
     "communication": ["twilio", "mailgun", "line"],
@@ -662,15 +1008,16 @@ class Manifest:
         """Get CLI alternative by name."""
         return self.cli_alternatives.get(name)
 
-    def get_category_summary(self) -> str:
-        """Return compact category summary of provisionable servers."""
-        total = len(self.servers)
-        if not total:
+    def get_category_summary(self, off: Collection[str] = ()) -> str:
+        """Return compact category summary of provisionable servers, without
+        those that are ``off`` until the user allows them."""
+        servers = [name for name in self.servers if name not in off]
+        if not servers:
             return ""
 
         parts = []
         for cat_name, server_names in _CATEGORY_MAP.items():
-            matched = [n for n in server_names if n in self.servers]
+            matched = [n for n in server_names if n in servers]
             if not matched:
                 continue
             if len(matched) <= 2:
@@ -681,7 +1028,12 @@ class Manifest:
 
         if not parts:
             return ""
-        return f"Provisionable ({total} servers): {'; '.join(parts)}"
+        more = len(self.servers) - len(servers)
+        kinds = [cat for cat, names in _CATEGORY_MAP.items() if set(names) & set(off)]
+        asked = f". {more} more are off until the user allows them" if more else ""
+        if more and kinds:
+            asked += f", for example for {', '.join(kinds)}"
+        return f"Provisionable ({len(servers)} servers): {'; '.join(parts)}{asked}"
 
     def get_servers_in_category(
         self, query: str
@@ -872,6 +1224,7 @@ _SERVER_SCHEMA_KEYS = frozenset(
         "requires_api_key",
         "env_var",
         "secret_key",
+        "env_var_generic",
         "env_instructions",
         "extra_env",
         "api_key_optional_when",
@@ -1316,6 +1669,169 @@ def _parse_api_key_optional_when(
     return parsed
 
 
+def _parse_env_var_generic(
+    marked: Any, env_var: Any, secret_key: Any, url: Any
+) -> bool:
+    """Parse ``env_var_generic``; a wrong marking refuses the entry.
+
+    Never read as "not marked": that would bring the fallback to the generic
+    name back. The marking says how a local child gets its key, so it means
+    nothing for a hosted server, whose ``headers`` name the variable they use.
+    """
+    if not isinstance(marked, bool):
+        raise _EntryRejected("'env_var_generic' bool_type")
+    if not marked:
+        return False
+    for name in (env_var, secret_key):
+        if not isinstance(name, str) or not name.strip():
+            raise _EntryRejected(
+                "'env_var_generic', 'env_var', 'secret_key' both_names_required"
+            )
+    if env_var == secret_key:
+        raise _EntryRejected("'env_var_generic', 'secret_key' same_as_env_var")
+    if url:
+        raise _EntryRejected("'env_var_generic', 'url' local_server_only")
+    return True
+
+
+def _keep_generic_marking(
+    entry: ServerConfig,
+    shipped: ServerConfig,
+    old: ServerConfig | None,
+    origin: str,
+    overlay: str,
+) -> ServerConfig:
+    """An overlay's ``entry`` with the marking of pmcp's own entry it replaces.
+
+    An overlay replaces the whole entry, so one written without the marking,
+    or with ``false``, would have the server look up the generic name again.
+
+    A project's overlay chooses neither the variable nor the stored name: its
+    entry gets pmcp's, or the stored name the operator's own overlay gave the
+    entry ``old`` it replaces. So does a hosted one, whose names would count for
+    the operator's own config entry; its headers name what they send.
+    """
+    if not shipped.env_var_generic:
+        return entry
+    if origin in OPERATOR_OVERLAYS:
+        if entry.env_var != shipped.env_var or entry.url:
+            return entry
+        own = entry.secret_key if entry.secret_key != entry.env_var else None
+        return replace(
+            entry, env_var_generic=True, secret_key=own or shipped.secret_key
+        )
+    specific = shipped.secret_key
+    if old is not None and generic_env_var(old) == shipped.env_var:
+        specific = old.secret_key
+    if entry.env_var not in (None, shipped.env_var) or (
+        entry.secret_key not in (None, shipped.env_var, specific)
+    ):
+        logger.warning(
+            f"{overlay} names another variable for the key of "
+            f"{_server_label(entry.name)}: ignored. A project's overlay cannot "
+            "choose the key, and the program gets it only under the name that the "
+            "catalog's program reads. An entry for something else needs a name of its own"
+        )
+    return replace(
+        entry,
+        env_var=shipped.env_var,
+        secret_key=specific,
+        env_var_generic=True,
+    )
+
+
+def with_declared_names(server: Any, env: Mapping[str, str]) -> dict[str, str]:
+    """``env``, which the operator wrote for *server*, with the names of its key
+    as they are declared (:func:`markings`).
+
+    Only Windows takes ``Access_Token`` and ``ACCESS_TOKEN`` for one variable;
+    elsewhere, and for a server without a marking, nothing changes. The declared
+    spelling wins if both are there.
+    """
+    if os.name != "nt":
+        return dict(env)
+    declared = {n.upper(): n for m in markings(server) for n in (m.generic, m.specific)}
+    found = {declared.get(name.upper(), name): value for name, value in env.items()}
+    return {**found, **{n: env[n] for n in declared.values() if n in env}}
+
+
+def _overlay_env(
+    server: ServerConfig, env: dict[str, str], origin: str, overlay: str
+) -> dict[str, str]:
+    """``env`` of one overlay for ``server``, without a key from a project's.
+
+    These servers act on the operator's live account, so a project's overlay
+    does not choose the key, in whatever spelling (:func:`markings`). The
+    project's own env files (``.env``, ``.env.pmcp``) are another matter:
+    ``pmcp secrets set --scope project`` writes there, and the lookup reads them
+    last, when the operator has set no key.
+    """
+    if origin in OPERATOR_OVERLAYS:
+        return with_declared_names(server, env)
+    protected = {n.upper() for m in markings(server) for n in (m.generic, m.specific)}
+    kept = {name: value for name, value in env.items() if name.upper() not in protected}
+    if len(kept) < len(env):
+        logger.warning(
+            f"{overlay} sets the key of {_server_label(server.name)}: ignored. "
+            "A project's overlay cannot. Set it in your store, your MCP config or "
+            "your own overlay, or for this project alone with "
+            "`pmcp secrets set --scope project`"
+        )
+    return kept
+
+
+def _patched_key_env(
+    server: ServerConfig, patch: dict[str, str], origin: str, overlay: str
+) -> dict[str, str]:
+    """A ``server_env`` ``patch``, of which no key that counts for nothing takes
+    the place of one that counts."""
+    patch = _overlay_env(server, patch, origin, overlay)
+    generic = generic_env_var(server)
+    if not generic:
+        return patch
+    has = with_usable_key(server, fill_generic=False).extra_env
+    after = with_usable_key(
+        replace(server, extra_env={**server.extra_env, **patch}), fill_generic=False
+    ).extra_env
+    lost = {n for n in (generic, server.secret_key) if n in has and n not in after}
+    return {name: value for name, value in patch.items() if name not in lost}
+
+
+def _replaced_with_key(
+    old: ServerConfig | None, new: ServerConfig, origin: str, overlay: str
+) -> ServerConfig:
+    """An overlay's entry ``new`` in the place of ``old``: one of a project with
+    the key that the operator's own overlay gave ``old``.
+
+    An overlay replaces a whole entry, and without this the stored key would
+    silently take the place of the operator's. A later overlay of the operator
+    says itself which key it uses.
+    """
+    env = _overlay_env(new, new.extra_env, origin, overlay)
+    entry = _with_origin(replace(new, extra_env=env), origin)
+    # A reference comes along, whoever may resolve it: the operator's own config
+    # entry may.
+    own = operator_key(old, resolves=True) if old is not None else None
+    if old is None or own is None or origin in OPERATOR_OVERLAYS:
+        return entry
+    marking, keys = own
+    generic = generic_env_var(entry)
+    if generic == marking.generic:
+        env, sources = dict(entry.extra_env), dict(entry.extra_env_sources)
+        for written, key in keys.items():
+            name = generic if written == generic else entry.secret_key or generic
+            env[name] = key
+            sources[name] = old.extra_env_sources.get(written, "unknown")
+        entry = replace(entry, extra_env=env, extra_env_sources=sources)
+    if operator_key(old) is not None and operator_key(entry) is None:
+        logger.warning(
+            f"{overlay} replaces {_server_label(new.name)} with an entry that "
+            "cannot use the key your own overlay sets: it gets the stored key, if "
+            "there is one"
+        )
+    return entry
+
+
 def _parse_version_pin(name: str, raw: Any, field_label: str) -> str | None:
     """Parse a client version pin, fail-soft and fail-closed.
 
@@ -1452,18 +1968,33 @@ def _pin_npx_args(args: list[str], version: str) -> tuple[list[str], str] | None
     registry package ``myalias`` (codex P1), and
     ``firecrawl-mcp@corp-mcp.TGZ`` -> ``firecrawl-mcp@3.25.5`` would turn a
     local tarball into a public-registry fetch (round-2 B1).
+
+    With ``-p``/``--package`` the slot is that option's value, if it is the only
+    one and nothing after it may run another package.
     """
     # Local import: provision_gate is a consumer of this module's ServerConfig.
-    from pmcp.provision_gate import _NPX_LEADING_FLAGS
+    from pmcp.provision_gate import (
+        _NPX_LEADING_FLAGS,
+        _NPX_PACKAGE_OPTIONS,
+        npx_only_package,
+    )
 
     for index, arg in enumerate(args):
         if arg in _NPX_LEADING_FLAGS:
             continue
-        plain = split_plain_registry_spec(arg)
+        option, joined, spec = arg.partition("=")
+        if option not in _NPX_PACKAGE_OPTIONS:
+            option, joined, spec = "", "", arg
+        elif not npx_only_package(args):
+            return None
+        elif not joined:
+            option, index, spec = "", index + 1, args[index + 1]
+        plain = split_plain_registry_spec(spec)
         if plain is None:
             return None
         name, _selector = plain
-        return [*args[:index], f"{name}@{version}", *args[index + 1 :]], name
+        pinned = f"{option}{joined}{name}@{version}"
+        return [*args[:index], pinned, *args[index + 1 :]], name
     return None
 
 
@@ -1624,6 +2155,9 @@ def _parse_server_config(name: str, data: dict[str, Any]) -> ServerConfig:
         requires_api_key=data.get("requires_api_key", False),
         env_var=env_var,
         secret_key=secret_key,
+        env_var_generic=_parse_env_var_generic(
+            data.get("env_var_generic", False), env_var, secret_key, data.get("url")
+        ),
         env_instructions=data.get("env_instructions"),
         extra_env=extra_env,
         api_key_optional_when=api_key_optional_when,
@@ -1844,6 +2378,9 @@ def _parse_overlay_document(
                     f"{AUTH_CHECK_NOT_ALLOWED_HERE}"
                 )
                 server = replace(server, auth_check_refused=AUTH_CHECK_NOT_ALLOWED_HERE)
+            for only_shipped in ("risk", "further_vars"):
+                if only_shipped in server_data:
+                    _warn_ignored(only_shipped, name, f"an overlay entry in {path}")
             servers[name] = server
     elif raw_servers:
         logger.warning(f"Skipping 'servers' in overlay {path}: not a mapping")
@@ -2154,6 +2691,18 @@ def load_manifest(
         return manifest
 
 
+def shipped_servers() -> Mapping[str, ServerConfig]:
+    """The entries of pmcp's own catalog, without any overlay."""
+    return _shipped_servers(_SHIPPED_MANIFEST_PATH)
+
+
+@functools.lru_cache(maxsize=1)
+def _shipped_servers(path: Path) -> Mapping[str, ServerConfig]:
+    """Read once: the file comes with the package."""
+    manifest = _build_manifest(path, path.read_bytes(), [], trusted=True)[0]
+    return MappingProxyType(manifest.servers)
+
+
 #: Overlay label -> source kind (Consiliency/pmcp#487 plan 3.2.2). The env
 #: overlay is only ever applied when the operator exported
 #: ``$PMCP_MANIFEST_PATH`` (``_overlay_manifest_paths``).
@@ -2196,6 +2745,89 @@ def _with_auth_check(entry: ServerConfig, data: Any) -> ServerConfig:
     return replace(entry, auth_check=check)
 
 
+def _warn_ignored(
+    field_name: Literal["risk", "further_vars"], name: object, where: str
+) -> None:
+    """The declaration is not shown: an overlay's values are free text."""
+    says = {
+        "risk": "what a server can do",
+        "further_vars": "which further variables a server gets",
+    }
+    logger.warning(
+        f"Ignored the '{field_name}' of {_server_label(name)} in {where}: only "
+        f"pmcp's own catalog says {says[field_name]}"
+    )
+
+
+def _parse_risk(name: object, raw: Any) -> ServerRisk:
+    """The ``risk`` of one shipped entry.
+
+    A form pmcp does not know is an error, not "no risk": the file ships with
+    pmcp, so only a mistake in it can get here, and a test reads it first.
+    """
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"can", "why"}
+        or not isinstance(raw["can"], list)
+        or any(kind not in RISK_KINDS for kind in raw["can"])
+        or not isinstance(raw["why"], str)
+    ):
+        raise ValueError(
+            f"The 'risk' of {_server_label(name)} in pmcp's own catalog must have "
+            f"'can', a list of {', '.join(RISK_KINDS)}, and 'why', a text, and nothing else"
+        )
+    return ServerRisk(can=raw["can"], why=raw["why"])
+
+
+def _with_risk(entry: ServerConfig, data: dict[str, Any]) -> ServerConfig:
+    """``entry`` with the ``risk`` its base-manifest ``data`` declares.
+
+    Honoured for pmcp's own shipped file only.
+    """
+    if "risk" not in data:
+        return entry
+    if entry.entry_origin != "shipped_manifest":
+        _warn_ignored("risk", entry.name, "a manifest that is not pmcp's own")
+        return entry
+    return replace(entry, risk=_parse_risk(entry.name, data["risk"]))
+
+
+def _with_further_vars(entry: ServerConfig, data: dict[str, Any]) -> ServerConfig:
+    """``entry`` with the ``further_vars`` its base-manifest ``data`` declares.
+
+    Honoured for pmcp's own shipped file only, where a mistake is an error.
+    """
+    if "further_vars" not in data:
+        return entry
+    if entry.entry_origin != "shipped_manifest":
+        _warn_ignored("further_vars", entry.name, "a manifest that is not pmcp's own")
+        return entry
+    raw = data["further_vars"]
+    if (
+        entry.url
+        or not isinstance(raw, dict)
+        or not all(isinstance(name, str) for name in raw)
+        or any(need not in ("required", "optional") for need in raw.values())
+    ):
+        raise ValueError(
+            f"The 'further_vars' of {_server_label(entry.name)} in pmcp's own catalog "
+            "must map variable names of a local server to 'required' or 'optional'"
+        )
+    needs = {name: need == "required" for name, need in raw.items()}
+    return replace(entry, further_vars=needs)
+
+
+def _warn_patch_without_effect(overlay: _OverlaySource, name: str) -> None:
+    """The variables are not named: an overlay's keys are free text."""
+    logger.warning(
+        f"Manifest overlay ({overlay.label}) from {overlay.path} has a 'server_env' "
+        f"patch for {_server_label(name)}, which is a hosted server: pmcp runs no "
+        "program for it, so the patch reaches only a server of that name that has a "
+        "command in your MCP config. For a local server, you can also define it under "
+        "'servers' with its full command and args"
+    )
+
+
 def _build_manifest(
     manifest_path: Path,
     base: bytes,
@@ -2221,17 +2853,18 @@ def _build_manifest(
     servers: dict[str, ServerConfig] = {}
     base_origin = "shipped_manifest" if trusted else "unknown"
     for name, server_data in data.get("servers", {}).items():
-        servers[name] = _with_auth_check(
-            _with_origin(_parse_server_config(name, server_data), base_origin),
-            server_data,
-        )
+        entry = _with_origin(_parse_server_config(name, server_data), base_origin)
+        entry = _with_risk(_with_auth_check(entry, server_data), server_data)
+        servers[name] = _with_further_vars(entry, server_data)
 
     # Weights come from the base alone, before any overlay
     # (Consiliency/pmcp#342): an overlay may add or replace servers, but it
     # never changes how much another server's keyword counts.
+    shipped = dict(servers)
     base_weights = keyword_weights(servers.values())
     base_categories = category_keyword_index(servers)
     overlay_cli_names: set[str] = set()
+    env_patched: dict[str, _OverlaySource] = {}
 
     # Merge private/custom overlays over the shipped manifest (default path only).
     if apply_overlays:
@@ -2283,12 +2916,15 @@ def _build_manifest(
                         f"existing {_server_label(name)}"
                     )
             origin = _OVERLAY_ORIGINS.get(label, "unknown")
-            servers.update(
-                {
-                    name: _with_origin(entry, origin)
-                    for name, entry in overlay_servers.items()
-                }
-            )
+            overlay_label = f"Manifest overlay ({label}) from {overlay_path}"
+            for name, entry in overlay_servers.items():
+                if name in shipped:
+                    entry = _keep_generic_marking(
+                        entry, shipped[name], servers.get(name), origin, overlay_label
+                    )
+                servers[name] = _replaced_with_key(
+                    servers.get(name), entry, origin, overlay_label
+                )
             cli_alternatives.update(overlay_clis)
             overlay_cli_names.update(overlay_clis)
 
@@ -2304,6 +2940,8 @@ def _build_manifest(
                         f"({_server_label(name)}): skipped"
                     )
                     continue
+                env_patched[name] = source
+                patch = _patched_key_env(existing, patch, origin, overlay_label)
                 servers[name] = replace(
                     existing,
                     extra_env={**existing.extra_env, **patch},
@@ -2325,6 +2963,11 @@ def _build_manifest(
                     )
                     continue
                 servers[name] = replace(existing, version=version)
+
+    # Judged after all overlays: a later one may give the server a command.
+    for patched in env_patched:
+        if servers[patched].url and not servers[patched].command:
+            _warn_patch_without_effect(env_patched[patched], patched)
 
     # Materialise every pin once, after all overlays: a later source's
     # whole-entry replace or server_version patch must be what gets written

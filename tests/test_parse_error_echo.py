@@ -124,8 +124,8 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     "env_store.py::store_entries": ("dotenv", "dotenv_values"),
     "env_store.py::names_interpolated_by": ("dotenv", "parse_variables"),
     "env_store.py::replace_store_values": ("dotenv", "parse_stream"),
-    # Names only, for migrate-op; `find_dotenv` locates the file.
-    "env_store.py::home_dotenv_names": ("dotenv", "dotenv_values, find_dotenv"),
+    # Never echoed: names for migrate-op, values to compare; `find_dotenv` locates it.
+    "env_store.py::_home_dotenv_pairs": ("dotenv", "dotenv_values, find_dotenv"),
     # `find_dotenv` locates the file; it reads none of it.
     "cli.py::load_startup_env": ("dotenv", "find_dotenv"),
     "manifest/version_checker.py::get_npm_version": ("response-decode", "aiohttp"),
@@ -1145,7 +1145,7 @@ def test_a_policy_refusal_still_names_the_file_and_the_refusal(
 def test_a_versioned_package_pattern_is_refused_without_its_value(
     tmp_path: Path,
 ) -> None:
-    """A policy's `pkg@1.2.3` package pattern is refused by its list and a
+    """A policy's `pkg@1.2.3` package pattern is refused by its place and a
     fixed reason, never with the operator's entry (rev 20: the validator
     raised `ValueError(f"package pattern {entry!r} names a version")`)."""
     from pmcp.argument_errors import exception_text
@@ -1159,8 +1159,9 @@ def test_a_versioned_package_pattern_is_refused_without_its_value(
     text = exception_text(raised.value)
     assert text == (
         f"Failed to load explicit policy {path}: 1 validation error for "
-        "GatewayPolicy: $.packages.denylist: a package pattern names a version; "
-        "package patterns match the package name only"
+        "GatewayPolicy: entry 2 of packages.denylist: a package pattern names a "
+        "version; package patterns match the package name only, so remove the "
+        "version from this entry"
     ), text
     assert not any(form in text for form in _forbidden(s)), text
 
@@ -1221,6 +1222,8 @@ _NOT_HTTP_CLIENTS = frozenset(
         "ipaddress",
         "itertools",
         "json",
+        # the encoding of a policy file that is not UTF-8
+        "locale",
         "logging",
         "math",
         "msvcrt",

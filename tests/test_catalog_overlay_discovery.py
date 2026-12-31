@@ -3033,6 +3033,10 @@ _PARSE_SOURCE = (
     "`source` is the label pmcp chose for the parsed text (a path or a fixed "
     "description), not a config's `source` field (Consiliency/pmcp#297)"
 )
+_LISTED_NAME = (
+    "raises CredentialUnavailableError with a credential_state reason constant; "
+    "it names a variable only if pmcp's own catalog lists it (`further_vars`)"
+)
 DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("auth.py", "redirect_request"): _NOT_A_FIELD,
     ("feedback_egress.py", "redirect_request"): _NOT_A_FIELD,
@@ -3060,6 +3064,7 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     # stdio start (P3b); it is a start attempt, like _connect_stdio.
     ("client/probe.py", "_connection"): _LIFECYCLE,
     ("cli.py", "run_status"): _NOT_A_FIELD,
+    ("cli.py", "_store_key"): _NOT_A_FIELD,
     ("manifest/installer.py", "start_install"): _PROVISION,
     ("manifest/installer.py", "install_server"): _PROVISION,
     ("manifest/installer.py", "verify_installation"): _PROVISION,
@@ -3073,6 +3078,7 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("tools/handlers.py", "register_discovered_server"): _NOT_MANIFEST,
     ("package_approvals.py", "_require_identity_fields"): _NOT_MANIFEST,
     ("cli.py", "_run_trust_revoke_package"): _NOT_A_FIELD,
+    ("cli.py", "_run_trust_approve_package"): _NOT_A_FIELD,
     ("parsing.py", "load_yaml"): _PARSE_SOURCE,
     ("parsing.py", "load_json"): _PARSE_SOURCE,
     ("parsing.py", "parse_timestamp"): _PARSE_SOURCE,
@@ -3082,6 +3088,8 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("config/loader.py", "_manifest_server_to_config"): (
         "raises CredentialUnavailableError with a credential_state reason constant"
     ),
+    ("config/loader.py", "fill_further_vars"): _LISTED_NAME,
+    ("secret_refs.py", "spawn_plan"): _LISTED_NAME,
     ("manifest/installer.py", "_install_spawn_config"): _PROVISION,
 }
 

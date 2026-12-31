@@ -7,6 +7,9 @@ roadmap_sha256: f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5
 
 # CONCURR: Concurrency & Lifecycle Hardening
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`d9f3def`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase CONCURR implements Phase 2 of `specs/phase-plans-v7.md`: close the shared-gateway lifecycle races in `src/pmcp/client/manager.py` while preserving backward-compatible gateway request IDs and existing singleton-lock behavior. The roadmap hash was verified from `specs/phase-plans-v7.md` as `f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5`, and canonical `.phase-loop/` state marks REDACT complete and CONCURR unplanned.

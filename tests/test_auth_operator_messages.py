@@ -123,8 +123,9 @@ def test_the_registry_is_complete_and_typed() -> None:
     """The registry is the list now (no derivation to shrink): 29 members on
     the round-4 spike, each an `AuthText`, no two with the same text."""
     # +2 #341 rev 2, +1 rev 3, +6 v14 C5 (principal binding), +4 v14 C4
-    # (authorization discovery, +1 in round 1), +1 #334 (strip prefix)
-    assert len(_MESSAGES) == 46, sorted(_MESSAGES)
+    # (authorization discovery, +1 in round 1), +1 #334 (strip prefix),
+    # +1 the Host refusal of a gateway without a login
+    assert len(_MESSAGES) == 47, sorted(_MESSAGES)
     assert len(set(_MESSAGES.values())) == len(_MESSAGES)
     assert all(type(v) is AuthText for v in _MESSAGES.values())
     assert _MESSAGES["KEY_CANNOT_VERIFY_TOKEN"] == (
@@ -853,7 +854,7 @@ def test_the_site_check_sees_every_site() -> None:
     two modules (counted on the round-7 spike: 39 raises -- named re-raises
     included -- 6 of them the guards' own `TypeError`s, 3 the startup
     check's `ValueError`s, and 7 `_reject`
-    calls)."""
+    calls; the Host refusal without a login is the 8th)."""
     counts = {"raise": 0, "_reject": 0}
     for _rel, tree in _module_trees():
         for node in ast.walk(tree):
@@ -861,7 +862,7 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 56, "_reject": 7}, (
+    assert counts == {"raise": 56, "_reject": 8}, (
         counts
     )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5,
     # +4 v14 C4 (authorization discovery, +1 in round 1), +1 #350 (port 0),
@@ -1029,7 +1030,8 @@ def test_the_log_templates_are_collected() -> None:
     assert _NON_CONSTANT_LOGS == [], f"non-constant log templates: {_NON_CONSTANT_LOGS}"
     # +2 v14 C4: the derived-metadata and deprecated-parameter warnings
     # +1 v14 MODERN M1b: the pre-authentication modern 413 (a constant)
-    assert len(_LOG_TEMPLATES) == 19, _LOG_TEMPLATES
+    # +2 the refused Host without a login, and an allowed origin that is no origin
+    assert len(_LOG_TEMPLATES) == 21, _LOG_TEMPLATES
     assert "handle_mcp [%s]: 413 modern raw ingress" in _LOG_TEMPLATES
     assert "Streamable-HTTP session manager started" in _LOG_TEMPLATES
 

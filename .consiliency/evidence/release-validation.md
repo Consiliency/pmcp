@@ -19,19 +19,20 @@ must have exactly the same complete asset set and hashes; no asset is clobbered.
 No existing PR wheel substitutes for the tag's distribution. Timing improvement
 remains unmeasured without a comparable serial baseline.
 
-Only the owner may authorize a production v* tag push. The tag is publication,
-not a CI test. Select a commit containing the current reviewed E/F/G workflows.
-Verify its source/version/tag binding, exact-head review and current full CI.
-Never tag a pre-G commit or replay a pre-G non-PR Docker run after cutover.
-Read back tag identity before publishing; do not move/delete an occupied release
-or registry version to recover from failure. Partial reruns deliberately fail
-closed on an older attempt's artifact. Re-running all jobs can also fail if
-PyPI already accepted that version; automatic partial-release recovery is not
-provided. If PyPI succeeds and GitHub release creation fails, the owner must
-prepare a separately reviewed recovery using the original immutable artifact ID,
-source SHA/run/attempt and archive hashes. Read back both PyPI distribution hashes
-and the current tag before authorizing any missing GitHub assets. Do not rebuild,
-overwrite existing assets, move tags, or treat this note as recovery write
-authorization. A new source head requires a new review binding.
-[Partial release recovery](../../docs/partial-release-recovery.md) describes how to
-recognise each state and who decides; it authorizes nothing either.
+Only the owner may authorize a production v* tag push. The tag is publication, not
+a CI test. Select a commit that contains G (`70abe23`, Consiliency/pmcp#463),
+which is later on `main` than E and F. Verify its source/version/tag binding,
+exact-head review and current full CI. Never tag a pre-G commit or replay a pre-G
+non-PR Docker run after cutover. Read back tag identity before publishing; do not
+move/delete an occupied release or registry version to recover from failure.
+Partial reruns deliberately fail closed on an older attempt's artifact. Re-running
+all jobs can also fail if PyPI already accepted that version; automatic
+partial-release recovery is not provided. If PyPI succeeds and GitHub release
+creation fails, the owner must prepare a separately reviewed recovery using the
+original immutable artifact ID, source SHA/run/attempt and archive hashes. Read
+back both PyPI distribution hashes and the current tag before authorizing any
+missing GitHub assets. Do not rebuild, overwrite existing assets, move tags, or
+treat this note as recovery write authorization. A new source head requires a new
+review binding. [Partial release recovery](../../docs/partial-release-recovery.md)
+describes how to recognise each state and who decides; it authorizes nothing
+either.

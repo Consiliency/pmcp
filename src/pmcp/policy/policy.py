@@ -5,8 +5,11 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import hashlib
+import itertools
 import json
+import locale
 import logging
+import os
 import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -52,6 +55,7 @@ from pmcp.redaction_additive import (
     _clip_to_json_strings,
     apply_redaction_spans,
     _context_spans,
+    _may_hold_a_key,
     carried_view_spans,
     carry_escaped_spans,
     collect_redaction_spans,
@@ -66,6 +70,7 @@ from pmcp.redaction_additive import (
     withhold_spans,
     work,
 )
+from pmcp.validation import normalized_pypi_name
 
 if TYPE_CHECKING:
     # Annotation only. `pmcp.manifest`'s package `__init__` imports the loader and
@@ -158,6 +163,70 @@ def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
         return True
     # `zip` stops at the shorter text: one is a prefix of the other.
     return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
+
+
+#: What one step of a glob matches: a ``[...]`` or a single character. An
+#: unclosed ``[`` is a character, as it is to `fnmatch`.
+_GLOB_STEP = re.compile(r"\[!?\]?[^\]]*\]|.", re.DOTALL)
+
+
+def _matches_pypi_name(name: str, patterns: list[str]) -> bool:
+    """Does a glob match the name of a Python package, in any spelling of it?
+
+    PyPI ignores case and takes a run of ``-``, ``_`` and ``.`` for one ``-``.
+    So a pattern counts if it matches the name with any such run for each
+    ``-`` and any letter in either case, and the answer is the same for every
+    spelling of the name. Only what a pattern spells out can stand for the rest
+    of a run: ``?`` and ``[!x]`` are one character of the name, or else
+    ``a-[!b]*`` would match ``a-b``, as ``a--b``.
+    """
+    reduced = normalized_pypi_name(name)
+    return any(_matches_a_spelling(reduced, pattern) for pattern in patterns)
+
+
+def _matches_a_spelling(reduced: str, pattern: str) -> bool:
+    """:func:`_matches_pypi_name` for one pattern and a name in PyPI's form.
+
+    Walks the name once, with the set of all places in the pattern that some
+    spelling of what was read so far can have reached.
+    """
+    steps = _GLOB_STEP.findall(pattern)
+
+    def past_stars(places: set[int]) -> set[int]:
+        reached = set(places)
+        for place in places:
+            while place < len(steps) and steps[place] == "*":
+                place += 1
+                reached.add(place)
+        return reached
+
+    def after(places: set[int], spellings: str, more: bool = False) -> set[int]:
+        reached = set()
+        for place in places:
+            if place == len(steps):
+                continue
+            step = steps[place]
+            excludes = step[:2] == "[!"
+            if step == "*":
+                reached.add(place)
+            elif more and (excludes or step == "?"):
+                continue
+            # `[!g]` excludes a `G` too; of the three marks one is enough.
+            elif (all if excludes and "-" not in spellings else any)(
+                fnmatch.fnmatchcase(char, step) for char in spellings
+            ):
+                reached.add(place + 1)
+        return past_stars(reached)
+
+    places = past_stars({0})
+    for char in reduced:
+        if char != "-":
+            places = after(places, char + char.upper())
+            continue
+        places = after(places, "-_.")
+        while not (longer := after(places, "-_.", more=True)) <= places:
+            places |= longer
+    return len(steps) in places
 
 
 def _pattern_replacement(full_match: str) -> str:
@@ -433,6 +502,13 @@ def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return keep_every_entry([(key, item, False) for key, item in pairs])
 
 
+#: A longer key with a keyword in it withholds every string under it.
+_MAX_KEY_READ_PER_VALUE = 128
+
+#: A string or another scalar of a JSON text, keys included.
+_JSON_TOKEN_RE = re.compile(r"\"[^\"\\]*(?:\\.[^\"\\]*)*\"|[^\s\"{}\[\],:]+")
+
+
 def _utf8(text: str) -> bytes:
     """``text`` as UTF-8. A lone surrogate, which has no encoding, counts the
     three bytes of the U+FFFD that `process_output` returns for it."""
@@ -442,6 +518,85 @@ def _utf8(text: str) -> bytes:
 def _truncation_marker(size: int, limit: int) -> str:
     marker = f"\n\n[... OUTPUT TRUNCATED: {size} bytes -> {limit} bytes ...]"
     return marker if len(marker.encode("utf-8")) <= limit else ""
+
+
+#: How a refusal of a discovered policy file goes on.
+_NO_FALLBACK = "Refusing to start rather than fall back to an unrestricted gateway."
+#: The next step after a refusal, for a file of the operator's own.
+_CORRECT_IT = "Correct the file, or move it away if you want no policy."
+
+
+def _is_there(path: Path, *, follow_symlinks: bool) -> bool:
+    """Is there something at ``path``?
+
+    ``False`` only when the system says there is not. A path it will not look
+    at counts as there, so the read that follows reports why: `Path.exists`
+    raises for one on some Python versions and answers ``False`` on others.
+    """
+    try:
+        path.stat(follow_symlinks=follow_symlinks)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _unresolved_link(path: Path) -> Path | None:
+    """The link that leads nowhere, at ``path`` or at a folder above it."""
+    for place in (path, *path.parents):
+        if os.path.islink(place) and not os.path.exists(place):
+            return place
+    return None
+
+
+def _read_policy_text(path: Path) -> str:
+    """The text of an operator's policy file: UTF-8, else the locale's encoding.
+
+    UTF-8 first whatever the locale (a Windows code page cannot read every
+    UTF-8 file), and a byte order mark is dropped. The error names the line.
+    """
+    raw = path.read_bytes()
+    for encoding in ("utf-8-sig", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    # No UTF-8 sequence contains a newline byte, so each line decodes alone.
+    number = 0
+    for number, line in enumerate(raw.split(b"\n"), start=1):
+        try:
+            line.decode("utf-8")
+        except UnicodeDecodeError:
+            break
+    raise ValueError(f"not UTF-8 text at line {number}")
+
+
+def _plain_places(description: str) -> str:
+    """``$.packages.denylist[1]`` in a refusal, as an operator counts: ``entry 2
+    of packages.denylist``. Every policy message names an entry this way."""
+    return re.sub(
+        r"\$\.([\w.]+)\[(\d+)\](?=:)",
+        lambda place: f"entry {int(place[2]) + 1} of {place[1]}",
+        description,
+    )
+
+
+def _invalid_patterns(patterns: list[str]) -> dict[int, str]:
+    """The ``redaction.patterns`` that are no regular expression, by index: the
+    place of each entry and of the error in it, never what it says."""
+    found: dict[int, str] = {}
+    for index in range(len(patterns)):
+        try:
+            re.compile(patterns[index], re.IGNORECASE)
+        except re.error as error:
+            place = f"entry {index + 1} of redaction.patterns"
+            if error.pos is not None:
+                place += f" (at character {error.pos + 1})"
+            found[index] = place
+        except (OverflowError, RecursionError):
+            found[index] = f"entry {index + 1} of redaction.patterns"
+    return found
 
 
 class PolicyManager:
@@ -458,6 +613,12 @@ class PolicyManager:
         #: contribute anything (IF-0-CONSENT-2).
         self._project_policy: GatewayPolicy | None = None
         self._user_policy_loaded = False
+        #: The policy files in effect, and why an approved project policy is
+        #: not one of them; what `pmcp doctor` reports.
+        self.loaded_files: list[Path] = []
+        self.project_policy_failure: tuple[Path, str] | None = None
+        #: What in a policy that is in effect does nothing; each was logged.
+        self.file_warnings: list[str] = []
         self._redaction_regexes: list[re.Pattern[str]] = []
         #: The subset of `_redaction_regexes` a policy file spells out, in
         #: the same order: what `redact_configured_patterns` applies.
@@ -473,9 +634,7 @@ class PolicyManager:
         self._scoped_advisor_active = False
 
         if policy_path:
-            self._policy = (
-                self._read_policy_file(policy_path, fatal=True) or self._policy
-            )
+            self._policy = self._read_policy_file(policy_path, explicit=True)
         else:
             self._discover_policies()
 
@@ -502,6 +661,11 @@ class PolicyManager:
         a refused or unparseable project policy does not fall through to the next
         project name -- falling through would let a repository ship a decoy
         `.yaml` beside the `.json` it actually wanted applied.
+
+        The user policy is the operator's own, so one that is there and cannot
+        be read or parsed refuses to start. So does a link that leads nowhere,
+        the file itself or a folder above it: its target may be moved, or not
+        mounted yet. Only a file that is not there means "no policy".
         """
         user_paths = _user_policy_paths()
         user_candidate: Path | None = None
@@ -509,18 +673,28 @@ class PolicyManager:
 
         for candidate in _default_policy_paths(self._project_root):
             if candidate in user_paths:
-                if user_candidate is None and candidate.exists():
+                if user_candidate is None and (
+                    _is_there(candidate, follow_symlinks=False)
+                    or _unresolved_link(candidate) is not None
+                ):
                     user_candidate = candidate
-            elif project_candidate is None and candidate.exists():
+            elif project_candidate is None and _is_there(
+                candidate, follow_symlinks=True
+            ):
                 project_candidate = candidate
+
+        if not user_paths:
+            # A home that does not resolve supplies no user paths. Behind a link
+            # that leads nowhere the policy is out of reach, not absent.
+            home = _spelled_home()
+            if home is not None and _unresolved_link(home) is not None:
+                user_candidate = home / _USER_POLICY_TAILS[0]
 
         # The user policy first, so a project-policy warning below can say
         # truthfully whether anything is still in effect.
         if user_candidate is not None:
-            policy = self._read_policy_file(user_candidate, fatal=False)
-            if policy is not None:
-                self._policy = policy
-                self._user_policy_loaded = True
+            self._policy = self._read_policy_file(user_candidate, explicit=False)
+            self._user_policy_loaded = True
 
         if project_candidate is not None:
             self._load_project_policy(project_candidate)
@@ -552,29 +726,62 @@ class PolicyManager:
         # allowed to be wrong.
         self._project_policy = self._parse_policy(content, policy_path, fatal=False)
 
-    def _read_policy_file(
-        self, policy_path: Path, *, fatal: bool
-    ) -> GatewayPolicy | None:
+    def _read_policy_file(self, policy_path: Path, *, explicit: bool) -> GatewayPolicy:
         """Read an **ungated** policy file -- `--policy`, or a user-scoped one.
+
+        Both are the operator's, so any failure raises: there is no policy to
+        fall back to but the allow-all default.
 
         Project-scoped files never reach this method: their bytes come from the
         consent gate, and a second read here would defeat it.
         """
+        failure: str | None = None
+        next_step = _CORRECT_IT
+        policy: GatewayPolicy | None = None
         try:
-            content = policy_path.read_text()
+            content = _read_policy_text(policy_path)
+        except (FileNotFoundError, NotADirectoryError) as e:
+            link = _unresolved_link(policy_path)
+            if link is None:
+                failure = exception_text(e)
+            else:
+                next_step = "Correct the link, or remove it if you want no policy."
+                failure = (
+                    "it is a link to a missing file"
+                    if link == policy_path
+                    else f"its folder {link} is a link to a missing folder"
+                )
         except Exception as e:
-            if not fatal:
-                self._warn_unparseable(policy_path, e)
-                return None
             failure = exception_text(e)
         else:
-            return self._parse_policy(content, policy_path, fatal=fatal)
-        # Raised outside the handler, so it chains nothing and its own
-        # description is shown (Consiliency/pmcp#297 rev 19).
-        raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
+            policy = self._parse_policy(
+                content, policy_path, fatal=explicit, operator_file=True
+            )
+        if policy is None:
+            # Raised outside the handler, so it chains nothing and its own
+            # description is shown (Consiliency/pmcp#297 rev 19).
+            raise ValueError(
+                self._load_failure(policy_path, failure, explicit, next_step)
+            )
+        return policy
+
+    @staticmethod
+    def _load_failure(
+        policy_path: Path,
+        failure: str | None,
+        explicit: bool,
+        next_step: str = _CORRECT_IT,
+    ) -> str:
+        """The refusal for an operator's file that cannot be read or parsed."""
+        if explicit:
+            return f"Failed to load explicit policy {policy_path}: {failure}"
+        return (
+            f"Could not load policy file {policy_path}: {failure}. {_NO_FALLBACK} "
+            f"{next_step}"
+        )
 
     def _warn_unparseable(self, policy_path: Path, error: Exception) -> None:
-        """The one warning for a discovered file we could not turn into a policy.
+        """The one warning for a project file we could not turn into a policy.
 
         The tail of the message is conditional because the unconditional form was
         capable of lying: once a user policy can be loaded *and* a project policy
@@ -586,22 +793,30 @@ class PolicyManager:
             if self._user_policy_loaded
             else "No policy is in effect: the gateway is running unrestricted."
         )
+        self.project_policy_failure = (policy_path, exception_text(error))
         logger.warning(
             f"Could not parse policy file {policy_path}: {exception_text(error)}. {consequence}"
         )
 
     def _parse_policy(
-        self, content: str | bytes, policy_path: Path, *, fatal: bool
+        self,
+        content: str | bytes,
+        policy_path: Path,
+        *,
+        fatal: bool,
+        operator_file: bool = False,
     ) -> GatewayPolicy | None:
         """Parse and validate policy content.
 
-        Reading/parsing and validating are separate steps because an
-        auto-discovered policy treats them differently (Consiliency/pmcp#202):
+        ``fatal`` is an explicitly named file, ``operator_file`` any file of the
+        operator's own: for those every failure raises. For a **project** policy
+        parsing and validating are separate steps (Consiliency/pmcp#202):
 
-        * a file that cannot be read, or that the parser *rejects*, could be
-          anything -- a half-written file, an unrelated ``.json`` dropped at the
-          repo root, a merge conflict. That warns and continues, which is the
-          long-standing deliberate behaviour.
+        * a file that the parser *rejects* could be anything -- a half-written
+          file, an unrelated ``.json`` dropped at the repo root, a merge
+          conflict. That warns and continues without it: a project policy only
+          narrows the operator's, and a repository must not be able to stop the
+          gateway with a broken file.
         * a file that parses without raising but is not a valid policy is
           unmistakably *a policy with a mistake in it*. Falling back to
           ``GatewayPolicy()`` there is indefensible -- that default is allow-all,
@@ -612,6 +827,11 @@ class PolicyManager:
         and an empty YAML file: ``yaml.safe_load`` returns ``list``, ``str`` and
         ``None`` for those without raising. They are schema-invalid, not
         unparseable, so they are fatal.
+
+        A ``redaction.patterns`` entry that is no regular expression is a
+        mistake in the operator's own policy like any other. In a project's
+        file it is dropped with a warning, before an empty list is taken for
+        the default patterns.
 
         ``content`` may be ``bytes``: a project policy's bytes come from the
         consent gate and are parsed as handed over, never decoded-and-re-read.
@@ -630,33 +850,66 @@ class PolicyManager:
             else:
                 data = load_json(content, source="policy file")
         except Exception as e:
-            if not fatal:
+            if not (fatal or operator_file):
                 self._warn_unparseable(policy_path, e)
                 return None
             failure = exception_text(e)
         else:
             failure = None
         if failure is not None:
-            raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
+            raise ValueError(self._load_failure(policy_path, failure, fatal))
 
         try:
+            if data is None and policy_path.suffix in (".yaml", ".yml"):
+                raise ValueError("the file is empty, or has only comments")
             if not isinstance(data, dict):
                 raise ValueError(
                     f"policy root must be an object, got {type(data).__name__}"
                 )
             policy = GatewayPolicy.model_validate(data)
+            invalid = _invalid_patterns(policy.redaction.patterns)
+            if invalid and operator_file:
+                raise ValueError(
+                    f"not a valid regular expression: {', '.join(invalid.values())}"
+                )
         except Exception as e:
-            failure = exception_text(e)
+            failure = _plain_places(exception_text(e, data))
         else:
             logger.info(f"Loaded policy from {policy_path}")
+            self.loaded_files.append(policy_path)
             self._warn_dead_gateway_denials(policy, policy_path)
+            if invalid:
+                policy.redaction.patterns = [
+                    pattern
+                    for index, pattern in enumerate(policy.redaction.patterns)
+                    if index not in invalid
+                ]
+                self._warn_in_effect(
+                    policy_path,
+                    "ignoring only what is not a valid regular expression: "
+                    f"{', '.join(invalid.values())}. The rest of the file applies.",
+                )
             return policy
         if fatal:
             raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
-        raise ValueError(
-            f"Invalid policy file {policy_path}: {failure}. "
-            "Refusing to start rather than fall back to an unrestricted gateway."
+        next_step = (
+            _CORRECT_IT
+            if operator_file
+            else "Correct the file, or move it away to start without it."
         )
+        raise ValueError(
+            f"Invalid policy file {policy_path}: {failure}. {_NO_FALLBACK} {next_step}"
+        )
+
+    def _warn_in_effect(self, policy_path: Path, problem: str) -> None:
+        """Log what does nothing in a policy that is in effect, and keep it for
+        `pmcp doctor`."""
+        # Imported here: the module imports this one.
+        from pmcp.provision_gate import operator_safe
+
+        text = f"Policy file {operator_safe(str(policy_path))}: {problem}"
+        self.file_warnings.append(text)
+        logger.warning(text)
 
     def _compile_redaction_patterns(self) -> None:
         """Compile the union of the two **effective** pattern sets.
@@ -682,10 +935,9 @@ class PolicyManager:
         for pattern in patterns:
             try:
                 self._redaction_regexes.append(re.compile(pattern, re.IGNORECASE))
-            except re.error as e:
-                logger.warning(
-                    f"Invalid redaction pattern '{pattern}': {exception_text(e)}"
-                )
+            except (re.error, OverflowError, RecursionError):
+                # A file's own were checked when it was read (`_parse_policy`).
+                logger.warning("Invalid redaction pattern ignored.")
 
         # The patterns a policy file actually spells out: the user policy's
         # and the project policy's own lists, without the defaults an empty
@@ -739,7 +991,9 @@ class PolicyManager:
             return True
         return self._section_allows(self._project_policy.servers, server_name)
 
-    def _package_verdict(self, section: PackagePolicy, name: str) -> PackageVerdict:
+    def _package_verdict(
+        self, section: PackagePolicy, name: str, *, pypi: bool = False
+    ) -> PackageVerdict:
         """Evaluate ONE policy's package lists. Deliberately not `_section_allows`.
 
         `_section_allows` answers `True` when nothing matches; here nothing
@@ -751,9 +1005,10 @@ class PolicyManager:
         well would let a package author satisfy an allowlist through the
         version they publish (`evil@1.0.0-mcp` against `*-mcp`).
         """
-        if section.denylist and self._matches_any(name, section.denylist):
+        matches = _matches_pypi_name if pypi else self._matches_any
+        if section.denylist and matches(name, section.denylist):
             return "denied"
-        if section.allowlist and self._matches_any(name, section.allowlist):
+        if section.allowlist and matches(name, section.allowlist):
             return "allowed"
         return "unspecified"
 
@@ -806,10 +1061,21 @@ class PolicyManager:
         delegates here, so the two cannot drift: the same lists, the same
         denied-wins composition described there.
         """
-        user = self._package_verdict(self._policy.packages, name)
+        return self._composed_package_verdict(name, pypi=False)
+
+    def evaluate_pypi_package_name_policy(self, name: str) -> PackageVerdict:
+        """`evaluate_package_name_policy` for the name of a Python package.
+
+        PyPI takes ``Mcp_Server.Git`` and ``mcp-server-git`` for one name, so
+        the lists do too. npm names stay case-sensitive.
+        """
+        return self._composed_package_verdict(name, pypi=True)
+
+    def _composed_package_verdict(self, name: str, *, pypi: bool) -> PackageVerdict:
+        user = self._package_verdict(self._policy.packages, name, pypi=pypi)
         if self._project_policy is None:
             return user
-        project = self._package_verdict(self._project_policy.packages, name)
+        project = self._package_verdict(self._project_policy.packages, name, pypi=pypi)
         if user == "denied" or project == "denied":
             return "denied"
         return user
@@ -882,10 +1148,11 @@ class PolicyManager:
             return
         shown = ", ".join(operator_safe(entry[:80]) for entry in dead[:5])
         more = f" and {len(dead) - 5} more" if len(dead) > 5 else ""
-        logger.warning(
-            f"Policy file {policy_path}: these gateway_tools denylist entries match "
+        self._warn_in_effect(
+            policy_path,
+            "these gateway_tools denylist entries match "
             f"no gateway tool and deny nothing: {shown}{more}. Write the dotted "
-            "name, such as gateway.provision."
+            "name, such as gateway.provision.",
         )
 
     @property
@@ -987,6 +1254,18 @@ class PolicyManager:
             _deny_pattern_may_cover(pattern, server_name)
             for policy in policies
             for pattern in policy.resources.denylist
+        )
+
+    def may_read_resource(self, server_name: str, uri: str, *, listed: bool) -> bool:
+        """May a client be given ``server_name``'s resource ``uri`` (the
+        server's own spelling)? ``listed``: does the server list it?
+
+        The one verdict for ``resources/read`` and for a resource embedded in a
+        prompt or a tool result."""
+        return (
+            self.is_server_allowed(server_name)
+            and self.is_resource_allowed(f"{server_name}::{uri}")
+            and (listed or self.is_unlisted_resource_allowed(server_name))
         )
 
     def is_prompt_allowed(self, prompt_id: str) -> bool:
@@ -1140,9 +1419,10 @@ class PolicyManager:
     def _escaped_spans(
         self, raw: str, *, configured_only: bool = False
     ) -> list[list[tuple[int, int]]]:
-        """What the patterns match in the decoded views of ``raw``, and the
-        tokens with a fixed form there (Consiliency/pmcp#482); with
-        ``configured_only``, the configured patterns' matches alone.
+        """What the patterns match in the decoded views of ``raw``, the tokens
+        with a fixed form there (Consiliency/pmcp#482), and the word after a
+        keyword and white space, which the base pass reads in plain text only;
+        with ``configured_only``, the configured patterns' matches alone.
 
         A pattern reads serialized text as it stands: `"pin": "` is spelled
         `\\"pin\\": \\"` there, and in `\\nsk-…` no word begins at the `s`."""
@@ -1167,7 +1447,11 @@ class PolicyManager:
         rules: list[Callable[[str], list[Span]]] = [lambda v: matches(v, regexes)]
         if not configured_only:
             rules.append(fixed_shape_spans)
-        escaped = escaped_spans(raw, rules) if regexes or not configured_only else []
+        escaped = (
+            escaped_spans(raw, rules, after_keywords=not configured_only)
+            if regexes or not configured_only
+            else []
+        )
         # A quote stands where a string begins and ends, and `^PIN` does not
         # match behind it. So such a pattern also reads each string alone.
         edged = [
@@ -1195,10 +1479,11 @@ class PolicyManager:
         """``text`` without ``escaped``, the `_escaped_spans` of ``raw``.
         ``edits`` are those of every pass that made ``text`` of ``raw``, the URL
         pass first. In a JSON document only string contents are replaced, so
-        it stays one. The patterns read keys too, as they do unescaped."""
+        it stays one. The patterns and the keyword rule read keys too, as they do
+        unescaped; the fixed forms do not."""
         spans: list[Span] = []
         for number, found in enumerate(escaped):
-            spans += carry_escaped_spans(raw, found, edits, text, keys=number == 0)
+            spans += carry_escaped_spans(raw, found, edits, text, keys=number != 1)
         return withhold_spans(text, spans)
 
     def _respellings(self, redacted: str, record: _UrlTailRecord) -> list[_UrlTailSpan]:
@@ -1481,6 +1766,147 @@ class PolicyManager:
                 if start < end:
                     spans.append((start, end, REDACTED))
         return widen_over_escapes(text, spans)
+
+    def redact_fields(self, value: Any) -> Any:
+        """``value``, JSON data, with what `process_output` withholds in it. It
+        reads one text, and when redaction breaks that the whole result becomes a
+        string. Here each string and key is replaced on its own, so the containers
+        stay what they are."""
+        distinct: dict[str, int] = {}
+        # rows repeat their values
+        judged: dict[tuple[str, str, bool], str] = {}
+
+        def find_keys(item: Any) -> None:
+            for part in item.values() if isinstance(item, dict) else item:
+                if isinstance(part, (dict, list)):
+                    find_keys(part)
+            if isinstance(item, dict):
+                distinct.update(dict.fromkeys(item, 0))
+
+        def walk(item: Any, key: str = "", listed: bool = False) -> Any:
+            if isinstance(item, dict):
+                entries = []
+                for name, part in item.items():
+                    clean = REDACTED if next(number) in taken else shown[name]
+                    entries.append((clean, walk(part, name), clean == name))
+                return keep_every_entry(entries)
+            if isinstance(item, list):
+                return [walk(p, "" if isinstance(p, list) else key, True) for p in item]
+            if next(number) in taken:
+                return REDACTED
+            if not isinstance(item, str):
+                return item
+            seen = (key, item, listed) if key in keywords else ("", item, False)
+            if seen not in judged:
+                held = self._as_shown_under(*seen) if seen[0] else item
+                judged[seen] = self.redact_secrets(held)
+            return judged[seen]
+
+        find_keys([value])
+        keywords = {key for key in distinct if _may_hold_a_key(key)}
+        shown = self._shown_keys(distinct)
+        taken = self._what_the_patterns_take(value)
+        number = itertools.count()
+        return walk(value)
+
+    def _as_shown_under(self, key: str, value: str, listed: bool) -> str:
+        """``value`` as a result shows it under ``key``, in a list if ``listed``,
+        or the marker when redaction breaks the JSON. Also under a long key, which
+        would be read again for each value."""
+        if len(key) > _MAX_KEY_READ_PER_VALUE:
+            return REDACTED
+        text = _output_text({key: [value] if listed else value})
+        try:
+            [held] = load_json(
+                self.redact_secrets(text, json_text=True), source="redacted field"
+            ).values()
+            [held] = held if listed else [held]
+        except ValueError:
+            return REDACTED
+        return str(held)
+
+    def _shown_keys(self, keys: dict[str, int]) -> dict[str, str]:
+        """How a result shows each of ``keys``, a JSON object."""
+        text = _output_text(keys)
+        redacted = self.redact_secrets(text, json_text=True)
+        if redacted == text:
+            return {key: key for key in keys}
+        try:
+            shown = load_json(
+                redacted,
+                source="redacted keys",
+                object_pairs_hook=lambda pairs: [key for key, _ in pairs],
+            )
+            return dict(zip(keys, shown, strict=True))
+        except ValueError:
+            if len(keys) == 1:
+                return {key: self.redact_secrets(key) for key in keys}
+            return {k: v for key in keys for k, v in self._shown_keys({key: 0}).items()}
+
+    def _what_the_patterns_take(self, value: Any) -> set[int]:
+        """Which keys and scalars of ``value``, counted in order, a configured
+        pattern takes in the text of a result: it can read a bracket, the next
+        field or an escape too. A string where the patterns find the same on its
+        own is left to `redact_secrets`."""
+        taken: set[int] = set()
+        if not self._configured_redaction_regexes:
+            return taken
+        text = _output_text(value)
+        tokens = [token.span() for token in _JSON_TOKEN_RE.finditer(text)]
+        parts: dict[int, set[tuple[int, int]]] = {}  # of strings, inside the quotes
+        for start, end in self._configured_spans(text):
+            i = bisect.bisect_right(tokens, (start, len(text))) - 1
+            i += i < 0 or tokens[i][1] <= start
+            while i < len(tokens) and tokens[i][0] < end:
+                first, last = tokens[i]
+                part = max(start - first, 1), min(end, last - 1) - first
+                is_key = text[last : last + 1] == ":"
+                if is_key and (part[0] >= part[1] or first <= start and last < end):
+                    pass  # a pattern that starts with a key is about its value
+                elif text[first] == '"' and part[0] < part[1]:
+                    parts.setdefault(i, set()).add(part)
+                else:
+                    taken.add(i)
+                i += 1
+        for i, found in parts.items():
+            if not self._found_alone(text[slice(*tokens[i])], found):
+                taken.add(i)
+        return taken
+
+    def _configured_spans(self, text: str) -> set[tuple[int, int]]:
+        """What the configured patterns match in ``text`` and its decoded views."""
+
+        def matches(view: str) -> list[Span]:
+            return [
+                (match.start(), match.end(), REDACTED)
+                for regex in self._configured_redaction_regexes
+                for match in regex.finditer(view)
+            ]
+
+        found = {(start, end) for start, end, _ in matches(text)}
+        return found.union(*escaped_spans(text, [matches], after_keywords=False))
+
+    def _found_alone(self, token: str, parts: set[tuple[int, int]]) -> bool:
+        """Do the configured patterns take ``parts`` of ``token``, a string as JSON
+        spells it, in the string itself too? Where matches overlap, one can keep
+        another from matching, so then the string must also read as in a result."""
+        string = load_json(token, source="redacted field")
+        spans = self._configured_spans(string)
+        at, last = {0: 1}, 0  # where each end of a span is in ``token``
+        for end in sorted({end for span in spans for end in span} - {0}):
+            at[end] = at[last] + len(json.dumps(string[last:end])) - 2
+            last = end
+        marks, total = bytearray(len(token)), 0
+        for start, end in spans:
+            size = at[end] - at[start]
+            marks[at[start] : at[end]] = b"\1" * size
+            total += size
+        if any(marks.find(0, *part) >= 0 for part in parts):
+            return False
+        # The key holds an escape: with one, a result applies every match.
+        return total == marks.count(1) or (
+            self._as_shown_under("\n", string, False) == self.redact_secrets(string)
+        )
 
     def process_output(
         self,

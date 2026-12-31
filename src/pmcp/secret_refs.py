@@ -44,7 +44,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pmcp import credential_state as cs
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.credential_state import (
+    URL_NOT_SET,
+    CredentialUnavailableError,
+    VariableReason,
+)
 from pmcp.secret_registry import register_secret_value
 from pmcp.waits import bounded_wait
 
@@ -911,6 +915,14 @@ class SpawnPlan:
 _EMPTY_PLAN = SpawnPlan({})
 
 
+def _failure_of(
+    config: ResolvedServerConfig, key: str, reason: str
+) -> CredentialUnavailableError:
+    """The failure of ``key``, which it names if it is one of ``further_vars``."""
+    named = VariableReason(reason, key) if key in config.further_vars else reason
+    return CredentialUnavailableError(named)
+
+
 def spawn_plan(config: ResolvedServerConfig) -> SpawnPlan:
     """The resolution plan of ``config``'s local env, decided without ``op``.
 
@@ -941,12 +953,17 @@ def spawn_plan(config: ResolvedServerConfig) -> SpawnPlan:
         if not is_reference_shaped(value):
             continue
         if not source_is_trusted(sources[key]):
-            raise CredentialUnavailableError(cs.REFERENCE_NOT_ALLOWED_HERE)
+            raise _failure_of(config, key, cs.REFERENCE_NOT_ALLOWED_HERE)
         reference = parse_reference(value)
         if reference is None:
-            raise CredentialUnavailableError(cs.REFERENCE_UNSUPPORTED)
+            raise _failure_of(config, key, cs.REFERENCE_UNSUPPORTED)
         to_resolve[key] = reference
     return SpawnPlan(to_resolve)
+
+
+def url_failure(url: str | None) -> str | None:
+    """The typed reason if an address is not filled in, else ``None``."""
+    return URL_NOT_SET if "${" in (url or "") else None
 
 
 def static_failure(config: ResolvedServerConfig) -> str | None:
@@ -956,12 +973,17 @@ def static_failure(config: ResolvedServerConfig) -> str | None:
     something is to be resolved -- the platform and the token file. ``None``
     when nothing static stands in the way.
     """
+    if (reason := url_failure(getattr(config.config, "url", None))) is not None:
+        return reason
     try:
         plan = spawn_plan(config)
+    except CredentialUnavailableError as exc:
+        return exc.reason
+    try:
         if not plan.empty:
             read_service_account_token()
     except CredentialUnavailableError as exc:
-        return exc.reason
+        return _failure_of(config, next(iter(plan.to_resolve)), exc.reason).reason
     return None
 
 
@@ -1006,7 +1028,7 @@ async def resolve_spawn_env(
     for key, (value, reason) in zip(keys, results):
         if reason is not None:
             overlay.clear()
-            raise CredentialUnavailableError(reason)
+            raise _failure_of(config, key, reason)
         overlay[key] = value
     return overlay
 

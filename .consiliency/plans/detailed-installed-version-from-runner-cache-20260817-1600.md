@@ -1,5 +1,8 @@
 # Detailed plan: read the installed version from the npx / uv runner caches
 
+> **Status (2026-12-26):** superseded. Consiliency/pmcp#159 removed the
+> automatic update notices. Unticked boxes below were never updated.
+
 ## Task
 
 Fix Consiliency/pmcp#150 — the gateway fabricates "update available" notices, or hides real ones — by comparing against the version that is **actually installed** rather than an inferred one.

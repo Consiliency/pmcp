@@ -1,5 +1,8 @@
 # Detailed plan: nullable arguments reach every host as a type branch, never as `null` in an enum
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#371). Unticked boxes below
+> were never updated.
+
 **Revision 2** (after the round-1 review on Consiliency/pmcp#370). Rebased onto `origin/main` `b8e4305`, which adds `MIGRATING.md` and `tests/test_migration_doc.py`. The whole proof was re-run there. See **Round 1 → rev 2** at the end.
 
 ## Task

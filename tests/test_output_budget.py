@@ -348,9 +348,7 @@ async def test_pattern_modes_and_growth(configure, mode, options):
     name = "gateway.tasks_result" if mode == "collection" else "gateway.invoke"
     payload = "XY" + "p" * 8
     out = await _wire(name, payload, options, task)
-    redact = (
-        mode != "plain" if options is None else options.get("redact_secrets", False)
-    )
+    redact = (options or {}).get("redact_secrets", mode != "plain")
     assert out["raw_size_estimate"] == 10
     assert out["truncated"] is redact
     assert out["result"] == (None if mode == "task" else "" if redact else payload)

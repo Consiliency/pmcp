@@ -84,9 +84,10 @@ ENTRY_POINT_INTERNALS = frozenset(
         # _read_user_store_live's own judgement.
         ("pmcp.env_store", "user_store_snapshot"),
         ("pmcp.env_store", "store_entries"),
-        # The NAMES the operator's own ~/.env sets, for migrate-op's shadow
-        # refusal: the file load_discovered_dotenv loads, behind its judgement.
-        ("pmcp.env_store", "home_dotenv_names"),
+        # What the operator's own ~/.env sets: the names for migrate-op's shadow
+        # refusal, the values only to compare with the environment. The file
+        # load_discovered_dotenv loads, behind its judgement.
+        ("pmcp.env_store", "_home_dotenv_pairs"),
     }
 )
 
@@ -831,6 +832,10 @@ NOT_A_CREDENTIAL_LOOKUP = {
         "environment at all, so an overlay entry that would raise in "
         "credential_value is dropped at load (Consiliency/pmcp#342); the value "
         "is discarded"
+    ),
+    ("pmcp.manifest.loader", "withheld_env_vars"): (
+        "finds the names a child would inherit with a blank or a placeholder in "
+        "them, to leave them out; the value is discarded"
     ),
     ("pmcp.server", "_env_int"): (
         "reads a pmcp tuning variable by the name its caller passes; the "

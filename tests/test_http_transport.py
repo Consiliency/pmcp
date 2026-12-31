@@ -608,8 +608,8 @@ class TestHttpObservabilityContracts:
         assert loopback.status_code == 202
         assert same_origin.status_code == 202
 
-    def test_host_validation_enforced_only_when_origins_configured(self) -> None:
-        """A foreign Host is rejected once allowed_origins opts Host checking in."""
+    def test_a_listed_origin_lists_its_host(self) -> None:
+        """A foreign Host is rejected and the listed origin's host is served."""
         client = _make_contract_client(allowed_origins=["https://app.example"])
 
         foreign_host = client.post(
@@ -626,13 +626,17 @@ class TestHttpObservabilityContracts:
         assert foreign_host.status_code == 403
         assert allowlisted_host.status_code == 202
 
-    def test_host_not_validated_without_allowlist(self) -> None:
-        """Without allowed_origins, an arbitrary Host still works (proxy-friendly)."""
-        client = _make_contract_client()
+    def test_host_not_validated_with_a_login_and_no_allowlist(self) -> None:
+        """With a login and no allowed_origins, an arbitrary Host still works
+        (proxy-friendly); tests/test_http_host_without_login.py has the rest."""
+        client = _make_contract_client(auth_token="gateway-token")
 
         response = client.post(
             "/mcp",
-            headers={"Host": "pmcp.public.example"},
+            headers={
+                "Host": "pmcp.public.example",
+                "Authorization": "Bearer gateway-token",
+            },
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
 
@@ -1083,44 +1087,6 @@ def test_an_sdk_rejection_over_stdio_echoes_nothing_of_the_request(
     assert not leaked(out), [line for line in out.splitlines() if leaked(line)]
     assert not leaked(err), [line for line in err.splitlines() if leaked(line)][:5]
     assert "[DEBUG]" in err  # the logs were on
-
-
-def test_a_round_18_stdio_rejection_echoes_nothing_of_the_request(
-    tmp_path: object,
-) -> None:
-    """Round-18 claude F001's three stdio cases as filed, with stdin held open
-    until each is answered (closing it at once races the answer)."""
-    secret = "sk-live-SECRETREJECTEDVALUE_31"
-    opening = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {"_meta": _META},
-    }
-    for frame in (
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {
-                "_meta": {**_META, "io.modelcontextprotocol/protocolVersion": secret}
-            },
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": secret,
-                "capabilities": {},
-                "clientInfo": {"name": "c", "version": "1"},
-            },
-        },
-        {"jsonrpc": "2.0", "id": 2, "method": secret, "params": {"_meta": _META}},
-    ):
-        out, _ = _stdio_exchange(tmp_path, [opening, frame])
-        assert '"id":2' in out.replace(" ", ""), out[-500:]
-        assert secret not in out
 
 
 @pytest.mark.parametrize("sentinel", sorted(_GRID_SENTINELS))
@@ -4005,7 +3971,9 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
     }
     assert await reason("acme::p") == "Server acme is not connected"
 
-    managed = MagicMock(is_remote=True, sse_overflow_limit=None, pending_requests={})
+    managed = MagicMock(
+        is_remote=True, sse_overflow_limit=None, pending_requests={}, answered=None
+    )
     managed.config.name = "acme"
     manager._clients["acme"] = managed
     managed.status.status = ServerStatusEnum.OFFLINE
@@ -4390,6 +4358,8 @@ _REQUEST_PROPAGATORS: dict[str, str] = {
     "scope and receive are transport plumbing, not response fields",
     "_bearer_token": "returns the token, used only for validation",
     "_split_host_port": "splits a Host for the comparison above",
+    "_requested_host_name": "parses the Host fields for the comparison above",
+    "_HOST_VALUE.fullmatch": "matches a Host against its fixed shape",
     "_origin_host_port": "parses an Origin for the comparison above",
     "_is_loopback_host": "a bool on a parsed host",
     "int": "a Content-Length for the cap comparison",

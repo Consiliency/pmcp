@@ -21,6 +21,7 @@ import os
 import stat
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,11 +35,15 @@ from pmcp.config.loader import load_configs, manifest_server_to_config
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.installer import build_install_child_env, resolve_install_secrets
 from pmcp.manifest.loader import load_manifest
+from pmcp.package_keys import storage_name
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
-pytestmark = pytest.mark.skipif(
-    os.name != "posix", reason="secret references are POSIX-only (plan 3.1)"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.name != "posix", reason="secret references are POSIX-only (plan 3.1)"
+    ),
+    pytest.mark.allow_servers("brightdata"),
+]
 
 TOKEN = "ops_" + "T0k3n" * 12  # fake service-account token
 NAMESPACED = "BRIGHTDATA_API_TOKEN"
@@ -143,7 +148,11 @@ def _private_dir(path: Path) -> Path:
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
+def host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_servers: Callable[..., None],
+) -> Host:
     base = Path(os.path.realpath(tmp_path))
     base.chmod(0o700)
     home = base / "home"
@@ -151,6 +160,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     root = base / "project"
     (root / ".git").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    allow_servers()
     monkeypatch.chdir(root)
     # The runner's own proxy and CA variables would reach op legitimately
     # (operator-supplied); the env tests assume none (#499 r1 F4).
@@ -646,6 +656,39 @@ def test_doctor_and_the_loader_agree_on_an_unknown_op_path(
     for level, message in reported:
         assert level == "fail" and str(path) in message
         assert "op://PMCP" not in message
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs a folder that this user may not search",
+)
+def test_op_path_is_unknown_when_the_config_folder_cannot_be_searched(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loader refuses every reference, and doctor says so instead of raising."""
+    from pmcp.cli_commands.doctor import collect_credential_diagnostics
+
+    folder = host.home / "locked"
+    folder.mkdir()
+    path = folder / "named.json"
+    path.write_text("{}")
+    monkeypatch.setenv("PMCP_CONFIG", str(path))
+    _start(host)
+    folder.chmod(0)
+    try:
+        load_configs(project_root=host.root)
+        with pytest.raises(CredentialUnavailableError) as raised:
+            secret_refs.trusted_op_executable()
+        checks = collect_credential_diagnostics(host.root)
+    finally:
+        folder.chmod(0o700)
+    assert raised.value.reason == cs.OP_PATH_UNKNOWN
+    ((level, message),) = [
+        (level, message)
+        for _area, level, message in checks
+        if "op_path_unknown" in message
+    ]
+    assert level == "fail" and str(path) in message
 
 
 def test_an_unknown_op_path_refusal_says_what_to_do(
@@ -1168,6 +1211,8 @@ def test_resolved_server_config_constructors_inventory() -> None:
         # Remote configs (references refused in headers, plan 3.2.7).
         ("config/loader.py", "_manifest_server_to_config", False),
         ("config/loader.py", "build_resolved_config", False),
+        # An entry that only holds its name: never started (HELD_NAME_REASONS).
+        ("config/loader.py", "held", False),
         # The gateway's own endpoint and its probes: no downstream credential.
         ("cli.py", "run_update", False),
         ("cli.py", "_query_running_gateway_status", False),
@@ -1211,9 +1256,9 @@ def test_the_child_gets_the_value_and_nothing_else_does(
 
     real_env = manager_module.sanitized_subprocess_env
 
-    def capture(own: Any, project: Any = None) -> dict[str, str]:
+    def capture(own: Any, project: Any = None, **more: Any) -> dict[str, str]:
         seen["own"] = dict(own or {})
-        return real_env(own, project)
+        return real_env(own, project, **more)
 
     monkeypatch.setattr(manager_module, "sanitized_subprocess_env", capture)
     monkeypatch.setattr(manager_module, "spawn_owned", fake_spawn)
@@ -1697,7 +1742,7 @@ def test_health_endpoint_reports_the_capability_per_request(host: Host) -> None:
     _start(host)
     server = MagicMock()
     app = create_http_app(server)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         body = client.get("/health").json()["gateway_diagnostics"]
         assert "secret_refs" not in body["capabilities"]
         host.write_token()
@@ -2138,7 +2183,11 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
     from pmcp.manifest.loader import ServerConfig
 
     host.write_token()
-    host.write_store(f"{NAMESPACED}={REF}\nPLAIN_API_KEY=plain-value-123\n")
+    host.write_store(
+        f"{storage_name('agent-pkg', NAMESPACED)}={REF}\n"
+        f"{storage_name('agent-pkg', 'PLAIN_API_KEY')}=plain-value-123\n"
+        f"OTHER_API_KEY={REF}\n"
+    )
     _start(host)
 
     def discovered(env_var: str) -> ServerConfig:
@@ -2151,6 +2200,7 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
             args=["-y", "agent-pkg@1.0.0"],
             requires_api_key=True,
             env_var=env_var,
+            package="agent-pkg",
             entry_origin="discovered",
         )
 
@@ -2160,9 +2210,12 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
     with pytest.raises(CredentialUnavailableError):
         manifest_server_to_config(discovered(NAMESPACED), host.root)
     assert host.op.calls() == []
-    # A plain value keeps today's behaviour.
     env = build_install_child_env(discovered("PLAIN_API_KEY"), host.root)
     assert env["PLAIN_API_KEY"] == "plain-value-123"
+    # What is stored under the plain name is not even looked at.
+    env = build_install_child_env(discovered("OTHER_API_KEY"), host.root)
+    assert "OTHER_API_KEY" not in env
+    assert host.op.calls() == []
 
 
 def test_a_registered_discovered_server_never_receives_a_resolved_reference(
@@ -2176,7 +2229,7 @@ def test_a_registered_discovered_server_never_receives_a_resolved_reference(
 
     fake_npm_registry["agent-pkg"] = "1.0.0"
     host.write_token()
-    host.write_store(f"AGENT_PKG_TOKEN={REF}\n")
+    host.write_store(f"{storage_name('agent-pkg', 'AGENT_PKG_TOKEN')}={REF}\n")
     _start(host)
     tools = GatewayTools(
         client_manager=MockClientManager(),
@@ -2517,7 +2570,7 @@ def test_a_numeric_secret_in_task_metadata_is_redacted() -> None:
     secret_registry.register_secret_value(NUMERIC)
     gt, _cm = _task_gateway()
     task = McpTaskInfo(task_id="t", raw={"credential": int(NUMERIC)})
-    assert NUMERIC not in gt._sanitize_task_for_output(task).model_dump_json()
+    assert NUMERIC not in gt._sanitize_task_for_output(task, "srv").model_dump_json()
 
 
 def _dispatch(srv: Any, name: str, arguments: dict[str, Any]) -> str:
@@ -2859,14 +2912,13 @@ def _update_brightdata(
     return out, probe_envs, gate_envs
 
 
-def test_the_update_probe_gets_the_resolved_value(
+def test_the_update_probe_gets_neither_the_resolved_value_nor_the_reference(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host.write_token()
     out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
     (env,) = probe_envs
-    assert env[LEGACY] == VALUE
-    assert REF not in env.values() and TOKEN not in env.values()
+    assert LEGACY not in env and not {VALUE, REF, TOKEN} & set(env.values())
     assert not out.ok
     assert VALUE not in out.message and "op://" not in out.message
 

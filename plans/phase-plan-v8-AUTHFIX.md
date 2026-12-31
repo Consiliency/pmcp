@@ -7,6 +7,9 @@ roadmap_sha256: 3e07c3a7e8ca6399747a99b81f7575b58dc48ed79af11ef428715a78784342b7
 
 # AUTHFIX: Auth Hardening
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`fc40442`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase AUTHFIX implements Phase 2 of `specs/phase-plans-v8.md`: make OAuth 2.1 Resource Server mode fail closed around a configured canonical resource URI, async cached JWKS, an operator algorithm allowlist, safe JWKS URL validation, and status-correct auth failures.

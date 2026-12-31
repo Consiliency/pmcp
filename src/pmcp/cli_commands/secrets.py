@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from pmcp.config.loader import load_configs
+from pmcp.config.loader import (
+    configured_requires_credential,
+    is_held_back,
+    load_configs,
+    load_disabled_auto_start,
+    load_enabled_auto_start,
+    load_provisioned_registry,
+    manifest_server_to_config,
+    manifest_servers_in_use,
+    missing_vars,
+    var_hint,
+)
+from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
     check_store_write,
@@ -29,13 +43,32 @@ from pmcp.env_store import (
     write_env_file,
 )
 from pmcp.manifest.loader import (
+    child_credential_names,
     credential_lookup_keys,
     credential_storage_key,
+    is_usable_credential_value,
     load_manifest,
-    requires_credential,
+)
+from pmcp.package_approvals import list_package_approvals
+from pmcp.package_keys import (
+    describe_storage_name,
+    is_package_key_name,
+    storage_name,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
-from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
+from pmcp.secret_refs import is_reference_shaped
+from pmcp.server_approvals import server_approvals
+from pmcp.trust_store import TrustStoreError
+from pmcp.types import (
+    LocalMcpServerConfig,
+    RemoteMcpServerConfig,
+    ResolvedServerConfig,
+)
+from pmcp.validation import (
+    discovered_env_var_allowed,
+    discovered_env_var_refusal_reason,
+    is_valid_package_name,
+)
 
 ENV_REF_PATTERN = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
@@ -84,8 +117,40 @@ def _manifest_for(project_root: Path | None) -> Any:
     return load_manifest(project_root=project_root)
 
 
+def _servers_in_use(
+    configs: list[ResolvedServerConfig], root: Path, custom: Path | None
+) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
+    """``configs``, and the catalog's servers without an entry there that the user
+    turned on (in ``autoStart``, provisioned or allowed) and that have their key.
+    Then why the others of these start nothing: held, or a value cannot be read."""
+    used = load_enabled_auto_start(project_root=root, custom_config_path=custom)
+    used = used - load_disabled_auto_start(project_root=root, custom_config_path=custom)
+    used |= set(load_provisioned_registry())
+    with contextlib.suppress(Exception):  # an unreadable list allows nothing
+        used |= set(server_approvals(project_root=root))
+    found = list(configs)
+    failed: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        servers = _manifest_for(root).servers
+        for name in sorted(used & servers.keys() - {c.name for c in configs}):
+            try:
+                config = manifest_server_to_config(servers[name], root)
+            except CredentialUnavailableError as exc:
+                failed[name] = exc.reason
+                continue
+            key = servers[name].env_var
+            if key is None or key in (getattr(config.config, "env", None) or {}):
+                found.append(config)
+    failed |= {
+        c.name: c.credential_unavailable for c in found if c.credential_unavailable
+    }
+    return [config for config in found if config.name not in failed], failed
+
+
 def _extract_required_keys(
     project_root: Path,
+    configs: list[ResolvedServerConfig] | None = None,
+    custom_config_path: Path | None = None,
 ) -> tuple[
     list[str], dict[str, list[str]], dict[str, dict[str, object]], dict[str, str]
 ]:
@@ -95,8 +160,29 @@ def _extract_required_keys(
     credential_fallbacks maps a required namespaced storage key to the legacy
     runtime env_var that also satisfies it — so `pmcp secrets check` accepts a
     credential stored under either the namespaced secret_key or the legacy key.
+
+    The variables in a shipped manifest entry's headers are required only while
+    the operator uses that server (``manifest_servers_in_use``): pmcp ships
+    many, and a key for one nobody uses is not missing.
+
+    ``configs``: those already loaded for ``project_root`` and
+    ``custom_config_path`` (the global ``-c``).
     """
-    configs = load_configs(project_root=project_root)
+    from pmcp.config.loader import (
+        is_unresolved_reference,
+        may_need_stored_key,
+        was_looked_up,
+    )
+
+    if configs is None:
+        configs = load_configs(
+            project_root=project_root, custom_config_path=custom_config_path
+        )
+    auto_started = load_enabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    ) - load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
 
     try:
         manifest_by_name = _manifest_for(project_root).servers
@@ -108,6 +194,9 @@ def _extract_required_keys(
     auth_metadata_by_server: dict[str, dict[str, object]] = {}
     credential_fallbacks: dict[str, str] = {}
     for cfg in configs:
+        if cfg.credential_unavailable in HELD_NAME_REASONS:
+            # No key helps it; `run_secrets_check` says what does.
+            continue
         if isinstance(cfg.config, RemoteMcpServerConfig):
             remote_header_keys = set(collect_remote_header_env_vars(cfg.config.headers))
             if remote_header_keys:
@@ -136,8 +225,8 @@ def _extract_required_keys(
         env_map = cfg.config.env or {}
         server_keys: set[str] = set()
         credential_names = (
-            set(credential_lookup_keys(manifest_server)) if manifest_server else set()
-        )
+            set(child_credential_names(manifest_server)) if manifest_server else set()
+        ).union(name for name in cfg.further_vars if was_looked_up(cfg, name))
 
         # The credential requirement is INTRINSIC to a configured server that
         # matches a manifest api-key server — it holds whether or not a credential
@@ -148,14 +237,17 @@ def _extract_required_keys(
         credential_var: str | None = None
         if (
             manifest_server
+            and may_need_stored_key(
+                manifest_server, cfg, auto_started=cfg.name in auto_started
+            )
             and manifest_server.env_var
-            and requires_credential(manifest_server, child_env=cfg.config.env)
+            and configured_requires_credential(manifest_server, cfg)
         ):
             credential_var = manifest_server.env_var
             storage_key = credential_storage_key(manifest_server) or credential_var
             server_keys.add(storage_key)
             all_keys.add(storage_key)
-            if storage_key != credential_var:
+            if credential_var in credential_lookup_keys(manifest_server)[1:]:
                 credential_fallbacks[storage_key] = credential_var
 
         # Manifest-supplied non-secrets (e.g. a self-hosted base URL from
@@ -179,8 +271,13 @@ def _extract_required_keys(
                 and manifest_extra_env[env_key] == env_value
             ):
                 continue
-            server_keys.add(env_key)
-            all_keys.add(env_key)
+            # What the entry sets itself is there; no store has to hold it.
+            usable = is_usable_credential_value(env_value, env_key)
+            if not usable or is_unresolved_reference(cfg, env_value):
+                server_keys.add(env_key)
+                all_keys.add(env_key)
+            if usable and ENV_REF_PATTERN.fullmatch(env_value.strip()):
+                continue  # `$ecretToken1` may be the key itself, and names nothing
 
             for pattern_match in ENV_REF_PATTERN.finditer(env_value):
                 var_name = pattern_match.group(1) or pattern_match.group(2)
@@ -195,6 +292,12 @@ def _extract_required_keys(
         manifest_servers = list(_manifest_for(project_root).servers.values())
     except Exception:
         manifest_servers = []
+    in_use = manifest_servers_in_use(
+        manifest_servers,
+        configs,
+        project_root=project_root,
+        custom_config_path=custom_config_path,
+    )
     for server in manifest_servers:
         # Per server: one entry must not drop every later server's metadata
         # (Consiliency/pmcp#342 rev 4; the overlay check normally skips it first).
@@ -204,7 +307,7 @@ def _extract_required_keys(
             continue
         if manifest_metadata:
             auth_metadata_by_server.setdefault(server.name, manifest_metadata)
-        if header_keys:
+        if header_keys and server.name in in_use:
             per_server.setdefault(server.name, set()).update(header_keys)
             all_keys.update(header_keys)
 
@@ -440,7 +543,8 @@ def gateway_reference_refusal(
         return (
             "gateway_names_hidden",
             f"the gateway asked at {url} does not list name origins (its /health hides "
-            "them while HTTP auth is on), so it cannot confirm that "
+            "them while HTTP auth is on, or when PMCP_GATEWAY_URL names an address "
+            "that a gateway without a login does not serve), so it cannot confirm that "
             f"{key} is not shadowed; nothing was written",
         )
     if key in shadowed or key in from_environment:
@@ -452,11 +556,73 @@ def gateway_reference_refusal(
     return None
 
 
+async def _set_package_key(args: argparse.Namespace) -> dict[str, object]:
+    """Store one key for an npm package that an agent found (``--package``)."""
+    refusal = None
+    if not is_valid_package_name(args.package):
+        refusal = "--package takes the name of an npm package, without a version"
+    elif args.scope != "user":
+        refusal = "a key for a package is stored only in the user's store"
+    elif not discovered_env_var_allowed(args.key):
+        why = discovered_env_var_refusal_reason(args.key)
+        refusal = f"this is not a name a package may ask a key for ({why})"
+    elif (
+        is_reference_shaped(args.value)
+        or "${" in args.value
+        or not is_usable_credential_value(args.value, args.key)
+    ):
+        refusal = (
+            "a package that an agent found gets no secret reference (op://...), no "
+            "empty or placeholder value and none with '${'; store the key itself"
+        )
+    answer: dict[str, object] = {"ok": False, "command": "secrets.set", "scope": "user"}
+    if refusal is not None:
+        return {**answer, "error": f"nothing was stored: {refusal}"}
+    name = storage_name(args.package, args.key)
+    path = Path(scope_store_name("user"))
+    try:
+        path = resolve_scope_path("user")
+        validate_env_entry(name, args.value)
+        check_store_write("user", path, {name: args.value})
+        with scope_write_lock("user", path) as lock:
+            changed = read_store_for_update("user", path).get(name) != args.value
+            path = set_env_value("user", name, args.value, held=lock)
+    except (OSError, ValueError) as exc:
+        return {**answer, "error": store_refusal(path, exc)}
+    return {
+        **answer,
+        "ok": True,
+        "path": str(path),
+        "package": args.package,
+        "key": args.key,
+        "changed": changed,
+        "value": _mask(args.value),
+    }
+
+
+def _package_keys(stored: Iterable[str]) -> list[dict[str, str]]:
+    """The keys stored for packages that an agent found, to show. Never a value."""
+    try:
+        packages = {rec.name for rec in list_package_approvals()}
+    except (TrustStoreError, OSError):
+        packages = set()  # `pmcp trust list-packages` says why
+    return [
+        {"package": package, "key": key}
+        for package, key in sorted(
+            describe_storage_name(name, packages)
+            for name in stored
+            if is_package_key_name(name)
+        )
+    ]
+
+
 async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
     """Set one secret in user or project PMCP env file."""
     from pmcp.env_store import is_pmcp_environment_name
-    from pmcp.secret_refs import is_op_control_name, is_reference_shaped
+    from pmcp.secret_refs import is_op_control_name
 
+    if getattr(args, "package", None) is not None:
+        return await _set_package_key(args)
     project = getattr(args, "project", None)
     path = Path(scope_store_name(args.scope))
     # ``gateway_url``, when a gateway was asked: in every answer after that.
@@ -485,6 +651,19 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
                 **asked,
                 "error": f"refusing to write a secret reference: {refusal}",
             }
+    # The rule of `gateway.auth_connect`. (A `${NAME}` in a store is expanded,
+    # and an empty value is how a key is cleared.)
+    value = args.value or ""
+    if value and "${" not in value and not is_usable_credential_value(value, args.key):
+        return {
+            "ok": False,
+            "command": "secrets.set",
+            "scope": args.scope,
+            "error": (
+                f"{args.key} not written: the value is blank or an unfilled "
+                "placeholder, which is no key"
+            ),
+        }
     # The read sits inside the same boundary as the write, and for the project
     # store it goes through the write's confined walk: a link the write would
     # refuse is refused before anything is read (read_store_for_update).
@@ -571,12 +750,16 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
     # Secret references and the 1Password control names never move between
     # stores (Consiliency/pmcp#487 plan 3.1, 3.2.5): a reference is written
     # only by `pmcp secrets set --scope user`, behind the gateway's gate.
-    from pmcp.secret_refs import is_op_control_name, is_reference_shaped
+    from pmcp.secret_refs import is_op_control_name
 
     reference_refused = sorted(
         key
         for key, value in source_values.items()
-        if is_op_control_name(key) or is_reference_shaped(value)
+        # Nor a key of a package that an agent found: only the user's store
+        # counts for one.
+        if is_op_control_name(key)
+        or is_reference_shaped(value)
+        or is_package_key_name(key)
     )
     for key in reference_refused:
         source_values.pop(key, None)
@@ -687,12 +870,19 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             unavailable[key] = exc.reason
             return False
 
+    # Loaded once, with the global ``-c`` file, as the gateway reads it.
+    custom_config_path = getattr(args, "config", None)
+    configs = load_configs(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
     (
         required_keys,
         required_by_server,
         auth_metadata_by_server,
         credential_fallbacks,
-    ) = _extract_required_keys(project_root)
+    ) = _extract_required_keys(project_root, configs, custom_config_path)
+    used, failed = _servers_in_use(configs, project_root, custom_config_path)
+    held = {name: (reason, next_step_for(reason)) for name, reason in failed.items()}
 
     def _satisfied(key: str) -> bool:
         if _available(key):
@@ -704,21 +894,35 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         fallback = credential_fallbacks.get(key)
         return bool(fallback and _available(fallback))
 
+    # Not judged by the lookup above: a server gets these from fewer places.
+    further: set[str] = set()
+    for config in used:
+        missing = missing_vars(config)
+        if kept := [name for name in missing if is_held_back(config, name)]:
+            why = f"{', '.join(kept)}: {config.unused_vars[kept[0]]}"
+            held[config.name] = (why, var_hint(config, kept[0]))
+        if missing := [name for name in missing if name not in kept]:
+            further.update(missing)
+            keys = {*required_by_server.get(config.name, ()), *missing}
+            required_by_server[config.name] = sorted(keys)
+    required_keys = sorted({*required_keys, *further})
     missing_keys = sorted(
-        key for key in required_keys if not _satisfied(key) and key not in unavailable
+        key
+        for key in required_keys
+        if key in further or (not _satisfied(key) and key not in unavailable)
     )
     unavailable_required = {
         key: unavailable[key] for key in required_keys if key in unavailable
     }
 
     return {
-        "ok": len(missing_keys) == 0 and not unavailable_required,
+        "ok": len(missing_keys) == 0 and not unavailable_required and not held,
         "command": "secrets.check",
         "project_root": str(project_root),
         "user_scope": {
             "path": str(user_path),
             "exists": user_path.exists(),
-            "keys": sorted(user_values.keys()),
+            "keys": sorted(k for k in user_values if not is_package_key_name(k)),
         },
         "project_scope": {
             "path": str(project_path),
@@ -729,13 +933,21 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "required_by_server": required_by_server,
         "auth_metadata_by_server": auth_metadata_by_server,
         # Every name the stores hold or a server requires, that the runtime's
-        # lookup would answer -- an exported credential counts.
+        # lookup would answer -- an exported credential counts, and what is
+        # listed as missing does not.
         "available_keys": sorted(
             k
             for k in set(user_values) | set(project_values) | set(required_keys)
-            if _available(k)
+            if _available(k) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
+        # The stored keys of packages that an agent found.
+        "package_keys": _package_keys(user_values),
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).
         "unavailable_keys": dict(sorted(unavailable_required.items())),
+        # Why, and what to write.
+        "unavailable_servers": {
+            name: {"reason": reason, "next_step": next_step}
+            for name, (reason, next_step) in sorted(held.items())
+        },
     }

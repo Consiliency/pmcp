@@ -127,7 +127,8 @@ _EXEMPT_CALLEES: dict[str, tuple[str, str]] = {
     "is_overflow_exception": ("predicate", "client/sse_limits.py"),
     "_warn_unparseable": ("scanned", "policy/policy.py"),
     "record_rejected_arguments": ("scanned", "scoped_advisor_audit.py"),
-    # parsing.py: a MarkedYAMLError's mark, for its line and column.
+    # parsing.py: a MarkedYAMLError's mark, or a ReaderError's index, for its
+    # line and column.
     "_yaml_position": ("fields", "parsing.py"),
     "_iter_leaf_exceptions": ("passthrough", "client/manager.py"),
     "_probe_exception_leaves": ("passthrough", "client/probe.py"),
@@ -135,6 +136,7 @@ _EXEMPT_CALLEES: dict[str, tuple[str, str]] = {
     "parse_url_elicitation_error": ("guarded", "auth.py"),
     "pyjwt_text": ("guarded", "auth.py"),
     "_handshake_error": ("scanned", "client/manager.py"),
+    "_refused_connection": ("scanned", "client/manager.py"),
     # feedback_egress.py: classify a transport failure by its type, status
     # and headers only.
     "_classify_http_error": ("fields", "feedback_egress.py"),
@@ -1736,7 +1738,15 @@ async def test_gateway_invoke_reads_no_elicitation_from_a_rejected_value(
 
 #: The attributes a ``fields`` exemption may read: an HTTP status and the
 #: response's header map (`urllib.error.HTTPError`).
-_FIELD_ATTRIBUTES = {"code", "headers", "status", "problem_mark", "context_mark"}
+_FIELD_ATTRIBUTES = {
+    "code",
+    "headers",
+    "status",
+    "problem_mark",
+    "context_mark",
+    # PyYAML's `ReaderError.position`: the index of the refused character.
+    "position",
+}
 
 
 def test_every_fields_exemption_reads_only_its_fields() -> None:

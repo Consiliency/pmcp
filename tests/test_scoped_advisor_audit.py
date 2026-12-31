@@ -816,7 +816,7 @@ async def test_gate_rejection_with_a_dead_sink_fails_closed(tmp_path: Path) -> N
         "error": True,
         "message": "Scoped advisor audit channel failed",
     }
-    assert not result.is_error
+    assert result.is_error is True
 
 
 def _first_error(instance: Any, schema: dict[str, Any]) -> jsonschema.ValidationError:

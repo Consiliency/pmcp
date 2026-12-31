@@ -526,10 +526,10 @@ _GATE_EXPECTED: dict[tuple[Any, str], str] = {
     ("optional", "disabled"): "sync",
     ("forbidden", "absent"): "sync",
     ("forbidden", "enabled"): "refused",
-    ("forbidden", "disabled"): "refused",
+    ("forbidden", "disabled"): "sync",
     (None, "absent"): "sync",
     (None, "enabled"): "refused",
-    (None, "disabled"): "refused",
+    (None, "disabled"): "sync",
 }
 _GATE_CASES = [
     (support, arg, reply)
@@ -852,7 +852,7 @@ def test_seconds_survive_every_revalidation_unchanged() -> None:
     )
     output = GatewayTools(
         client_manager=manager, policy_manager=PolicyManager()
-    )._sanitize_task_for_output(again)
+    )._sanitize_task_for_output(again, "srv")
     for task in (record, again, output):
         assert (task.ttl, task.poll_interval) == (1.5, 0.25), task
         assert task.unusable_fields == []
@@ -1040,11 +1040,11 @@ TASK_MODEL_CONSTRUCTIONS: dict[tuple[str, str, str, str], tuple[str, str]] = {
         "a list of _sanitize_task_for_output results",
     ),
     ("tools/handlers.py", "tasks_get", "TasksGetOutput", "call"): (
-        "task=self._sanitize_task_for_output(task)",
+        "task=self._sanitize_task_for_output(task, parsed.server_name)",
         "the record ClientManager.get_task returned",
     ),
     ("tools/handlers.py", "tasks_result", "TasksResultOutput", "call"): (
-        "task=self._sanitize_task_for_output(task) if task is not None else None",
+        "task=self._sanitize_task_for_output(task, parsed.server_name) if task is not None else None",
         "the registry record",
     ),
     ("tools/handlers.py", "tasks_cancel", "TasksCancelOutput", "call"): (

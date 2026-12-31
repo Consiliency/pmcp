@@ -1,5 +1,8 @@
 # Detailed plan: re-record the operator's trust approval when startup-policy rewrites `.mcp.json` (#253)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#282). Unticked boxes below
+> were never updated.
+
 ## Task
 `pmcp startup add/set --source project` (→ `config/loader.py::set_startup_policy`) rewrites the project `.mcp.json` via `_atomic_write_json`, changing its bytes. v13 trust approval is **content-keyed** (`trust_store.is_approved(path, content)` matches a SHA-256 of the exact bytes). So an operator write silently invalidates the operator's own prior `pmcp trust approve <.mcp.json>`, and the next startup refuses the now-unrecognised file with the consent gate's "not approved" message.
 

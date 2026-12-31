@@ -55,7 +55,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from pmcp import trust_store
+from pmcp import server_approvals, trust_store
 from pmcp.manifest import npm_resolver, package_identity, registry, version_checker
 from pmcp.manifest import loader as manifest_loader
 from pmcp.transport import http as transport_http
@@ -395,6 +395,31 @@ def isolate_cwd(
     yield isolated
 
 
+@pytest.fixture(autouse=True)
+def allow_servers(
+    request: pytest.FixtureRequest, isolate_trust_store: None
+) -> Callable[..., None]:
+    """Allow marked catalog servers, as `pmcp trust approve-server` does.
+
+    The one way for a test to have such a server on. Autouse only so that
+    ``@pytest.mark.allow_servers("github")`` works on its own: without the mark
+    nothing is allowed. Request the fixture to allow one in the middle of a test.
+    A test or fixture that moves HOME calls it again, for the names in the mark.
+    """
+    marked = [
+        name
+        for mark in request.node.iter_markers("allow_servers")
+        for name in mark.args
+    ]
+
+    def allow(*names: str) -> None:
+        if marked or names:
+            server_approvals.approve_servers([*marked, *names])
+
+    allow()
+    return allow
+
+
 @pytest.fixture
 def approve_project_file() -> Callable[[Path], None]:
     """Approve a project file's *current* bytes, the way an operator would.
@@ -518,6 +543,21 @@ def _no_live_npm_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]
         f"a test reached the npm registry: {attempts}; "
         "use the fake_npm_registry fixture"
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_mcp_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MCP Registry lists nothing, unless a test stubs it itself.
+
+    ``gateway.register_discovered_server`` asks it which package registry a
+    package is in, so a test would otherwise depend on that day's listing. A
+    direct call of ``registry.fetch_registry_servers`` is not affected.
+    """
+
+    async def _empty(endpoint: str, **_: Any) -> registry.RegistryCache:
+        return registry.RegistryCache("registry-cache.v1", endpoint, "never")
+
+    monkeypatch.setattr("pmcp.tools.handlers.fetch_registry_servers", _empty)
 
 
 @pytest.fixture(autouse=True)

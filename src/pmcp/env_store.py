@@ -33,10 +33,16 @@ from pmcp.credential_state import (
     STORE_UNREADABLE as STORE_UNREADABLE,
     CredentialUnavailableError as CredentialUnavailableError,
 )
+from pmcp.package_keys import (
+    is_package_key_name,
+    storage_name,
+    withheld_from_found,
+)
 from pmcp.store_lock import StoreLock, StoreLockError, store_write_lock
 
 if TYPE_CHECKING:
     from pmcp.home_identity import HomePin
+    from pmcp.types import ResolvedServerConfig
 
 ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -418,6 +424,8 @@ class _RootEntry:
     sources: tuple[tuple[str, object], ...]
     #: The root directory's ``st_ctime_ns`` when the entry was built.
     stamp: object = None
+    #: Every ``(name, value)`` of the files, also one an earlier file hides.
+    pairs: frozenset[tuple[str, str]] = frozenset()
 
 
 _REPO_CREDENTIALS: dict[object, _RootEntry] = {}
@@ -588,6 +596,7 @@ def _build_root_entry(root: Path) -> _RootEntry:
     changed in between is recorded as changed, so the next lookup rebuilds.
     """
     values: dict[str, str] = {}
+    pairs: set[tuple[str, str]] = set()
     sources: list[tuple[str, object]] = []
     stamp = _root_stamp(root)
     # In the home directory, or above it, a `.env` is the operator's own
@@ -614,7 +623,8 @@ def _build_root_entry(root: Path) -> _RootEntry:
                     store_path, describe_ignored_store_env_var(key, store_path.name)
                 )
             values.setdefault(key, value)
-    return _RootEntry(root=root, values=values, sources=tuple(sources), stamp=stamp)
+            pairs.add((key, value))
+    return _RootEntry(root, values, tuple(sources), stamp, frozenset(pairs))
 
 
 def _root_entry(root: Path | None) -> _RootEntry | None:
@@ -656,7 +666,7 @@ def _root_entry(root: Path | None) -> _RootEntry | None:
 PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
     {
         # Where files are: Path.home()/expanduser, tempfile, XDG and Windows
-        # profile directories, the uv tool directory, PMCP's own paths.
+        # profile directories, uv's tool directory and env file, PMCP's own paths.
         "HOME",
         "USERPROFILE",
         "HOMEDRIVE",
@@ -672,6 +682,7 @@ PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
         "TEMP",
         "TMP",
         "UV_TOOL_DIR",
+        "UV_ENV_FILE",
         # systemd's credential directory: where the 1Password service-account
         # token is read from (Consiliency/pmcp#487 plan 3.1). Captured once at
         # startup, then removed from the environment.
@@ -1203,6 +1214,8 @@ def credential_value(
     operator's exported ``BRAVE_API_KEY=""`` is never filled from a project file.
     A name absent from the user store (deleted, or never there) continues to
     the next layer, exactly as after a restart (plan section 9).
+    A blank value or an unfilled placeholder (``${NAME}``, or ``$KEY`` for the
+    ``key`` itself) is no credential either, whichever source has it.
     A name a repository may not supply (:func:`repository_may_supply`: pmcp's
     own variables in any case, any ``*_proxy``, code-loading and package-manager
     families) is never answered from a repository source.
@@ -1261,7 +1274,30 @@ def credential_value_sourced(
     startup_files: bool = True,
     root: Path | None = None,
 ) -> SourcedValue | None:
-    """:func:`credential_value`, with the layer that answered (``value.source``).
+    """:func:`credential_value`, with the layer that answered (``value.source``)."""
+    from pmcp.manifest.loader import is_usable_credential_value
+
+    value = credential_as_set(
+        key,
+        environ=environ,
+        repository=repository,
+        startup_files=startup_files,
+        root=root,
+    )
+    return value if is_usable_credential_value(value, key) else None
+
+
+def credential_as_set(
+    key: str,
+    *,
+    environ: bool = True,
+    repository: Mapping[str, str] | None = None,
+    startup_files: bool = True,
+    root: Path | None = None,
+) -> SourcedValue | None:
+    """What the first source that has ``key`` holds, also when it is blank or an
+    unfilled placeholder. For :func:`credential_value_sourced`, and for a
+    diagnosis that says so.
 
     Source kinds: ``environment`` (the process environment, whoever set it),
     ``home_dotenv``, ``auth_connect_project``, ``user_store`` (the live user
@@ -1278,8 +1314,13 @@ def credential_value_sourced(
     never answered from the environment: the startup load removes these names,
     but a program that uses pmcp as a library can set one afterwards. A lookup
     that finds one there raises ``op_name_not_allowed`` (plan 3.1).
+
+    The key of a package that an agent found is never answered here, whoever
+    asks: only :func:`package_key_values` reads one.
     """
     ensure_startup_load()
+    if is_package_key_name(key):
+        return None
     if environ:
         if key in os.environ and _is_op_control_name(key):
             raise CredentialUnavailableError(OP_NAME_NOT_ALLOWED)
@@ -1314,6 +1355,33 @@ def credential_value_sourced(
             value = entry.values[key]
             return SourcedValue(value, "project_files") if value else None
     return None
+
+
+def package_key_values(package: str, variables: Iterable[str]) -> dict[str, str]:
+    """The values stored for the npm ``package``, by ``variable``: THE lookup for
+    a server that an agent found. A variable with none is left out. For no
+    ``variables`` the store is not read.
+
+    Only the user's store counts, as it is now. Nothing else is asked, and the
+    plain name never. The value is taken as it is written: a ``${...}`` in it
+    would bring in another key. Raises :class:`CredentialUnavailableError` when
+    the store cannot be read, or holds a secret reference for one of them.
+    """
+    from pmcp.manifest.loader import is_usable_credential_value
+
+    if not (names := tuple(variables)):
+        return {}
+    stored = _read_user_store_live() or {}
+    found = {name: stored.get(storage_name(package, name)) for name in names}
+    if any(
+        value is not None and _is_reference_shaped(value) for value in found.values()
+    ):
+        raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
+    return {
+        name: value
+        for name, value in found.items()
+        if value is not None and is_usable_credential_value(value, name)
+    }
 
 
 def credential_unavailable_reason(
@@ -1478,6 +1546,7 @@ def reset_startup_load() -> None:
     _ENV_ORIGINS.clear()
     _SKIPPED_REFERENCES.clear()
     _STARTUP_USER_STORE_NAMES.clear()
+    _PASSED_OVER.clear()
     _LIVE_USER_STORE = None
 
 
@@ -1745,6 +1814,17 @@ _SKIPPED_REFERENCES: dict[str, EnvOrigin] = {}
 _STARTUP_USER_STORE_NAMES: set[str] = set()
 
 
+#: Names the startup load found with a value in an operator file but did not
+#: take, because the variable was set already (also when it is set but empty),
+#: with the first such file.
+_PASSED_OVER: dict[str, EnvOrigin] = {}
+
+
+def passed_over(name: str) -> EnvOrigin | None:
+    """The operator file whose value for ``name`` the environment hides, if any."""
+    return _PASSED_OVER.get(name)
+
+
 def startup_user_store_names() -> frozenset[str]:
     """Names (never values) the startup load found in the user store."""
     return frozenset(_STARTUP_USER_STORE_NAMES)
@@ -1772,9 +1852,13 @@ def _load_operator_text(text: str, name: str, origin: EnvOrigin) -> None:
     from dotenv import dotenv_values
 
     for key, value in dotenv_values(stream=io.StringIO(text)).items():
+        if is_package_key_name(key):
+            continue  # read from the store when its package starts, never kept
         if origin == "user_store" and value is not None:
             _STARTUP_USER_STORE_NAMES.add(key)
         if value is None or key in os.environ:
+            if value and value.strip():
+                _PASSED_OVER.setdefault(key, origin)
             continue
         if _SKIPPED_REFERENCES.get(key) == "home_dotenv":
             continue  # a skipped ``~/.env`` reference still shadows the store
@@ -1811,7 +1895,13 @@ def _operator_owned_directory(directory: Path) -> bool:
 
 
 def home_dotenv_names() -> frozenset[str]:
-    """The names the operator's ``~/.env`` sets NOW: never their values.
+    """The names the operator's ``~/.env`` sets NOW: never their values."""
+    return frozenset(name for name, _value in _home_dotenv_pairs())
+
+
+def _home_dotenv_pairs() -> set[tuple[str, str]]:
+    """What the operator's ``~/.env`` sets NOW, each value as it is written and
+    as a shell that loads the file has it.
 
     Read from the file, not from this process's environment (whose external
     values hide what the file sets): the file the startup load finds, when it
@@ -1827,7 +1917,7 @@ def home_dotenv_names() -> frozenset[str]:
     home = optional_home_path(".env")
     if home is not None and home not in candidates:
         candidates.append(home)
-    names: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
     for path in candidates:
         if not _operator_owned_directory(path.parent):
             continue  # a repository's: never loaded into the environment
@@ -1836,9 +1926,10 @@ def home_dotenv_names() -> frozenset[str]:
         except (OSError, ValueError) as exc:
             raise CredentialUnavailableError(STORE_UNREADABLE) from exc
         if text is not None:
-            parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
-            names.update(key for key in parsed if parsed[key] is not None)
-    return frozenset(names)
+            for expand in (False, True):
+                parsed = dotenv_values(stream=io.StringIO(text), interpolate=expand)
+                pairs.update((k, v) for k, v in parsed.items() if v is not None)
+    return pairs
 
 
 def load_discovered_dotenv(path: Path) -> None:
@@ -1891,7 +1982,8 @@ def child_process_env(
         for name in [
             n
             for n in env
-            if _never_loaded_name(n) and n.upper() not in ("HOME", "USERPROFILE")
+            if (_never_loaded_name(n) and n.upper() not in ("HOME", "USERPROFILE"))
+            or is_package_key_name(n)
         ]:
             env.pop(name, None)
     if overlay:
@@ -2453,12 +2545,22 @@ def first_party_skills_switch_on() -> bool:
     return switch is not None and switch != "0"
 
 
-def describe_ignored_trust_env_var(variable: str, path: str) -> str:
-    """Operator-safe log line: a trust-bearing env var from a project file was ignored.
+def describe_operator_file(origin: EnvOrigin | None) -> str:
+    """The file behind an origin (:func:`env_origin`), for a person to find."""
+    if origin == "user_store":
+        return "your credential store (~/.config/pmcp/pmcp.env)"
+    if origin == "home_dotenv":
+        return "~/.env (or a .env in a folder above your home directory)"
+    return "a file that pmcp loaded"
 
-    Names the variable and the path it pointed at, and says the value was ignored
-    because it came from a project file rather than the operator's environment. The
-    path is agent- or checkout-controlled text, so it is rendered through
+
+def describe_ignored_trust_env_var(variable: str, path: str) -> str:
+    """Operator-safe log line: a trust-bearing env var from a loaded file was ignored.
+
+    Names the variable, the path it pointed at and the file that set it
+    (:func:`env_origin`), and says where the setting has to come from. No project
+    file is among them: none reaches the environment (:func:`load_store`). The
+    path is text from a file, so it is rendered through
     :func:`pmcp.provision_gate.operator_safe` (escape every non-printable, then
     ``shlex.quote``) before it reaches a terminal. Imported inside the function so
     ``env_store`` -- a low-level module many others import -- keeps no import-time
@@ -2466,10 +2568,11 @@ def describe_ignored_trust_env_var(variable: str, path: str) -> str:
     """
     from pmcp.provision_gate import operator_safe
 
+    file = describe_operator_file(env_origin(variable))
     return (
-        f"Ignoring {variable}={operator_safe(path)}: it was set by a project file "
-        f"(.env or .env.pmcp) rather than exported in the operator's environment, "
-        f"so pmcp will not let a checkout redirect itself through it."
+        f"Ignoring {variable}={operator_safe(path)}: it was set by {file}. pmcp takes "
+        f"this setting only from the environment it is started in, so export it in "
+        f"the shell or service that starts pmcp."
     )
 
 
@@ -2532,8 +2635,45 @@ def managed_secret_keys_strict(project: Path | None = None) -> set[str]:
     return keys
 
 
+def _set_in_files(project: Path | None) -> set[tuple[str, str]]:
+    """What ``~/.env`` and the project's files set, without the names no project
+    file may set (``PATH``, a proxy): there a file would decide more than who
+    gets a key."""
+    pairs: set[tuple[str, str]] = set()
+    with contextlib.suppress(CredentialUnavailableError):
+        pairs |= _home_dotenv_pairs()
+    entry = _root_entry(project)
+    if entry is not None:
+        pairs |= entry.pairs
+    return {pair for pair in pairs if repository_may_supply(pair[0])}
+
+
+def _catalog_key_names(project: Path | None) -> set[str]:
+    """Every name that pmcp knows as the name of a catalog server's key."""
+    from pmcp.manifest.loader import (
+        child_credential_names,
+        load_manifest,
+        shipped_servers,
+    )
+    from pmcp.remote_auth import collect_remote_header_env_vars
+
+    names: set[str] = set()
+    servers = list(shipped_servers().values())
+    # Without a readable overlay, pmcp's own catalog still counts.
+    with contextlib.suppress(Exception):
+        servers += load_manifest(project_root=project).servers.values()
+    for server in servers:
+        names.update(child_credential_names(server))
+        names.update(collect_remote_header_env_vars(server.headers))
+    return names
+
+
 def sanitized_subprocess_env(
-    own_env: Mapping[str, str] | None = None, project: Path | None = None
+    own_env: Mapping[str, str] | None = None,
+    project: Path | None = None,
+    *,
+    withheld: Collection[str] = (),
+    found: bool = False,
 ) -> dict[str, str]:
     """Build the environment for a downstream server subprocess.
 
@@ -2553,7 +2693,10 @@ def sanitized_subprocess_env(
     after the strip.
 
     Note: secrets the operator exported into their shell are still inherited --
-    deliberately, and out of scope here.
+    deliberately, and out of scope here -- except the names in ``withheld``
+    (``ResolvedServerConfig.withheld_env``): the generic variable this server
+    reads its key from (``ACCESS_TOKEN``), where an exported value may be another
+    service's key and the server would send it to its own vendor.
 
     No repository file decides what is stripped (Consiliency/pmcp#372 round
     11, board round 10 grok F001). The strip used to include every NAME the
@@ -2566,19 +2709,71 @@ def sanitized_subprocess_env(
     by provenance, the keys pmcp itself put into this environment -- a
     credential ``auth_connect`` set, whichever store it wrote
     (:func:`pmcp_introduced_keys`), and what a ``~/.env`` the startup walk
-    loaded introduced (:func:`dotenv_sourced_keys`). ``project`` no longer
-    changes the result; it is kept for callers.
+    loaded introduced (:func:`dotenv_sourced_keys`). ``project`` changes the
+    result only for a ``found`` server.
+
+    ``found`` (``ResolvedServerConfig.found``): an agent found and registered
+    this server. It inherits nothing that looks like a key or that pmcp knows as
+    one, exported or not (``package_keys.withheld_from_found``). Its own keys
+    are in ``own_env``: those stored for its package.
     """
-    del project  # see above: a project store contributes nothing to strip
     env = child_process_env()
     strip = (
         operator_managed_secret_keys() | pmcp_introduced_keys() | dotenv_sourced_keys()
     )
-    for key in strip:
+    if found:
+        known, files = _catalog_key_names(project), _set_in_files(project)
+        strip = strip.union(withheld_from_found(env, known, files))
+    for key in (*strip, *withheld):
         env.pop(key, None)
     if own_env:
         env.update(own_env)
     return env
+
+
+#: Read by the programs that download a package, besides the paths, proxies and
+#: certificates of :data:`PATH_AND_TRUST_ENV_VARS`.
+_FOR_THE_DOWNLOAD = re.compile(
+    r"(?:UV|PIP|NPM|CARGO|DOCKER)_\w+|SYSTEMROOT"
+    r"|NODE_(?:AUTH_TOKEN|EXTRA_CA_CERTS|USE_SYSTEM_CA)",
+    re.IGNORECASE,
+)
+
+
+def _for_the_download(name: str) -> bool:
+    if _PMCP_NAMESPACE.match(name):
+        return False
+    return bool(_FOR_THE_DOWNLOAD.fullmatch(name)) or is_pmcp_environment_name(name)
+
+
+def download_env(
+    config: ResolvedServerConfig,
+    secrets: Mapping[str, str],
+    named: Collection[str],
+    project: Path | None = None,
+) -> dict[str, str]:
+    """The environment that only downloads a local server's package: that of a
+    start, without what the server's entry or an overlay sets, what pmcp looked up
+    for it, what its references resolved to (``secrets``) and the variables its
+    catalog entry names (``named``), exported or not.
+
+    What the download may need stays, by its name: the settings of the package
+    managers, paths, proxies and certificates. Another exported variable stays
+    unless its value is one of those left out, of 8 characters or more: other
+    settings have a short one, such as ``true``, too.
+    """
+    own = {**(getattr(config.config, "env", None) or {}), **secrets}
+    lookup = config.credential_lookup
+    keys = set(lookup.fills if lookup is not None else ())
+    keys.update(name for name in named if not _for_the_download(name))
+    needed = {k: v for k, v in own.items() if k not in keys and _for_the_download(k)}
+    names = keys.union(own).difference(needed)
+    values = {own.get(name) or os.environ.get(name) or "" for name in names}
+    values = {value for value in values if len(value) >= 8}
+    withheld = {*config.withheld_env, *names}
+    env = sanitized_subprocess_env(needed, project, withheld=withheld)
+    env.pop("UV_ENV_FILE", None)  # names a file with more variables
+    return {k: v for k, v in env.items() if v not in values or _for_the_download(k)}
 
 
 def set_env_value(

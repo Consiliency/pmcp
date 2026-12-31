@@ -3699,16 +3699,16 @@ class TestCapabilityAndProvision:
             version="1.0",
             cli_alternatives={},
             servers={
-                "browser-use": ServerConfig(
-                    name="browser-use",
-                    description="Browser Use",
-                    keywords=["browser-use"],
+                "needs-key": ServerConfig(
+                    name="needs-key",
+                    description="Needs a key",
+                    keywords=["needs-key"],
                     install={},
                     command="uvx",
-                    args=["--from", "browser-use[cli]", "browser-use", "--mcp"],
+                    args=["--from", "needs-key-mcp", "needs-key"],
                     requires_api_key=True,
                     env_var="OPENAI_API_KEY",
-                    env_instructions="Set OPENAI_API_KEY or ANTHROPIC_API_KEY",
+                    env_instructions="Set OPENAI_API_KEY",
                 )
             },
             discovery_queue_path=".mcp-gateway/discovery_queue.json",
@@ -3717,18 +3717,17 @@ class TestCapabilityAndProvision:
         monkeypatch.setattr("pmcp.tools.handlers.load_manifest", lambda **_k: manifest)
         monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: [])
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         # Prevent the credential lookup from reading the user store on disk
         monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
 
-        result = await gateway_tools.provision({"server_name": "browser-use"})
+        result = await gateway_tools.provision({"server_name": "needs-key"})
 
         assert result.ok is False
         assert result.needs_api_key is True
         assert result.auth_required is True
         assert result.auth_mode == "api_key"
         assert result.auth_state == "missing_auth"
-        assert result.alternative_env_vars == ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+        assert result.alternative_env_vars == ["OPENAI_API_KEY"]
 
     @pytest.mark.asyncio
     async def test_auth_connect_stores_credential(self, tmp_path: Path, monkeypatch):
@@ -3744,13 +3743,13 @@ class TestCapabilityAndProvision:
             version="1.0",
             cli_alternatives={},
             servers={
-                "browser-use": ServerConfig(
-                    name="browser-use",
-                    description="Browser Use",
-                    keywords=["browser-use"],
+                "needs-key": ServerConfig(
+                    name="needs-key",
+                    description="Needs a key",
+                    keywords=["needs-key"],
                     install={},
                     command="uvx",
-                    args=["browser-use"],
+                    args=["needs-key"],
                     requires_api_key=True,
                     env_var="OPENAI_API_KEY",
                     env_instructions="Set OPENAI_API_KEY",
@@ -3766,7 +3765,7 @@ class TestCapabilityAndProvision:
 
         result = await gateway_tools.auth_connect(
             {
-                "server_name": "browser-use",
+                "server_name": "needs-key",
                 "credential": "test-token",
                 "scope": "user",
             }
@@ -4290,6 +4289,8 @@ class TestCapabilityAndProvision:
 
         assert result.ok is False
         assert result.auth_state == "elicitation_required"
+        # The user has to open a page: no technical failure.
+        assert result.feedback_hint is None
         assert result.url_elicitations
         assert "secret" not in result.url_elicitations[0].url
         events = (await gateway_tools.health()).audit_events or []
@@ -4372,6 +4373,7 @@ class TestCapabilityAndProvision:
         assert result.ok is False
         assert result.auth_state == "elicitation_required"
         assert result.auth_mode == "url_elicitation"
+        assert result.feedback_hint is None
         assert result.url_elicitations
         assert "secret" not in result.url_elicitations[0].url
         assert result.next_step
@@ -4766,16 +4768,10 @@ class TestSearchRegistryAndRegister:
             ),
         ]
 
-        async def fake_matches(
-            query: str, *, limit: int = 8
-        ) -> list[RegistryServerEntry]:
-            return fake_entries[:limit]
+        async def fake_load(*search: str) -> RegistryCache:
+            return RegistryCache("v", "endpoint", "never", servers=fake_entries)
 
-        monkeypatch.setattr(
-            gateway_tools,
-            "_registry_matches",
-            fake_matches,
-        )
+        monkeypatch.setattr(gateway_tools, "_load_registry_candidates", fake_load)
 
         result = await gateway_tools.search_registry({"query": "github"})
 
@@ -4844,12 +4840,10 @@ class TestSearchRegistryAndRegister:
     async def test_search_registry_handles_empty_results(
         self, gateway_tools: GatewayTools, monkeypatch
     ) -> None:
-        async def fake_matches(
-            query: str, *, limit: int = 8
-        ) -> list[RegistryServerEntry]:
-            return []
+        async def fake_load(*search: str) -> RegistryCache:
+            return RegistryCache("v", "endpoint", "never")
 
-        monkeypatch.setattr(gateway_tools, "_registry_matches", fake_matches)
+        monkeypatch.setattr(gateway_tools, "_load_registry_candidates", fake_load)
 
         result = await gateway_tools.search_registry({"query": "nonexistent-xyz-tool"})
 
@@ -4880,7 +4874,48 @@ class TestSearchRegistryAndRegister:
         assert "@modelcontextprotocol/server-github@2025.4.8" in config.args
         assert config.requires_api_key is True
         assert config.env_var == "GITHUB_TOKEN"
-        assert "gateway.provision" in (result.next_step or "")
+        assert "gateway.connect_server" in (result.next_step or "")
+
+    @pytest.mark.asyncio
+    async def test_auth_connect_names_the_tool_that_starts_the_server(
+        self,
+        gateway_tools: GatewayTools,
+        fake_npm_registry: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A registered server is started by connect_server, not provision."""
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        # Set first, so that the value auth_connect publishes is undone.
+        monkeypatch.setenv("ACME_TOKEN", "")
+        monkeypatch.delenv("ACME_TOKEN")
+        fake_npm_registry["@acme/mcp"] = "1.0.0"
+        await gateway_tools.register_discovered_server(
+            {"package": "@acme/mcp", "server_name": "acme", "env_vars": ["ACME_TOKEN"]}
+        )
+
+        stored = await gateway_tools.auth_connect(
+            {"server_name": "acme", "credential": "acme-test-value"}
+        )
+        assert stored.ok is True
+        assert "gateway.connect_server" in stored.message
+        assert stored.next_step == "gateway.connect_server(server_name='acme')"
+
+        signed_in = {
+            "auth_mode": "url_elicitation",
+            "elicitation_id": "e1",
+            "consent_acknowledged": True,
+        }
+        for server_name, tool in (
+            ("acme", "gateway.connect_server"),
+            ("github", "gateway.provision"),
+        ):
+            result = await gateway_tools.auth_connect(
+                {"server_name": server_name, **signed_in}
+            )
+            assert f"{tool}(server_name=" in (result.next_step or "")
 
     @pytest.mark.asyncio
     async def test_register_then_provision_flow(
@@ -4910,11 +4945,13 @@ class TestSearchRegistryAndRegister:
         # The package gate runs before the credential check (#230), so an
         # unapproved package is refused before any key is asked for. Approve
         # the registered identity so this flow reaches the credential check.
-        approve_package(gateway_tools._discovered_server_identities["github-ext"])
+        approve_package(
+            gateway_tools._discovered_server_identities["github-ext"], ["GITHUB_TOKEN"]
+        )
 
         result = await gateway_tools.provision({"server_name": "github-ext"})
 
-        # Should fail because GITHUB_TOKEN is not set
+        # Should fail because no GITHUB_TOKEN is stored for the package
         assert result.ok is False
         assert result.needs_api_key is True
         assert result.env_var == "GITHUB_TOKEN"
@@ -5177,7 +5214,7 @@ class TestUpdateServerVersionRepair:
         # whenever update_server refuses for any unrelated earlier reason, so
         # on its own it does not pin what it claims (ah board review).
         assert result.package_type == "unknown"
-        assert "uvx --not-a-real-uv-flag some-package" in result.message
+        assert "cannot read its option `--not-a-real-uv-flag`" in result.message
         assert probes == [], (
             "update_server built a probe from a command line whose package is "
             f"unidentifiable -- an unlisted flag's value could be anything: {probes}"
@@ -5233,7 +5270,7 @@ class TestUpdateServerVersionRepair:
         # "could not determine package manager ... Supported managers: npm" --
         # a contradiction from the user's side, since npm IS supported. The
         # real reason is that this command line names no registry package.
-        assert "npm run mcp" in result.message
+        assert "npm run ..." in result.message
         assert probes == [], (
             "update_server executed a probe built from a package.json SCRIPT "
             f"name -- `npx -y mcp@latest` would install from the registry: {probes}"
@@ -5533,11 +5570,7 @@ class TestUpdateServerVersionRepair:
 
         async def _probe_that_changes_the_credential(command, env=None):
             assert env is not None
-            expected = "value" if direction == "drop" else None
-            assert env.get("SECRET_TOKEN") == expected, (
-                f"probe env should start {direction!r}-side: "
-                f"expected {expected!r}, got {env.get('SECRET_TOKEN')!r}"
-            )
+            assert "SECRET_TOKEN" not in env
             monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: after)
             return (True, "ok")
 
@@ -5750,6 +5783,47 @@ class TestUpdateServerVersionRepair:
         assert cache.servers["playwright"].version == "0.1.0"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("recorded", "latest", "said"),
+        [
+            ("0.1.0", "0.2.0", "is 0.2.0; it was 0.1.0 when pmcp last looked."),
+            ("0.2.0", "0.2.0", "is unchanged: 0.2.0."),
+            ("unknown", "0.2.0", "is 0.2.0. pmcp has no earlier one on record"),
+            (None, "0.2.0", "is 0.2.0. pmcp has no earlier one on record"),
+            ("other package", "0.2.0", "is 0.2.0. pmcp has no earlier one on record"),
+            ("0.1.0", None, "could not be looked up"),
+        ],
+    )
+    async def test_update_server_says_what_it_knows_about_the_version(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        recorded: str | None,
+        latest: str | None,
+        said: str,
+    ):
+        """It said "the new version is now active" after every restart."""
+        self._make_manifest_with_playwright(monkeypatch)
+        cache = None if recorded is None else self._make_cache(version=recorded)
+        if cache is not None and recorded == "other package":
+            cache.servers["playwright"].package = "@other/mcp"
+        gt = GatewayTools(
+            client_manager=MockClientManager(),  # type: ignore
+            policy_manager=PolicyManager(),
+            descriptions_cache=cache,
+        )
+        self._wire_success(gt, monkeypatch, latest_version=latest)
+
+        result = await gt.update_server({"server_name": "playwright"})
+
+        assert result.ok is True and result.restarted is True
+        assert f"The newest published version {said}" in result.message
+        assert "now active" not in result.message
+        assert "fetch" not in result.message
+        not_known = latest is None or "no earlier one" in said
+        assert ("not known whether the version changed" in result.message) is not_known
+        assert "pmcp cannot see which version the server runs." in result.message
+
+    @pytest.mark.asyncio
     async def test_update_server_none_latest_version_leaves_old_value(
         self, monkeypatch: pytest.MonkeyPatch
     ):
@@ -5805,7 +5879,45 @@ class TestUpdateServerVersionRepair:
         assert result.ok is False
         assert result.restarted is False
         assert "could not restart" in result.message.lower()
+        assert "is still running as before the update" in result.message
+        assert "not running" not in result.message
         assert cache.servers["playwright"].version == "0.1.0"
+
+    @pytest.mark.asyncio
+    async def test_update_server_says_when_a_failed_restart_left_it_down(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The old process is stopped before the new one starts."""
+        self._make_manifest_with_playwright(monkeypatch)
+        client_manager = MockClientManager()
+        client_manager.set_server_online("playwright")
+
+        async def restart_server(config, *, force=False, task_counts=None):
+            await client_manager.disconnect_server("playwright", force=force)
+            return False, 0, ["the new process ended at once."]
+
+        client_manager.restart_server = restart_server  # type: ignore[method-assign]
+        gt = GatewayTools(
+            client_manager=client_manager,  # type: ignore
+            policy_manager=PolicyManager(),
+        )
+        self._wire_success(gt, monkeypatch, latest_version="0.2.0")
+
+        result = await gt.update_server({"server_name": "playwright"})
+
+        assert result.ok is False and result.restarted is False
+        assert "still" not in result.message
+        assert "ended at once. The server is not running now." in result.message
+        assert "gateway.connect_server(server_name='playwright')" in result.message
+
+    def test_update_server_is_described_without_a_promise(self) -> None:
+        [description] = [
+            tool.description
+            for tool in get_gateway_tool_definitions()
+            if tool.name == "gateway.update_server"
+        ]
+        assert "actually running" not in (description or "")
+        assert "cannot see which version the server runs" in (description or "")
 
     @pytest.mark.asyncio
     async def test_update_server_force_cancels_pending_and_activates(
@@ -6192,6 +6304,11 @@ class TestUpdateServerVersionRepair:
         # pypi/uvx inline == pin.
         assert detect("pypi", "uvx", ["srv==1.2.3"], None, None) == "1.2.3"
         assert detect("pypi", "uvx", ["srv"], None, None) is None
+        assert detect("pypi", "uvx", ["srv@1.2.3"], None, None) == "1.2.3"
+        assert detect("pypi", "uvx", ["--from", "srv@1.2", "x"], None, None) == "1.2"
+        assert detect("pypi", "uvx", ["srv@latest"], None, None) is None
+        assert detect("pypi", "uvx", ["python@3.12", "-m", "x"], None, None) is None
+        assert detect("pypi", "uvx", ["--with", "a@1.2", "srv"], None, None) is None
 
         # Consiliency/pmcp#182: identity and pin must read the SAME uvx token.
         #
@@ -7098,14 +7215,9 @@ class TestUpdateServerAmbientEnvironment:
         async def _probe_that_rotates_the_credential(
             command: list[str], env: dict[str, str] | None = None
         ) -> tuple[bool, str]:
-            # The probe env is built from the config resolved BEFORE the probe;
-            # asserting the old value here is what proves the rotation below
-            # lands strictly inside the probe window rather than before it.
+            # The probe runs without the credential, old or new.
             assert env is not None
-            assert env.get(self._CREDENTIAL_KEY) == "OLD-TOKEN", (
-                f"probe env should carry the pre-rotation credential, "
-                f"got {env.get(self._CREDENTIAL_KEY)!r}"
-            )
+            assert self._CREDENTIAL_KEY not in env
             monkeypatch.setenv(self._CREDENTIAL_KEY, "ROTATED-TOKEN")
             return (True, "ok")
 

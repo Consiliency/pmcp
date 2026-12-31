@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
 import inspect
 import logging
 import os
@@ -104,6 +105,7 @@ from pmcp.provision_gate import (
 )
 from pmcp.tools import handlers as handlers_module
 from pmcp.tools.handlers import GatewayTools
+from pmcp.types import ServerRisk
 
 PLATFORMS = ("mac", "linux", "wsl", "windows")
 
@@ -415,6 +417,15 @@ def _provision_cases(tmp_path: Path) -> list[Case]:
     assert (decision.allowed, decision.reason) == (True, "manifest_backed")
     cases.append(_provision_case("provision:manifest_backed", decision))
 
+    # (2b) A marked catalog server the user has not allowed.
+    marked = dataclasses.replace(
+        _server("shipped", ["-y", "@shipped/server"]),
+        risk=ServerRisk(can=["send"], why="It can send messages."),
+    )
+    decision = evaluate_provision(marked, None, source="manifest", policy=empty)
+    assert (decision.allowed, decision.reason) == (False, "server_not_allowed")
+    cases.append(_provision_case("provision:server_not_allowed", decision))
+
     # (3) Nothing resolvable, so nothing to approve.
     decision = evaluate_provision(
         _server("ghost", ["-y", "ghost-pkg"], package="ghost-pkg"),
@@ -452,6 +463,16 @@ def _provision_cases(tmp_path: Path) -> list[Case]:
     )
     assert (decision.allowed, decision.reason) == (True, "package_approved")
     cases.append(_provision_case("provision:package_approved", decision))
+
+    # (5b) The same package, asking for a key that the approval does not list.
+    asking = dataclasses.replace(
+        _server("pinned", ["-y", "good-pkg@1.2.3"], package="good-pkg"),
+        entry_origin="discovered",
+        package_env_vars=["GOOD_TOKEN"],
+    )
+    decision = evaluate_provision(asking, good, source="configured", policy=empty)
+    assert (decision.allowed, decision.reason) == (False, "keys_not_approved")
+    cases.append(_provision_case("provision:keys_not_approved", decision))
 
     # (6) The policy names it. Recorded approvals are dropped first so this is
     # the rule under test and not rule 5 answering again.

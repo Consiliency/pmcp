@@ -1,5 +1,8 @@
 # Detailed plan: bound and finite-check every numeric task hint — at the gate, from downstream, and on the wire
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#337). Unticked boxes below
+> were never updated.
+
 > Written on main `89559db` (dev0, a team host), worktree `pmcp-298`, branch
 > `plan/298-task-bounds`. Every number below was measured on that tree, or on
 > the spike of this plan applied to it. The spike was then removed, and this PR

@@ -65,7 +65,10 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - fixtures
     host,
 )
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="posix spawns")
+pytestmark = [
+    pytest.mark.skipif(os.name != "posix", reason="posix spawns"),
+    pytest.mark.allow_servers("brightdata", "firecrawl", "filesystem"),
+]
 
 TOOL = "brightdata::search"
 _BRIGHT = {"command": "npx", "args": ["-y", "@brightdata/mcp"]}
@@ -1476,7 +1479,8 @@ def test_an_installed_server_is_adopted_while_its_key_is_there(
 # --------------------------------------------------------------------------- #
 
 _PACKAGES = {
-    "linear": "@modelcontextprotocol/server-linear",
+    "sentry": "@sentry/mcp-server",
+    "todoist": "@todoist/mcp",
     "postgres": "@modelcontextprotocol/server-postgres",
     "notion": "@notionhq/notion-mcp-server",
 }
@@ -1485,7 +1489,7 @@ _PACKAGES = {
 @pytest.fixture
 def no_keys(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
     """None of the manifest's keys these servers have is stored or exported."""
-    for name in (*_PACKAGES, "github"):
+    for name in (*_PACKAGES, "github", "linear"):
         server = load_manifest(project_root=host.root).get_server(name)
         assert server is not None and server.requires_api_key and server.env_var
         monkeypatch.delenv(server.env_var, raising=False)

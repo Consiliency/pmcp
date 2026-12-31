@@ -64,7 +64,7 @@ class TestRealSymbolsRealArity:
 
     def test_manifest_server_to_config_requires_two_args(self) -> None:
         sig = inspect.signature(_manifest_server_to_config)
-        assert list(sig.parameters) == ["server", "env_lookup"]
+        assert list(sig.parameters) == ["server", "env_lookup", "project_root"]
         server = _relaxed_server()
         with pytest.raises(TypeError):
             _manifest_server_to_config(server)  # type: ignore[call-arg]
@@ -78,8 +78,13 @@ class TestRealSymbolsRealArity:
             "env_lookup",
             # Out-parameter for provenance (Consiliency/pmcp#487 plan 3.2.3).
             "sources",
+            # Which variables get the key, for a server with a generic one;
+            # keyword-only.
+            "fills",
         ]
         assert sig.parameters["sources"].default is None
+        assert sig.parameters["fills"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert sig.parameters["fills"].default is None
         # The credential lookup of the project the config is loaded for
         # (Consiliency/pmcp#372 round 9), required: no implicit project.
         assert sig.parameters["env_lookup"].default is inspect.Parameter.empty

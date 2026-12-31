@@ -7,6 +7,9 @@ roadmap_sha256: 3e07c3a7e8ca6399747a99b81f7575b58dc48ed79af11ef428715a78784342b7
 
 # MATCHFIX: Matcher Scoring Regression
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`18bdec9`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase MATCHFIX implements Phase 3 of `specs/phase-plans-v8.md`: re-tune the capability matcher so representative real user queries resolve to the correct server against the shipped `src/pmcp/manifest/manifest.yaml`, with tests that use the real manifest instead of the synthetic `create_test_manifest()` fixture.

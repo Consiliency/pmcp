@@ -7,6 +7,9 @@ roadmap_sha256: 2f03c6f3c01d903e55b87bdbe4ca8b9b25fcbb318a48a30161d35cd6b76b3be0
 
 # P1: Release-guard hardening
 
+> **Status (2026-12-26):** shipped in 1.22.0 (Consiliency/pmcp#122). Unticked
+> boxes below were never updated.
+
 ## Context
 
 `pmcp`'s `.github/workflows/test.yml` currently declares four jobs — `test` (3.10/3.11/3.12 matrix), `install-smoke`, `lint`, `typecheck` — and two triggers, `push: [main]` and `pull_request: [main]`. Three of the four guards this phase requires are missing: there is no `min-version-smoke`, no `schedule:`/`workflow_dispatch:`, and no test pinning `pmcp.__version__` against distribution metadata. `install-smoke` (added in #111) already exists and already works.

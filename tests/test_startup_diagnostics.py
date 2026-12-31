@@ -8,18 +8,32 @@ import asyncio
 import logging
 import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
+import anyio
+import mcp.types as mcp_types
 import pytest
+from mcp.shared.message import SessionMessage
 
 import pmcp.client.manager as manager_module
-from pmcp.client.manager import ClientManager, DownstreamError, ServerStartError
+from pmcp.client.manager import (
+    ClientManager,
+    DownstreamError,
+    ManagedClient,
+    ServerStartError,
+    _StartSuperseded,
+)
 from pmcp.client.result_guard import UnsupportedProtocolVersion
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools import handlers
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
     LocalMcpServerConfig,
+    RemoteMcpServerConfig,
     ResolvedServerConfig,
 )
 from tests._timing import eventually
@@ -58,7 +72,13 @@ for line in sys.stdin:
         os._exit(4)
     elif mode == "refuses":
         reply = {"error": {"code": -32000, "message": "sign in first"}}
+    elif message["method"] == "tools/list":
+        reply = {"result": {"tools": [{"name": "t", "inputSchema": {}}]}}
+    else:
+        reply = {"error": {"code": -32601, "message": "no such method"}}
     print(json.dumps({"jsonrpc": "2.0", "id": message["id"], **reply}), flush=True)
+    if mode == "lists-then-exits" and message["method"] == "tools/list":
+        os._exit(4)
 """
 
 
@@ -91,6 +111,8 @@ _ENDINGS = [
     ("noisy", "phase: initialize, exit status 1"),
     ("quiet", "phase: initialize, exit status 3"),
     ("listing", "phase: list, exit status 4"),
+    # It had answered `tools/list`, and was shown as online.
+    ("lists-then-exits", "phase: list, exit status 4"),
     pytest.param(
         "killed",
         "phase: initialize, ended by signal SIGKILL",
@@ -278,6 +300,160 @@ async def test_an_adopted_server_that_exits_is_reported_the_same_way() -> None:
         await manager.adopt_process(NAME, process, _config("quiet"))
     assert "failed to start (phase: initialize, exit status 5)" in str(failed.value)
     assert manager._clients == {}
+
+
+async def _spawned(mode: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _SERVER,
+        mode,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+async def test_a_server_that_exits_after_its_tools_list_is_not_online(
+    adopted: bool,
+) -> None:
+    manager = ClientManager()
+    config = _config("lists-then-exits")
+    if adopted:
+        with pytest.raises(ServerStartError) as failed:
+            await manager.adopt_process(
+                NAME, await _spawned("lists-then-exits"), config
+            )
+        error = str(failed.value)
+    else:
+        (error,) = await manager.connect_server(config, retry=False)
+    assert "failed to start (phase: list, exit status 4)" in error
+    assert not manager.is_server_online(NAME)
+    assert manager.get_all_tools() == []
+    assert manager._clients == {}
+    # A failed start, not a lost connection: nothing reconnects by itself.
+    assert manager._reconnect_tasks == {}
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+async def test_a_server_with_tools_only_that_stays_up_still_connects(
+    adopted: bool,
+) -> None:
+    """The control: it answers `resources/list` and `prompts/list` with an
+    error, which is ordinary."""
+    manager = ClientManager()
+    config = _config("tools-only")
+    if adopted:
+        await manager.adopt_process(NAME, await _spawned("tools-only"), config)
+    else:
+        assert await manager.connect_server(config, retry=False) == []
+    assert manager.is_server_online(NAME)
+    assert [tool.tool_name for tool in manager.get_all_tools()] == ["t"]
+    await manager.disconnect_all()
+
+
+@pytest.mark.parametrize("ends", [True, False])
+async def test_a_remote_stream_that_ends_during_the_listing_is_not_online(
+    ends: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``ends`` the read stream closes once all three listings were
+    asked for and only `tools/list` was answered. Without it, the control:
+    the other two are answered with errors and the stream stays open."""
+
+    @asynccontextmanager
+    async def transport(*_args: Any, **_: Any) -> AsyncIterator[tuple[Any, Any]]:
+        to_pmcp, read_stream = anyio.create_memory_object_stream[Any](16)
+        asked: set[str] = set()
+
+        async def send(sent: SessionMessage) -> None:
+            message = sent.message.model_dump(by_alias=True, exclude_unset=True)
+            if "id" not in message:
+                return
+            method = message["method"]
+            asked.add(method)
+            reply: dict[str, Any] | None = None
+            if method == "initialize":
+                reply = {
+                    "result": {
+                        "protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "s", "version": "1"},
+                    }
+                }
+            elif method == "tools/list":
+                reply = {"result": {"tools": [{"name": "t", "inputSchema": {}}]}}
+            elif not ends:
+                reply = {"error": {"code": -32601, "message": "no such method"}}
+            if reply is not None:
+                frame = {"jsonrpc": "2.0", "id": message["id"], **reply}
+                # Without a turn of the loop: the reply is on the stream
+                # before anything can close it.
+                to_pmcp.send_nowait(
+                    SessionMessage(
+                        mcp_types.jsonrpc_message_adapter.validate_python(frame)
+                    )
+                )
+            if ends and {"tools/list", "resources/list", "prompts/list"} <= asked:
+                await to_pmcp.aclose()
+
+        try:
+            yield read_stream, SimpleNamespace(send=send)
+        finally:
+            await to_pmcp.aclose()
+            await read_stream.aclose()
+
+    monkeypatch.setattr(manager_module, "sse_client", transport)
+    manager = ClientManager()
+    config = ResolvedServerConfig(
+        name=NAME,
+        source="custom",
+        config=RemoteMcpServerConfig(type="sse", url="https://remote.invalid/sse"),
+    )
+    errors = await manager.connect_server(config, retry=False)
+    if ends:
+        reason = (
+            f"Server {NAME} closed its connection while it was listing its "
+            "tools, resources and prompts"
+        )
+        assert len(errors) == 1 and reason in errors[0], errors
+        status = manager.get_server_status(NAME)
+        assert status is not None and reason in (status.last_error or "")
+        assert manager.get_all_tools() == []
+        assert manager._clients == {}
+        assert manager._reconnect_tasks == {}
+    else:
+        assert errors == []
+        assert [tool.tool_name for tool in manager.get_all_tools()] == ["t"]
+    assert manager.is_server_online(NAME) is not ends
+    await manager.disconnect_all()
+
+
+@pytest.mark.parametrize("cause", ["size limit", "superseded", "neither"])
+async def test_a_known_cause_wins_over_the_closed_connection(
+    cause: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reader has also stopped after an oversized event and in a start
+    that another request ended; those reasons are the ones to report."""
+    manager = ClientManager()
+    managed = ManagedClient(config=_config("tools-only"), reader_ended=True)
+
+    async def listed(_managed: Any) -> dict[str, Any]:
+        tool = {"name": "t", "inputSchema": {}}
+        return {"tools": [tool], "resources": None, "prompts": None}
+
+    monkeypatch.setattr(manager, "_fetch_server_listings", listed)
+    expected: type[Exception] = ConnectionError
+    if cause == "size limit":
+        managed.sse_overflow_limit = 64
+        expected = SseEventLimitExceeded
+    elif cause == "superseded":
+        start = SimpleNamespace(name=NAME, superseded=True)
+        monkeypatch.setattr(manager, "_current_start", lambda: start)
+        expected = _StartSuperseded
+    with pytest.raises(expected):
+        await manager._index_capabilities(managed)
+    assert manager.get_all_tools() == []
 
 
 async def test_a_cancel_while_the_exit_status_is_awaited_leaves_nothing(

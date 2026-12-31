@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import shlex
 import time
@@ -11,7 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Literal
+from typing import Any, Literal
 
 from pmcp.child_output import (
     abandon_pending_spawns,
@@ -26,11 +27,20 @@ from pmcp.env_store import (
     credential_value,
     credential_value_sourced,
     resolve_scope_path,
+    package_key_values,
     sanitized_subprocess_env,
 )
+from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
-from pmcp.config.loader import consumer_source_kind, manifest_auth_check
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.config.loader import (
+    add_further_vars,
+    consumer_source_kind,
+    has_further_vars,
+    manifest_auth_check,
+    missing_vars,
+    var_hint,
+)
+from pmcp.credential_state import CredentialUnavailableError, VariableReason
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
     SpawnSecrets,
@@ -38,15 +48,28 @@ from pmcp.secret_refs import (
     resolve_spawn_env,
     static_failure,
 )
-from pmcp.secret_registry import redact_registered
+from pmcp.secret_registry import redact_registered, register_secret_value
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.manifest.loader import (
     ServerConfig,
     auth_check_env_vars,
     credential_lookup_keys,
+    credential_name,
+    found_server_keys,
+    own_overlay_key,
     requires_credential,
+    is_usable_credential_value,
+    key_argument,
+    with_usable_key,
+    withheld_env_vars,
 )
-from pmcp.validation import is_valid_package_version, parse_package_spec
+from pmcp.parsing import load_json
+from pmcp.validation import (
+    is_valid_package_version,
+    normalized_executable_name,
+    parse_package_spec,
+    unwrapped_argv,
+)
 from pmcp.waits import bounded_wait
 
 logger = logging.getLogger(__name__)
@@ -54,7 +77,11 @@ logger = logging.getLogger(__name__)
 # Heartbeat timeout - kill if no output for this long
 HEARTBEAT_TIMEOUT = 120  # seconds
 
-# Time to wait before assuming uvx server is ready (they don't output startup messages)
+# How long an npx job may take in all until its server answers. It ends one that
+# keeps writing output and never answers.
+NPX_ANSWER_SECONDS = 600.0
+
+# Time to wait before assuming uvx server is ready (it is not asked, as npx is)
 UVX_STARTUP_SECONDS = 3
 
 # How often the monitor looks at the process and its timers while the output is
@@ -74,6 +101,12 @@ EXIT_DRAIN_SECONDS = 2.0
 HANDOFF_DEADLINE_SECONDS = 600.0
 
 _REDACTED = "<redacted>"
+
+# The longest line of output that is kept and shown.
+KEPT_LINE_BYTES = 64 * 1024
+
+# Kept in place of a longer line, or of what follows a cut in one.
+_CUT_LINE_END = "(the end of an over-long line was left out)"
 
 # Flag literals shown as themselves wherever they appear. Frozen: widening this set
 # widens what an install log line can disclose.
@@ -105,6 +138,72 @@ def _pinned_package_spec(arg: str) -> str | None:
     if version is None or not is_valid_package_version(version):
         return None
     return arg
+
+
+#: Ends the error of an npx job that ran out of time.
+_NO_ANSWER = (
+    ": the server did not answer pmcp's `initialize` request. If the package was "
+    "still being downloaded, try again."
+)
+
+
+def _runs_npx(argv: list[str]) -> bool:
+    return normalized_executable_name(unwrapped_argv(argv)[0]) == "npx"
+
+
+def _read_limit(asks: bool) -> int:
+    """How long a line of a job's output may be to be read: a server's answer is
+    read under the limit of the client that would otherwise read it."""
+    from pmcp.client.manager import _stdio_read_limit
+
+    return _stdio_read_limit() if asks else KEPT_LINE_BYTES
+
+
+def _ask(process: asyncio.subprocess.Process) -> int | None:
+    """Send the server ``initialize``; the request's id. It is random, so that
+    printed text cannot pass for the answer (Consiliency/pmcp#328)."""
+    from pmcp.client.manager import initialize_params, new_request_id
+
+    if process.stdin is None:
+        return None
+    request_id = new_request_id()
+    request = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "initialize",
+        "params": initialize_params(),
+    }
+    process.stdin.write(json.dumps(request).encode() + b"\n")
+    return request_id
+
+
+def _answer_ping(process: asyncio.subprocess.Process, request_id: object) -> None:
+    """A server may wait for this before it answers. The client that adopts the
+    process answers what comes later."""
+    stdin = process.stdin
+    # Not for a server that sends and does not read.
+    if stdin is None or stdin.transport.get_write_buffer_size() > KEPT_LINE_BYTES:
+        return
+    reply = {"jsonrpc": "2.0", "id": request_id, "result": {}}
+    stdin.write(json.dumps(reply).encode() + b"\n")
+
+
+def _frame(line: bytes) -> dict[str, Any]:
+    """The JSON object that ``line`` is, or an empty one."""
+    try:
+        frame = load_json(line.decode("utf-8", "replace"), source="server output")
+    except (ValueError, RecursionError):
+        return {}
+    return frame if isinstance(frame, dict) else {}
+
+
+def refusal_in(answered: tuple[int, bytes] | None) -> str | None:
+    """What a server said that answered ``initialize`` with an error, for one
+    that exited before a client could read it."""
+    error = _frame(answered[1]).get("error") if answered else None
+    if not isinstance(error, dict):
+        return None
+    return sanitize_auth_diagnostic(error.get("message") or "it gave no reason")
 
 
 def _render_install_argv(argv: list[str]) -> str:
@@ -156,8 +255,15 @@ class InstallError(Exception):
 class MissingApiKeyError(Exception):
     """API key required but not set."""
 
-    def __init__(self, env_var: str, env_instructions: str, env_path: Path):
+    def __init__(
+        self,
+        env_var: str,
+        env_instructions: str,
+        env_path: Path,
+        next_step: str | None = None,
+    ):
         self.env_var = env_var
+        self.next_step = next_step
         self.env_instructions = env_instructions
         self.env_path = env_path
         super().__init__(
@@ -189,9 +295,15 @@ class InstallJob:
     process: asyncio.subprocess.Process | None = None
     error: str | None = None
     command: str = ""  # The command used (e.g., "uvx", "npx")
+    # It runs npx, by that name or as `cmd /c npx`: its server is asked.
+    asks: bool = False
+    server_config: ServerConfig | None = field(default=None, repr=False)
     # What the spawned server was really started with, for the provider check,
     # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
     spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
+    # An npx server's answer to the `initialize` that the job sent: the request's
+    # id and the line, for the client that adopts the process.
+    answered: tuple[int, bytes] | None = field(default=None, repr=False)
     _monitor_task: asyncio.Task | None = field(default=None, repr=False)
     _handoff_deadline: asyncio.Task | None = field(default=None, repr=False)
 
@@ -253,6 +365,8 @@ class JobManager:
             server_name=server_config.name,
             status="pending",
             command=install_cmd[0] if install_cmd else "",
+            asks=_runs_npx(install_cmd),
+            server_config=server_config,
         )
         self._jobs[job_id] = job
 
@@ -273,13 +387,20 @@ class JobManager:
             child_env = build_install_child_env(
                 server_config, project_root, secrets=secrets, captured=captured
             )
+            argv = spawn_argv(
+                install_cmd,
+                key_argument(server_config, install_cmd),
+                child_env,
+                project_root,
+            )
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
-                    *install_cmd,
+                    *argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=child_env,
+                    limit=_read_limit(job.asks),
                     # No controlling terminal (Consiliency/pmcp#388 round 5).
                     **detached(),
                 )
@@ -315,6 +436,7 @@ class JobManager:
         """Handle exceptions from monitor task without crashing gateway."""
         if job.status not in ("server_ready", "adopting"):
             job.spawn_evidence = None  # nothing will be adopted
+            job.answered = None
         try:
             exc = task.exception()
             if exc:
@@ -350,6 +472,11 @@ class JobManager:
         Reads from both stdout and stderr - npx writes progress to stderr,
         but the MCP server writes startup message to stdout.
 
+        An npx command downloads a package and runs its server, and neither has
+        to say so. It is asked with `initialize`, as a server that the client
+        manager starts is: the request waits in the pipe until the server reads
+        it, and its answer, not a text, says that the server is ready.
+
         This method is fully isolated - all exceptions are caught and logged,
         never propagated to crash the gateway.
         """
@@ -359,8 +486,9 @@ class JobManager:
             job.error = "No process to monitor"
             return
 
+        asked = _ask(process) if job.asks else None
         # Detect uvx-based servers (they don't output startup messages)
-        is_uvx = "uvx" in job.command.lower()
+        is_uvx = asked is None and "uvx" in job.command.lower()
         # Durations are monotonic: after a suspend or a clock change, wall time
         # would make a healthy installer look stalled.
         start_time = last_output = time.monotonic()
@@ -386,6 +514,11 @@ class JobManager:
         }
         reads: dict[str, asyncio.Task[tuple[str, bytes | None]]] = {}
         last_stderr: str | None = None
+        # The pipes inside a line that passed the reader's limit. The reader
+        # drops what it held and returns the rest as if it were a line. A
+        # secret across the cut is only partly in it, which the exact-value
+        # redaction does not match, so that rest is never kept or logged.
+        cut: set[str] = set()
 
         def start_reads() -> None:
             for name, stream in streams.items():
@@ -402,10 +535,21 @@ class JobManager:
                     del streams[name]  # at its end, or broken for good
                 else:  # a line over the reader's limit is output all the same
                     last_output = time.monotonic()
+                    # Again for each further cut in the same line. If the
+                    # reader had its newline already, the next whole line is
+                    # left out needlessly: the reader does not tell.
+                    cut.add(name)
                 return None
             # Got output - update heartbeat
             job.last_heartbeat = time.time()
             last_output = time.monotonic()
+            if asked is not None and name == "stdout":
+                frame = _frame(line)
+                if "method" not in frame and frame.get("id") == asked:
+                    job.answered = (asked, line)
+                    return None
+                if frame.get("method") == "ping" and "id" in frame:
+                    _answer_ping(process, frame["id"])
             try:
                 decoded = line.decode().strip()
             except Exception:
@@ -413,20 +557,23 @@ class JobManager:
             # Exact-value redaction of resolved secrets before
             # the line is kept, logged or shown (plan 3.7).
             decoded = redact_registered(decoded)
+            rest_of_cut_line = name in cut or len(line) > KEPT_LINE_BYTES
+            cut.discard(name)  # it ended here, at a newline or with the pipe
             if not decoded:
                 return None
-            job.output_lines.append(f"[{name}] {decoded}")
+            shown = _CUT_LINE_END if rest_of_cut_line else decoded
+            job.output_lines.append(f"[{name}] {shown}")
             # Keep last 20 lines
             job.output_lines = job.output_lines[-20:]
-            if name == "stderr":
+            if name == "stderr" and not rest_of_cut_line:
                 last_stderr = job.output_lines[-1]
             # Try to parse progress from npm output
             try:
                 job.progress = self._parse_progress(decoded, job.progress)
             except Exception:
                 pass
-            logger.debug(f"Install {job.id} [{name}]: {decoded}")
-            return decoded
+            logger.debug(f"Install {job.id} [{name}]: {shown}")
+            return decoded  # only to recognise a server start; never shown
 
         exited = asyncio.create_task(process.wait())
         try:
@@ -470,19 +617,42 @@ class JobManager:
                             logger.warning(
                                 f"Install job {job.id} stalled (no output for {elapsed_since_heartbeat:.0f}s), killing"
                             )
+                            try:
+                                await self._safe_terminate_process(
+                                    process, job.id, force=True
+                                )
+                            finally:  # also when this wait is cancelled
+                                job.status = "timeout"
+                                job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
+                                if asked is not None:
+                                    job.error += _NO_ANSWER
+                            return
+
+                    if (
+                        asked is not None
+                        and time.monotonic() - start_time >= NPX_ANSWER_SECONDS
+                    ):
+                        try:
                             await self._safe_terminate_process(
                                 process, job.id, force=True
                             )
+                        finally:
                             job.status = "timeout"
-                            job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
-                            return
+                            job.error = (
+                                f"Not ready after {NPX_ANSWER_SECONDS:.0f}s{_NO_ANSWER}"
+                            )
+                        return
 
                     # Process completed reads
                     for name in [n for n, read in reads.items() if read in done]:
                         decoded = take_line(name)
                         # Check both stdout AND stderr for server started
                         # (some servers like memory-mcp write startup to stderr)
-                        if decoded and self._is_server_started(decoded):
+                        if job.answered or (
+                            asked is None
+                            and decoded
+                            and self._is_server_started(decoded)
+                        ):
                             logger.info(
                                 f"Install {job.id}: Server started on {name}, ready for handoff"
                             )
@@ -524,7 +694,8 @@ class JobManager:
                 logger.warning(f"Install {job.id}: Process didn't exit cleanly")
                 await self._safe_terminate_process(process, job.id, force=True)
 
-            if process.returncode == 0:
+            refusal = refusal_in(job.answered)
+            if process.returncode == 0 and refusal is None:
                 job.status = "complete"
                 job.progress = 100
                 logger.info(f"Install job {job.id} completed successfully")
@@ -535,7 +706,8 @@ class JobManager:
                 # the last line of all when that is another one: the two pipes
                 # are read independently, so their relative order is not known.
                 last = job.output_lines[-1:]
-                reason = [last_stderr] if last_stderr else []
+                reason = [refusal] if refusal else []
+                reason += [last_stderr] if last_stderr else []
                 reason += [line for line in last if line != last_stderr]
                 if reason:
                     job.error += f": {'; '.join(reason)}"
@@ -544,9 +716,11 @@ class JobManager:
         except asyncio.CancelledError:
             # Task was cancelled - clean up
             logger.info(f"Install job {job.id} monitor cancelled")
-            await self._safe_terminate_process(process, job.id, force=True)
-            job.status = "failed"
-            job.error = "Installation cancelled"
+            try:
+                await self._safe_terminate_process(process, job.id, force=True)
+            finally:  # a second cancel must not leave the job "installing"
+                job.status = "failed"
+                job.error = "Installation cancelled"
 
         except Exception as e:
             logger.error(
@@ -600,6 +774,7 @@ class JobManager:
                     release(job.process)  # a flooded, paused pipe too (round 10)
                     job.process = None
                     job.spawn_evidence = None
+                    job.answered = None
                     job.status = "failed"
                     job.error = (
                         "Server was not adopted in time"
@@ -665,8 +840,8 @@ class JobManager:
     def _is_server_started(self, line: str) -> bool:
         """Detect if an MCP server has started running.
 
-        For npx-based packages, the install command also runs the server.
-        We detect common startup patterns to know when to stop monitoring.
+        For an install command that also runs the server, and is neither npx
+        nor uvx, common startup patterns tell when to stop monitoring.
         """
         line_lower = line.lower()
 
@@ -700,6 +875,7 @@ class JobManager:
         # handoff does: nothing else acts on this process from here on.
         job.process = None
         job.spawn_evidence = None
+        job.answered = None
         try:
             if process is not None and process.returncode is None:
                 logger.info(f"Cancelling install job {job_id}")
@@ -742,6 +918,7 @@ class JobManager:
         for job in list(self._jobs.values()):
             process, job.process = job.process, None
             job.spawn_evidence = None
+            job.answered = None
             if process is not None:
                 with contextlib.suppress(Exception):
                     kill_tree(process)
@@ -771,6 +948,29 @@ class JobManager:
 def get_job_manager() -> JobManager:
     """Get the global job manager instance."""
     return JobManager.get_instance()
+
+
+def spawn_argv(
+    argv: list[str],
+    variable: str | None,
+    env: Mapping[str, str],
+    project_root: Path | None = None,
+) -> list[str]:
+    """``argv`` as one spawn needs it: ``${NAME}`` of the server's own key
+    (``manifest.loader.key_argument``) is replaced by the value the child gets.
+
+    Only for the call that starts the process. What pmcp keeps, logs and answers
+    has the name; the value is registered, so that it is redacted where a server
+    repeats it. The system's own process list shows it.
+    """
+    if variable is None:
+        return argv
+    value = env.get(variable, "")
+    if not is_usable_credential_value(value, variable):
+        path = resolve_scope_path("project", project_root)
+        raise MissingApiKeyError(variable, f"Set {variable} in {path}", path)
+    register_secret_value(value)
+    return [value if arg == f"${{{variable}}}" else arg for arg in argv]
 
 
 def build_install_child_env(
@@ -823,7 +1023,9 @@ def build_install_child_env(
     )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
-    env = sanitized_subprocess_env(own_env, project_root)
+    env = sanitized_subprocess_env(
+        own_env, project_root, withheld=spawn.withheld_env, found=spawn.found
+    )
     if captured is not None:
         # ``captured`` (an out-parameter) receives what exactly this
         # environment holds, for the provider check after the handoff.
@@ -831,6 +1033,7 @@ def build_install_child_env(
             SpawnEvidence(
                 {name: env.get(name) for name in auth_check_env_vars()},
                 spawn_credential(spawn.auth_check, env),
+                spawn,
             )
         )
     return env
@@ -846,6 +1049,7 @@ def _install_spawn_config(
     :class:`CredentialUnavailableError` for a typed lookup failure or a static
     reference failure (grammar, source, token file).
     """
+    server_config = with_usable_key(server_config)
     own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
     sources: dict[str, str] = {}
     opted_in = bool(getattr(server_config, "resolve_secret_refs", False)) and (
@@ -857,7 +1061,12 @@ def _install_spawn_config(
         sources.update({key: extra_sources.get(key, "unknown") for key in own_env})
     env_var = server_config.env_var
     looked_up = False
-    if env_var:
+    found_keys = found_server_keys(server_config)
+    if found_keys is not None:
+        own_env.update(package_key_values(server_config.package or "", found_keys))
+        sources.update(dict.fromkeys(own_env, "discovered"))
+    # The key in the operator's own overlay wins, as in a later start.
+    elif env_var and own_overlay_key(server_config) is None:
         # For the root the gateway serves, not the working directory
         # (Consiliency/pmcp#372 round 9). A typed answer (an unreadable user
         # store) raises CredentialUnavailableError out of the first key's
@@ -878,7 +1087,12 @@ def _install_spawn_config(
         ),
         credential_sources=sources,
         resolve_secret_refs=opted_in,
+        withheld_env=withheld_env_vars(
+            server_config, server_config.command, server_config.args
+        ),
+        found=found_keys is not None,
     )
+    add_further_vars(spawn, server_config, project_root)
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
     reason = static_failure(spawn)
@@ -912,6 +1126,26 @@ async def check_api_key(
             unreadable user store); the walk stops there and never tries
             the legacy key (Consiliency/pmcp#487)
     """
+    _check_main_key(server_config, project_root)
+    if not has_further_vars(server_config.name):
+        return
+    try:
+        spawn = _install_spawn_config(server_config, project_root)
+    except CredentialUnavailableError as exc:
+        if isinstance(exc.reason, VariableReason):
+            raise
+        return  # the spawn itself is refused with it
+    if missing := missing_vars(spawn):
+        raise MissingApiKeyError(
+            env_var=missing[0],
+            env_instructions=server_config.env_instructions or f"Set {missing[0]}",
+            env_path=resolve_scope_path("user"),
+            next_step=var_hint(spawn, missing[0]),
+        )
+
+
+def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> None:
+    """:func:`check_api_key` for the server's own ``env_var``."""
     if not requires_credential(server_config):
         return
 
@@ -919,11 +1153,15 @@ async def check_api_key(
     if not env_var:
         return
 
+    if found_server_keys(server_config) is not None:
+        return  # the gateway tools ask for its keys, before and after the install
+
     # Resolve through the server's credential lookup keys (namespaced storage
     # key first, runtime env_var as legacy fallback) so a credential stored under
     # a namespaced secret_key satisfies the provision gate. Checking only the raw
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
+    env_var = credential_name(server_config) or env_var
     if not any(credential_value(key, root=project_root) for key in lookup_keys):
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
@@ -974,15 +1212,17 @@ async def install_server(
             f"{_render_install_argv(install_cmd)}"
         )
         secrets = await resolve_install_secrets(server_config, project_root)
+        env = build_install_child_env(server_config, project_root, secrets=secrets)
+        argv = spawn_argv(
+            install_cmd, key_argument(server_config, install_cmd), env, project_root
+        )
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
-                *install_cmd,
+                *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_install_child_env(
-                    server_config, project_root, secrets=secrets
-                ),
+                env=env,
                 **detached(),
             )
         )

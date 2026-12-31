@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from pmcp.manifest.installer import build_install_child_env
 from pmcp.manifest.loader import load_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
@@ -597,3 +598,28 @@ server_env:
 
     assert any("server_env" in r.message for r in caplog.records)
     assert not any("'extra_env'" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("server", "variable"),
+    [("sentry", "SENTRY_HOST"), ("excel", "EXCEL_FILES_PATH")],
+)
+@pytest.mark.parametrize("channel", ["exported", "server_env", "user_store"])
+def test_the_ways_a_second_variable_reaches_a_shipped_server(
+    monkeypatch: pytest.MonkeyPatch, server: str, variable: str, channel: str
+) -> None:
+    """The changelog and the entries name them."""
+    monkeypatch.delenv(variable, raising=False)
+    if channel == "server_env":
+        _write(
+            Path.home() / ".pmcp" / "manifest.yaml",
+            f"server_env: {{{server}: {{{variable}: a-value}}}}\n",
+        )
+    else:
+        monkeypatch.setenv(variable, "a-value")
+    if channel == "user_store":
+        _write(Path.home() / ".config" / "pmcp" / "pmcp.env", f"{variable}=a-value\n")
+
+    env = build_install_child_env(load_manifest().servers[server])
+
+    assert env.get(variable) == "a-value"

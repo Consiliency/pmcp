@@ -1,5 +1,8 @@
 # Detailed plan: name an npm package only when npm's own parser makes it certain
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#199). Unticked boxes below
+> were never updated.
+
 > **Revision 6 (2026-08-27) — final; implement from this.** Rev 5 boarded 3
 > DISAGREE. Its gate, read literally, would have **refused every npm server on
 > every host** (twice over). Those are fail-safe defects that surface on the

@@ -30,6 +30,11 @@ def is_valid_package_name(name: str) -> bool:
     return bool(_PACKAGE_NAME_RE.fullmatch(name))
 
 
+def normalized_pypi_name(name: str) -> str:
+    """The one spelling PyPI reduces a project name to (PEP 503)."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def version_separator_index(spec: str) -> int:
     """Index of the ``@`` separating a name from its version, or ``-1``.
 
@@ -155,6 +160,14 @@ def normalized_executable_name(executable: str) -> str:
     return name
 
 
+def unwrapped_argv(argv: list[str]) -> list[str]:
+    """``argv`` without a leading ``cmd /c``, as many Windows guides write it."""
+    if len(argv) > 2 and normalized_executable_name(argv[0]) == "cmd":
+        if argv[1].lower() == "/c":
+            return argv[2:]
+    return argv
+
+
 # Environment variables that change how a subsequently spawned subprocess loads
 # or executes code. Storing any of these would let a caller achieve code
 # execution in the next provisioned server process, so they are rejected
@@ -203,6 +216,11 @@ def is_credential_shaped(name: str) -> bool:
     return bool(_CREDENTIAL_NAME_RE.fullmatch(name))
 
 
+def is_address_name(name: str) -> bool:
+    """True when *name* says where a server connects (``_URL``, ``_HOST``, ``_ADDR``)."""
+    return name.endswith(("_URL", "_HOST", "_ADDR"))
+
+
 def is_dangerous_env_var(name: str) -> bool:
     """Return True if storing *name* could influence subprocess code loading."""
     upper = name.upper()
@@ -247,6 +265,13 @@ def is_package_manager_env_var(name: str) -> bool:
     return name.upper().startswith(_PACKAGE_MANAGER_ENV_PREFIXES)
 
 
+#: pmcp's own namespace, and the 1Password names no store may hold
+#: (``secret_refs.is_op_control_name``) that are credential-shaped.
+_PMCP_OWN_RE = re.compile(
+    r"PMCP_|OP_SESSION_|(?:OP_SERVICE_ACCOUNT_TOKEN|OP_CONNECT_TOKEN)$", re.IGNORECASE
+)
+
+
 def discovered_env_var_allowed(name: str) -> bool:
     """May a DISCOVERED server declare, or be given, the env var *name*?
 
@@ -254,14 +279,15 @@ def discovered_env_var_allowed(name: str) -> bool:
     declared names are agent-chosen, and the declared name is exactly what
     ``auth_connect`` stores and ``build_install_child_env`` injects into the
     pinned spawn. So only a credential-shaped name is admitted, never one
-    ``is_dangerous_env_var`` refuses, and never one in a package-manager or
+    ``is_dangerous_env_var`` refuses, never one of pmcp's own or of the 1Password
+    account it uses, and never one in a package-manager or
     runtime configuration family -- even when credential-shaped, as
     ``NPM_CONFIG__AUTH`` and ``NODE_AUTH_TOKEN`` are.
 
     Manifest-backed servers keep ``env_var_allowed``: their declared names are
     shipped, and many (``POSTGRES_URL``) are not credential-shaped.
     """
-    if not name or is_dangerous_env_var(name):
+    if not name or is_dangerous_env_var(name) or _PMCP_OWN_RE.match(name):
         return False
     if is_package_manager_env_var(name):
         return False
@@ -272,10 +298,10 @@ def discovered_env_var_refusal_reason(name: str) -> str:
     """Why ``discovered_env_var_allowed`` refuses *name*, in pmcp's own words
     -- never the name, which is the caller's value (Consiliency/pmcp#297,
     rev 12)."""
-    if name and not is_dangerous_env_var(name):
+    if name and not is_dangerous_env_var(name) and not _PMCP_OWN_RE.match(name):
         for prefix in _PACKAGE_MANAGER_ENV_PREFIXES:
             if name.upper().startswith(prefix):
                 return f"in the {prefix}* family"
-    if not name or is_dangerous_env_var(name):
+    if not name or is_dangerous_env_var(name) or _PMCP_OWN_RE.match(name):
         return "a variable pmcp never sets for a server"
     return "not credential-shaped"

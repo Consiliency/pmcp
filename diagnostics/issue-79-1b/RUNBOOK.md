@@ -15,6 +15,8 @@
 > `timedelta`. In that re-run it passed `timeout_ms` at the top level of the
 > `gateway.invoke` arguments, where it was ignored; it now sends
 > `options.timeout_ms`, because the gateway refuses arguments it does not know.
+> Also read `res.is_error` instead of `isError`: otherwise a call the gateway refuses
+> outright (`Input validation error: …`) is printed as OK.
 > The line numbers and "not yet implemented" wording below describe the code as
 > of 2026-06-28.
 
@@ -42,16 +44,21 @@ reproduction with logs to disambiguate. This harness provides that.
   Outputs land in `out/` (`gateway.log`, `client.log`, materialized config).
 
 ## How to run
+Needs `.venv` at the repository root (`uv sync --all-extras`) and the client changes above.
 ```bash
 cd diagnostics/issue-79-1b
 ./run.sh            # default port 3399 (NOT 3344 — avoids your running gateway)
-# Make the read-limit candidate fire smaller/faster:
-#   uncomment PMCP_STDIO_READ_LIMIT in run.sh, or run big_output with a larger mib.
+# Call 4 (12 MiB) already exceeds the 10 MiB default. For a smaller, faster run,
+#   uncomment PMCP_STDIO_READ_LIMIT in run.sh (4 MiB) and lower call 4's `mib`
+#   in repro_client.py, keeping it above the limit.
 ```
 Gotchas baked in (each cost a cycle to discover):
 - `--log-level` choices are lowercase (`debug`), not `DEBUG`.
 - PMCP enforces a single-instance lock (`~/.pmcp/gateway.lock`); use `--lock-dir`.
 - Default port 3344 is the user's live gateway — use a fresh port or you'll test theirs.
+- `run.sh` isolates only the lock. The gateway still reads your user MCP config and this
+  repository's `.mcp.json`, if it exists and is approved. To exclude them, set a scratch `HOME`
+  and add `--project <empty directory>` to the gateway command in `run.sh`.
 
 ## Findings (run 2026-06-28, repo @ main with #79/1a merged)
 ```

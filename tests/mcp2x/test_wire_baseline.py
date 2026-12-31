@@ -68,7 +68,7 @@ def gateway(tmp_path: Path) -> GatewayServer:
 def _gateway_client(gateway: GatewayServer) -> TestClient:
     gateway._create_server()
     assert gateway._server is not None
-    return TestClient(create_http_app(gateway._server))
+    return TestClient(create_http_app(gateway._server), base_url="http://127.0.0.1")
 
 
 def _modern_request(method: str, **params: Any) -> tuple[dict[str, str], dict]:

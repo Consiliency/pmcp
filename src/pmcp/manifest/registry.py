@@ -6,7 +6,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from ipaddress import ip_address
@@ -17,7 +19,9 @@ from urllib.parse import urlparse
 import aiohttp
 
 from pmcp.atomic_write import atomic_write
+from pmcp.manifest.package_identity import NPM_REGISTRY_URL
 from pmcp.parsing import load_json
+from pmcp.validation import normalized_pypi_name
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +29,8 @@ DEFAULT_REGISTRY_ENDPOINT = "https://registry.modelcontextprotocol.io/v0/servers
 REGISTRY_CACHE_TTL_SECONDS = 300.0
 REGISTRY_ALLOW_PRIVATE_ENV = "PMCP_REGISTRY_ALLOW_PRIVATE"
 REGISTRY_PRIVATE_ENDPOINT_ENV = "PMCP_REGISTRY_PRIVATE_ENDPOINT"
+#: How many pages one read takes, and so how many words one search can have.
+REGISTRY_MAX_PAGES = 5
 _IN_PROCESS_CACHE: dict[tuple[Any, ...], tuple[float, "RegistryCache"]] = {}
 _IN_PROCESS_TASKS: dict[tuple[Any, ...], "asyncio.Task[RegistryCache]"] = {}
 
@@ -40,6 +46,7 @@ class RegistryPackage:
     env_vars: list[str] = field(default_factory=list)
     url: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+    registry_base_url: str | None = None
 
 
 @dataclass
@@ -206,12 +213,37 @@ def effective_registry_endpoint(
     return default
 
 
+#: The diagnostic of a read that was not made: see `private_registry_unusable`.
+REGISTRY_PRIVATE_UNUSABLE = "registry_private_endpoint_unusable"
+
+
+def private_registry_unusable(endpoint: str, config_value: bool | None = None) -> bool:
+    """Is a private registry switched on, but *endpoint*, the one
+    ``effective_registry_endpoint`` chose, not the private one? The public
+    registry is then not to be asked in its place."""
+    private = os.environ.get(REGISTRY_PRIVATE_ENDPOINT_ENV, "").strip()
+    return registry_private_enabled(config_value) and endpoint != private
+
+
 def _first_str(mapping: dict[str, Any], *keys: str) -> str | None:
     for key in keys:
         value = mapping.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def _registry_base_url(data: dict[str, Any]) -> str | None:
+    """The address of the package's registry, or ``None`` where none is given.
+
+    One that is empty or not text is kept as a text that is no address, so that
+    it never counts as npmjs.org. ``null`` is how the cache writes an absent one.
+    """
+    keys = ("registryBaseUrl", "registry_base_url")
+    given = [data[key] for key in keys if data.get(key) is not None]
+    if any(not isinstance(value, str) or not value.strip() for value in given):
+        return "<no address>"
+    return _first_str(data, *keys)
 
 
 def _parse_package(data: Any) -> RegistryPackage | None:
@@ -236,12 +268,16 @@ def _parse_package(data: Any) -> RegistryPackage | None:
                 env_vars.append(name)
     return RegistryPackage(
         identifier=identifier,
-        registry_type=_first_str(data, "registryType", "registry_type"),
+        # The older schemas call it the registry's name.
+        registry_type=_first_str(
+            data, "registryType", "registry_type", "registryName", "registry_name"
+        ),
         transport=transport,
         runtime_hint=_first_str(data, "runtimeHint", "runtime_hint", "runtime"),
         env_vars=env_vars,
         url=url,
         raw=dict(data),
+        registry_base_url=_registry_base_url(data),
     )
 
 
@@ -414,9 +450,43 @@ def _parse_cache_payload(payload: Any, endpoint: str) -> RegistryCache:
     )
 
 
+#: The kind of an npm package that another server than npmjs.org has. pmcp asks
+#: npmjs.org alone, where the same name can be another package.
+OTHER_NPM = "npm on another server"
+
+
+def package_registry(package: RegistryPackage | None) -> str | None:
+    """The kind of registry that has a package (``npm``, ``pypi``, ``oci``),
+    in lower case, or ``None`` where the MCP Registry does not say."""
+    if package is None or not package.registry_type:
+        return None
+    kind = package.registry_type.lower()
+    base_url = (package.registry_base_url or NPM_REGISTRY_URL).rstrip("/").lower()
+    return OTHER_NPM if kind == "npm" and base_url != NPM_REGISTRY_URL else kind
+
+
+def main_package(entry: RegistryServerEntry) -> RegistryPackage | None:
+    """The package to show for a server: its first npm package, since only npm
+    packages can be registered, or else its first one."""
+    npm = (pkg for pkg in entry.packages if package_registry(pkg) == "npm")
+    return next(npm, entry.packages[0] if entry.packages else None)
+
+
+def lists_package(listed: RegistryPackage, name: str) -> bool:
+    """Is *name* a listed package? By PyPI's naming rules for a PyPI package;
+    for any other in either case of letters, which the caller tells apart."""
+    if package_registry(listed) == "pypi":
+        return normalized_pypi_name(listed.identifier) == normalized_pypi_name(name)
+    return listed.identifier.lower() == name.lower()
+
+
 def _server_identity(entry: RegistryServerEntry) -> str:
     if entry.packages:
-        return entry.packages[0].identifier
+        # All of them: two servers can share their first package only, and two
+        # registries can each have a package of one name.
+        return " ".join(
+            sorted({f"{package_registry(p)}:{p.identifier}" for p in entry.packages})
+        )
     if entry.remotes and entry.remotes[0].url:
         return entry.remotes[0].url or entry.name
     return entry.name
@@ -456,6 +526,57 @@ async def _read_body_capped(
     return b"".join(chunks)
 
 
+_WORD = r"[^\W_]+(?:['\u2019-][^\W_]+)*"
+#: Text between two spaces that is an ordinary word, or some with commas between
+#: them, in ordinary punctuation.
+_ORDINARY = re.compile(
+    rf"[(\"'\u201c\u2018]*({_WORD}(?:,{_WORD})*)[.,;!?)\"'\u201d\u2019]*"
+)
+_SENDABLE = re.compile(r"(?=.*[a-z])[a-z0-9-]{3,}")
+#: Words that say nothing about a server, or that most names contain.
+_COMMON_WORDS = frozenset(
+    "a an and at by can find for from get how i in into is it mcp me my need of on "
+    "or server servers some that the this to tool tools use using want we with".split()
+)
+
+
+def _too_long(word: str) -> bool:
+    """Longer than ordinary words are, as keys and ids mostly are."""
+    return len(word) > (12 if any(char.isdigit() for char in word) else 32)
+
+
+def registry_search_words(query: str) -> tuple[tuple[str, ...], bool]:
+    """The words of *query* to search the MCP Registry for, at most
+    ``REGISTRY_MAX_PAGES``, in lower case; and whether others were left out.
+
+    The registry's ``search`` finds the names that contain one text of at least
+    3 characters. A whole phrase is in no name, so each word is a search of its
+    own. Only ordinary words are taken: letters, digits and inner hyphens. The
+    first thing that is none, such as a path, an assignment, an address or a
+    key, ends the reading, for where it ends is not certain.
+    """
+    words: list[str] = []
+    left_out = False
+    for piece in query.split():
+        ordinary = _ORDINARY.fullmatch(piece)
+        found = ordinary[1].lower().split(",") if ordinary else []
+        if not found or any(map(_too_long, found)):
+            left_out = True
+            break
+        words += found
+    telling = dict.fromkeys(word for word in words if word not in _COMMON_WORDS)
+    sendable = [word for word in telling if _SENDABLE.fullmatch(word)]
+    taken = tuple(sendable[:REGISTRY_MAX_PAGES])
+    return taken, left_out or len(taken) < len(telling)
+
+
+def registry_was_cut(cache: RegistryCache) -> bool:
+    """Did a page or size limit end the read before the registry's list did?"""
+    return not {"registry_page_cap", "registry_response_size_cap"}.isdisjoint(
+        cache.diagnostics
+    )
+
+
 def _with_query(endpoint: str, params: dict[str, str]) -> str:
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -473,29 +594,40 @@ async def _fetch_registry_servers_uncached(
     max_response_bytes: int,
     updated_since: str | None = None,
     allow_draft_schema: bool = False,
+    search: tuple[str, ...] = (),
 ) -> RegistryCache:
     diagnostics: list[str] = []
     servers: list[RegistryServerEntry] = []
-    next_cursor: str | None = None
     query_params = {"version": "latest"}
     if updated_since:
         query_params["updated_since"] = updated_since
-    current_endpoint = _with_query(endpoint, query_params)
+    # Each search and the cursor of its next page. They take turns, so that a
+    # word many names contain does not use up the pages of the others.
+    waiting: deque[dict[str, str]] = deque(
+        [{"search": word} for word in search] or [{}]
+    )
     try:
         timeout_config = aiohttp.ClientTimeout(total=timeout)
-        async with aiohttp.ClientSession(timeout=timeout_config) as session:
-            for page in range(max_pages):
-                url = (
-                    _with_query(current_endpoint, {"cursor": next_cursor})
-                    if next_cursor
-                    else current_endpoint
-                )
-                async with session.get(url) as resp:
+        async with aiohttp.ClientSession(
+            timeout=timeout_config, raise_for_status=True
+        ) as session:
+            for _ in range(max_pages):
+                if not waiting:
+                    break
+                asked = waiting.popleft()
+                url = _with_query(endpoint, {**query_params, **asked})
+                # A redirect could carry the search words to another host.
+                async with session.get(url, allow_redirects=not search) as resp:
                     body = await _read_body_capped(resp, max_response_bytes)
                 if body is None:
                     diagnostics.append("registry_response_size_cap")
-                    break
+                    continue
                 payload = load_json(body, source="registry response", encoding="utf-8")
+                if not isinstance(payload, dict) or not isinstance(
+                    payload.get("servers", ""), (list, type(None))
+                ):
+                    # Not an empty list, which can be written as null.
+                    raise ValueError("no server list")
                 cache = _parse_cache_payload(payload, endpoint)
                 servers.extend(cache.servers)
                 diagnostics.extend(cache.diagnostics)
@@ -505,21 +637,22 @@ async def _fetch_registry_servers_uncached(
                 next_value = (
                     metadata.get("nextCursor") if isinstance(metadata, dict) else None
                 )
-                next_cursor = (
-                    next_value if isinstance(next_value, str) and next_value else None
-                )
-                if not next_cursor:
-                    break
-            else:
+                if isinstance(next_value, str) and next_value:
+                    waiting.append({**asked, "cursor": next_value})
+            if waiting:
                 diagnostics.append("registry_page_cap")
     except Exception as exc:
         logger.info("MCP Registry fetch failed: %s", type(exc).__name__)
-        return RegistryCache(
-            schema_version="registry-cache.v1",
-            source_endpoint=endpoint,
-            fetched_at=_now_iso(),
-            diagnostics=[f"registry_fetch_failed:{type(exc).__name__}"],
-        )
+        failure = f"registry_fetch_failed:{type(exc).__name__}"
+        if not search:
+            return RegistryCache(
+                schema_version="registry-cache.v1",
+                source_endpoint=endpoint,
+                fetched_at=_now_iso(),
+                diagnostics=[failure],
+            )
+        # What was found for the other words still counts.
+        diagnostics.append(failure)
     if allow_draft_schema:
         # Debugging mode: surface all versions, including draft/non-latest entries.
         latest_servers = list(servers)
@@ -541,7 +674,7 @@ async def _fetch_registry_servers_uncached(
     )
 
 
-def _fetch_failed(cache: RegistryCache) -> bool:
+def registry_fetch_failed(cache: RegistryCache) -> bool:
     """A fetch failed if it surfaced a fetch-failure diagnostic."""
     return any(d.startswith("registry_fetch_failed") for d in cache.diagnostics)
 
@@ -555,6 +688,7 @@ async def _fetch_with_fallback(
     updated_since: str | None,
     fallback_cache: RegistryCache | None,
     allow_draft_schema: bool = False,
+    search: tuple[str, ...] = (),
 ) -> RegistryCache:
     """Try an incremental fetch, fall back to full, then to the prior cache."""
     cache = await _fetch_registry_servers_uncached(
@@ -564,8 +698,9 @@ async def _fetch_with_fallback(
         max_response_bytes=max_response_bytes,
         updated_since=updated_since,
         allow_draft_schema=allow_draft_schema,
+        search=search,
     )
-    if updated_since and _fetch_failed(cache):
+    if updated_since and registry_fetch_failed(cache):
         # Incremental attempt failed; degrade to a full fetch.
         cache = await _fetch_registry_servers_uncached(
             endpoint,
@@ -573,8 +708,9 @@ async def _fetch_with_fallback(
             max_pages=max_pages,
             max_response_bytes=max_response_bytes,
             allow_draft_schema=allow_draft_schema,
+            search=search,
         )
-    if _fetch_failed(cache) and fallback_cache is not None:
+    if registry_fetch_failed(cache) and fallback_cache is not None:
         # Full fetch also failed; keep the previously-cached servers. Return a
         # copy so the caller-owned fallback object is never mutated.
         return replace(
@@ -589,12 +725,13 @@ async def fetch_registry_servers(
     endpoint: str = DEFAULT_REGISTRY_ENDPOINT,
     *,
     timeout: float = 5.0,
-    max_pages: int = 5,
+    max_pages: int = REGISTRY_MAX_PAGES,
     max_response_bytes: int = 2_000_000,
     use_in_process_cache: bool = True,
     updated_since: str | None = None,
     fallback_cache: RegistryCache | None = None,
     allow_draft_schema: bool = False,
+    search: tuple[str, ...] = (),
 ) -> RegistryCache:
     """Fetch and parse the MCP Registry without leaking network errors.
 
@@ -605,6 +742,10 @@ async def fetch_registry_servers(
 
     ``allow_draft_schema`` (opt-in debugging mode) surfaces all versions,
     including draft/non-latest entries, instead of filtering to the latest.
+
+    ``search`` sends each of its words (``registry_search_words``) to the
+    registry and reads the servers whose names contain one of them; together
+    they take at most ``max_pages`` pages. A search is not kept in memory.
     """
     key = (
         endpoint,
@@ -615,7 +756,7 @@ async def fetch_registry_servers(
         allow_draft_schema,
     )
     now = time.monotonic()
-    if use_in_process_cache:
+    if use_in_process_cache and not search:
         cached = _IN_PROCESS_CACHE.get(key)
         if cached is not None and now - cached[0] < REGISTRY_CACHE_TTL_SECONDS:
             return cached[1]
@@ -641,7 +782,7 @@ async def fetch_registry_servers(
         # Don't cache a failed/degraded fetch — a transient blip must not block
         # recovery for the full TTL window.
         degraded = "registry_fetch_degraded_to_cache" in cache.diagnostics
-        if not _fetch_failed(cache) and not degraded:
+        if not registry_fetch_failed(cache) and not degraded:
             _IN_PROCESS_CACHE[key] = (time.monotonic(), cache)
         return cache
     return await _fetch_with_fallback(
@@ -652,6 +793,7 @@ async def fetch_registry_servers(
         updated_since=updated_since,
         fallback_cache=fallback_cache,
         allow_draft_schema=allow_draft_schema,
+        search=search,
     )
 
 

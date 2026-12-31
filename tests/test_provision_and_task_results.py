@@ -555,9 +555,9 @@ async def test_an_update_reports_what_its_restart_did_with_the_tasks(
         message="Server 'svc' requires authentication.",
         auth_state="missing_auth",
     )
-    # What the update resolves: before the probe, before the refresh, after it.
+    # What the update resolves: first, before the probe, before the refresh, after it.
     last = (config, None, "configured") if restarted else (None, refusal, "configured")
-    found = iter([(config, None, "configured")] * 2 + [last])
+    found = iter([(config, None, "configured")] * 3 + [last])
     monkeypatch.setattr(
         tools, "_resolve_lifecycle_target", lambda *_a, **_k: next(found)
     )

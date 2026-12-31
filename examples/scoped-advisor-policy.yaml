@@ -1,3 +1,6 @@
+# Scoped-advisor profile. Start pmcp with both --policy <this file> and
+# --audit-jsonl <file>. The tools allowlist may be shortened. Any other change
+# to the lists below makes --audit-jsonl refuse to start.
 servers:
   allowlist:
     - firecrawl

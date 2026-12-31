@@ -4,7 +4,7 @@ metadata:
   name: pmcp
   description: Progressive MCP gateway — meta-server for minimal context bloat with dynamic tool discovery
   annotations:
-    github.com/project-slug: ViperJuice/pmcp
+    github.com/project-slug: Consiliency/pmcp
     backstage.io/techdocs-ref: dir:.
   tags:
     - mcp

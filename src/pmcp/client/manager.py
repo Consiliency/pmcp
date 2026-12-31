@@ -45,6 +45,7 @@ from pmcp.child_output import (
     watch_group,
 )
 from pmcp.argument_errors import (
+    answer_for_non_object_result,
     describe_value,
     exception_text,
     jsonrpc_envelope_problem,
@@ -63,7 +64,7 @@ from pmcp.client.result_guard import (
     _classify_complete_result,
     sanitize_files_metadata,
 )
-from pmcp.auth import sanitize_auth_diagnostic
+from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
 from pmcp.config.loader import make_tool_id
 from pmcp.credential_state import (
     CONFIG_CHANGED,
@@ -86,11 +87,17 @@ from pmcp.secret_registry import (
     redact_registered_in,
     register_secret_value,
 )
-from pmcp.manifest.installer import _operator_safe, _render_install_argv
+from pmcp.manifest.installer import (
+    MissingApiKeyError,
+    _operator_safe,
+    _render_install_argv,
+    spawn_argv,
+)
 from pmcp.parsing import load_json
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     build_remote_header_env_lookup,
+    collect_remote_header_env_vars,
     resolve_remote_headers,
 )
 from pmcp.client.sse_limits import (
@@ -104,6 +111,7 @@ from pmcp.client.sse_limits import (
     sse_limit_bytes,
     streamable_limit_kwargs,
 )
+from pmcp.prompt_content import admit_prompt_result, redact_prompt_result
 from pmcp.resource_routing import (
     ResolvedResource,
     ResourceReadRefused,
@@ -406,6 +414,8 @@ class ValidatedSpawns(NamedTuple):
     #: Names whose running instance is KEPT and that are not started:
     #: name -> typed reason (a lookup failure, or ``config_changed``).
     held: dict[str, str]
+    #: Those of ``held`` that the policy refuses to start, with the refusal.
+    refused: dict[str, str]
 
 
 def _with_overlay(
@@ -487,6 +497,18 @@ class OutboundFrameNotJson(ValueError):
 _OUTBOUND_NOT_JSON = "outbound frame is not strict JSON"
 
 
+def new_request_id() -> int:
+    return randbelow(MAX_REQUEST_ID) + 1
+
+
+def initialize_params() -> dict[str, Any]:
+    return {
+        "protocolVersion": PREFERRED_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "pmcp", "version": pmcp.__version__},
+    }
+
+
 def _encode_outbound_frame(payload: dict[str, Any]) -> str:
     """One JSON-RPC frame as strict JSON, or a value-free refusal.
 
@@ -527,6 +549,83 @@ class DownstreamError(Exception):
         self.message = message
         self.code = code
         self.data = data
+        #: The HTTP status of the answer, if it was 401 or 403.
+        self.status_code: int | None = None
+
+
+class ConnectionRefused(Exception):
+    """A remote server did not let pmcp connect: it answered ``initialize`` with
+    HTTP 400, 401 or 403, or with something that is no answer to it.
+
+    The text names the variables of the entry's headers, never a value, and
+    nothing of what the server sent. ``advice`` is its part on what to do.
+    """
+
+    LOGIN = frozenset({401, 403})
+    STATUSES = LOGIN | {400}
+    NO_VERSION = "The server's answer to initialize has no protocolVersion."
+
+    def __init__(self, config: RemoteMcpServerConfig, status: int | None) -> None:
+        names = collect_remote_header_env_vars(config.headers)
+        if names:
+            # No colon and no "and" after a name: the redactor would take the
+            # next word for the value of a name like `API_KEY`.
+            advice = (
+                f"Check the key in {', '.join(names)}. It may be wrong, expired or "
+                "without the rights this server needs."
+            )
+        elif status is None:
+            advice = (
+                "Check the address of its entry, and the login in the entry's "
+                "headers or URL if it has one."
+            )
+        else:
+            advice = (
+                f"It {'asks' if status == 401 else 'may ask'} for a login. Check the "
+                "login in the entry's headers or URL, or add one."
+            )
+        if status == 400:
+            advice += " The request may also lack something else that it needs."
+        found = self.NO_VERSION
+        if status is not None:
+            found = f"The server refused the connection (HTTP {status})."
+        self.advice = advice
+        self.login_refused = status in self.LOGIN
+        super().__init__(f"{found} {advice}")
+
+
+def _refused_connection(
+    config: ResolvedServerConfig, exc: Exception, answered: int | None
+) -> ConnectionRefused | None:
+    """``exc``, which ended a remote handshake, as a refusal, if it is one.
+
+    ``answered``: the HTTP status of the last answer. The SDK reports it only
+    over SSE. A server that sends its sign-in data keeps its own error, which
+    `gateway.provision` reads.
+    """
+    if not isinstance(config.config, RemoteMcpServerConfig):
+        return None
+    if isinstance(exc, MissingProtocolVersion):
+        return ConnectionRefused(config.config, None)
+    for leaf in _iter_leaf_exceptions(exc):
+        if isinstance(leaf, httpx2.HTTPStatusError):
+            answered = leaf.response.status_code
+        elif not isinstance(leaf, DownstreamError):
+            continue
+        elif (
+            leaf.code == -32042
+            or "www-authenticate" in leaf.message.lower()
+            or parse_url_elicitation_error(leaf.message)
+        ):
+            return None
+        if answered in ConnectionRefused.STATUSES:
+            return ConnectionRefused(config.config, answered)
+    return None
+
+
+class MissingProtocolVersion(Exception):
+    """The answer to ``initialize`` names no protocol version, which MCP
+    requires: it is an error in another form, or not from an MCP server."""
 
 
 #: JSON-RPC's parse-error code. The SDK's HTTP transports synthesise it for a
@@ -622,16 +721,16 @@ def effective_task_mode(
     requested and not `enabled: false`): the one derivation for `call_tool`
     and `gateway.invoke` (rev 17). Otherwise the answer is opaque data."""
     support = (tool_info.execution or {}).get("taskSupport")
-    if support == "required":
-        return True
+    return support == "required" or _task_asked_for(task)
+
+
+def _task_asked_for(task: TaskMetadataInput | dict[str, Any] | None) -> bool:
+    """Whether the caller asked for a task. `enabled: false` means no task,
+    the same as leaving `task` out."""
     if task is None:
         return False
-    parsed = (
-        task
-        if isinstance(task, TaskMetadataInput)
-        else TaskMetadataInput.model_validate(task)
-    )
-    return parsed.enabled
+    enabled = task.get("enabled") if isinstance(task, dict) else task.enabled
+    return enabled is not False
 
 
 def _task_candidate(result: Any) -> dict[str, Any] | None:
@@ -868,6 +967,23 @@ class _StartSuperseded(Exception):
     def __init__(self, name: str) -> None:
         super().__init__(_SUPERSEDED)
         self.name = name
+
+
+class StartRefusal(str):
+    """The error entry of a start that the policy refuses. A type, as
+    `SupersededEntry` is; ``auth_state`` is what a tool answers with."""
+
+    auth_state: Literal["policy_denied", "unknown"] = "unknown"
+    #: What allows a server its user has not turned on (`ServerOff`).
+    approve_command: str | None = None
+
+
+class _StartDenied(Exception):
+    """The policy refuses the config that a start was about to use."""
+
+    def __init__(self, refusal: str) -> None:
+        super().__init__(refusal)
+        self.refusal = refusal
 
 
 class _ConfigReplaced(CredentialUnavailableError):
@@ -1520,6 +1636,18 @@ def _schema_dialect(*schemas: dict[str, Any] | None) -> str:
     return DEFAULT_SCHEMA_DIALECT
 
 
+def _usable_names(tools: list[dict[str, Any]]) -> set[str]:
+    """The distinct names in a tool listing, without entries that lack one of
+    the two members a tool must have."""
+    return {
+        tool["name"]
+        for tool in tools
+        if isinstance(tool, dict)
+        and isinstance(tool.get("name"), str)
+        and isinstance(tool.get("inputSchema"), dict)
+    }
+
+
 def _distinct_indexed(name: str, kind: str, entries: list[tuple[str, Any]]) -> int:
     """How many catalog keys `entries` actually occupies, logging collisions.
 
@@ -1850,6 +1978,8 @@ class PendingRequest:
     # notifications/cancelled (the spec forbids cancelling `initialize`), and
     # left "" for callers that don't set it.
     method: str = ""
+    #: The HTTP status that refused it, if streamable HTTP answered 401 or 403.
+    refused_status: int | None = None
 
 
 #: Source of `ManagedClient.connection_id`: unique for the process lifetime,
@@ -1923,6 +2053,9 @@ class ManagedClient:
     # this connection (`_fail_sse_overflow`). The connection is finished from
     # then on: its reader has stopped.
     sse_overflow_limit: int | None = None
+    # Set once this connection's reader has stopped, for whatever reason:
+    # nothing can answer on it any more.
+    reader_ended: bool = False
     status: ServerStatus = field(
         default_factory=lambda: ServerStatus(
             name="",
@@ -1932,6 +2065,9 @@ class ManagedClient:
     )
     #: By the id on the wire, which stays in here (see `PendingRequest`).
     pending_requests: dict[int, PendingRequest] = field(default_factory=dict)
+    # For an adopted process that was sent `initialize` already: that request's
+    # id and the line that answers it. The first request here takes both.
+    answered: tuple[int, bytes] | None = field(default=None, repr=False)
     read_task: asyncio.Task[None] | None = None
     # stderr reader task for stdio servers; tracked so a failed/replaced connect
     # can cancel it directly instead of relying on server-name-scoped cancellation.
@@ -2117,6 +2253,7 @@ class ClientManager:
         self._revision_id: str = _generate_revision_id()
         self._last_refresh_ts: float = time.time()
         self._max_tools_per_server = max_tools_per_server
+        self._tools_left_out: dict[str, int] = {}
         # The project this object serves, BOUND at construction: the explicit
         # root, else the served one, else the one discovered from the working
         # directory NOW. Everything it loads (configs, endpoints) and every
@@ -2173,6 +2310,8 @@ class ClientManager:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._background_task_servers: dict[asyncio.Task[Any], str | None] = {}
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        # See `set_start_check`.
+        self._start_check: Callable[[ResolvedServerConfig], str | None] | None = None
         # FANOUT: at most one in-flight catalog reconcile per server name, plus
         # the re-run flags a notification sets when it arrives while one is
         # already running. See `_handle_downstream_notification`.
@@ -2344,6 +2483,33 @@ class ClientManager:
         """The config published for ``name`` now, if any."""
         return self._published_configs.get(name)
 
+    def set_start_check(
+        self, check: Callable[[ResolvedServerConfig], str | None]
+    ) -> None:
+        """Install the policy check that every start and adoption asks, with
+        the lifecycle lock held, about the very config it uses.
+
+        Whoever asks for a start has judged a config too, but the start may
+        use another one, published while it waited for the lock or for its
+        secrets. ``check`` gives the message of a refusal, or ``None``."""
+        self._start_check = check
+
+    def _start_refusal(self, config: ResolvedServerConfig) -> str | None:
+        if self._start_check is None:
+            return None
+        try:
+            return self._start_check(config)
+        except Exception as e:  # noqa: BLE001 - a failed check is a refusal
+            logger.warning(f"Policy check failed: {type(e).__name__}")
+            return StartRefusal(
+                f"Refused to start {config.name}: the policy check failed."
+            )
+
+    def _refuse_if_denied(self, config: ResolvedServerConfig) -> None:
+        refusal = self._start_refusal(config)
+        if refusal is not None:
+            raise _StartDenied(refusal)
+
     async def prepare_spawn(self, config: ResolvedServerConfig) -> SpawnSecrets:
         """Resolve ``config``'s secret references, OUTSIDE the lifecycle lock.
 
@@ -2412,7 +2578,8 @@ class ClientManager:
                 self._servers[name] = status
             status.status = ServerStatusEnum.ERROR
             status.last_error = state
-            status.startup_phase = None
+            status.startup_phase = status.refusal_advice = None
+            status.login_refused = False
         logger.warning(message)
         return message
 
@@ -2561,6 +2728,7 @@ class ClientManager:
         secrets, errors, failed = await self._prepare_configs(current)
         errors = refused + errors
         held: dict[str, str] = dict(failed)
+        denied: dict[str, str] = {}
         for name in reserved:
             held[name] = OUTPUT_INVALID
         for attempt in range(2):
@@ -2589,13 +2757,19 @@ class ClientManager:
                     errors.append(self._record_unavailable(config.name, CONFIG_CHANGED))
                     held[config.name] = CONFIG_CHANGED
                     continue
+                refusal = self._start_refusal(replacement)
+                if refusal is not None:
+                    errors.append(refusal)
+                    held[config.name] = CONFIG_CHANGED
+                    denied[config.name] = refusal
+                    continue
                 current[index] = replacement
                 replaced.append(replacement)
             more, more_errors, more_failed = await self._prepare_configs(replaced)
             secrets.update(more)
             errors += more_errors
             held.update(more_failed)
-        return ValidatedSpawns(current, secrets, errors, held)
+        return ValidatedSpawns(current, secrets, errors, held, denied)
 
     async def _prepare_request(
         self,
@@ -2631,7 +2805,8 @@ class ClientManager:
         request: int,
     ) -> str | None:
         """Connect ``config``'s server for ``request``. Raises what the start
-        failed with; returns an error message when nothing could be started.
+        failed with; returns an error message when nothing could be started,
+        or when the policy refuses the config (`_begin_start`).
 
         A config whose published config changed while it was resolved is never
         spawned (#499 r1 G1): the CURRENT published config is re-resolved
@@ -2652,11 +2827,17 @@ class ClientManager:
                         config, retry=retry, secrets=secrets, request=request
                     )
                     return None
+                except _StartDenied as denied:
+                    return denied.refusal
                 except _ResolutionStale:
                     pass
             current = self._current_config(name)
             if attempt or current is None:
                 break
+            # Asked before its secrets are looked up as well.
+            refusal = self._start_refusal(current)
+            if refusal is not None:
+                return refusal
             found, errors, failed = await self._prepare_configs([current])
             if failed:
                 return errors[0]
@@ -2706,13 +2887,16 @@ class ClientManager:
             logger.info("Not connecting: the client manager was abandoned")
             return []
         starts: dict[str, _Start] = {}
+        errors: list[str] = []
         for config in configs:
             if config.name not in starts and not self.is_server_online(config.name):
-                starts[config.name] = self._begin_start(
-                    config, _with_overlay(secrets, config.name), retry=retry
-                )
+                try:
+                    starts[config.name] = self._begin_start(
+                        config, _with_overlay(secrets, config.name), retry=retry
+                    )
+                except _StartDenied as denied:
+                    errors.append(denied.refusal)
         await self._await_started(starts.values())
-        errors: list[str] = []
         for config in configs:
             start = starts.get(config.name)
             if start is not None:
@@ -2754,7 +2938,12 @@ class ClientManager:
         lazy: bool = False,
     ) -> _Start:
         """Begin the one start of ``config``'s server. Synchronous, with the
-        lifecycle lock held and no other start of the name in flight."""
+        lifecycle lock held and no other start of the name in flight.
+
+        Every start begins here, so this is where the policy is asked about
+        the config that is really used (`set_start_check`). A refused one
+        raises `_StartDenied`: nothing was started or changed."""
+        self._refuse_if_denied(config)
         registered = self._lazy_configs.get(config.name)
         if (
             not lazy
@@ -3096,7 +3285,7 @@ class ClientManager:
         about 1 in 2 billion. That makes a guess unlikely, not impossible:
         each further frame is another try."""
         while True:
-            request_id = randbelow(MAX_REQUEST_ID) + 1
+            request_id = new_request_id()
             if request_id not in managed.pending_requests:
                 return request_id
 
@@ -3350,6 +3539,14 @@ class ClientManager:
             return overtaken(superseded_message(server_name))
         if isinstance(failure, _StartInterrupted):
             return overtaken(f"Failed to connect to {server_name}: {_INTERRUPTED}")
+        if isinstance(failure, _StartDenied):
+            # Raised again to be caught by its type: `failure` may be any
+            # exception, and the text guard lets nothing be read off one
+            # (tests/test_exception_text_sinks.py).
+            try:
+                raise failure
+            except _StartDenied as denied:
+                return overtaken(denied.refusal)
         if isinstance(failure, _ConfigReplaced):
             return replaced()
         if failure is not None:
@@ -3411,7 +3608,8 @@ class ClientManager:
         * one that outranks ``request`` (`is_outranked`): it is refused;
         * one that published a different config for the name: the same typed
           failure (the rule of #499 r1 G1);
-        * otherwise it begins the start of the server.
+        * otherwise it begins the start of the server, unless the policy
+          refuses its config (`_begin_start`).
 
         The registration can also be withdrawn WHILE the server starts:
         `drop_lazy_config` is synchronous and takes no lock (round 5 I1).
@@ -3925,6 +4123,8 @@ class ClientManager:
         # Validated BEFORE anything destructive (#499 r2 A5): the shared
         # discipline of every replacing path (prepare_validated).
         validated = await self.prepare_validated([config])
+        if name in validated.refused:
+            return (False, 0, [validated.refused[name]])
         if name in validated.held:
             return self._restart_refused(name, validated.held[name])
         target = validated.configs[0]
@@ -4026,7 +4226,8 @@ class ClientManager:
         previous = self._servers.get(config.name)
         if previous is not None:
             # This attempt may be refused before it makes a status of its own.
-            previous.startup_phase = None
+            previous.startup_phase = previous.refusal_advice = None
+            previous.login_refused = False
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -4517,6 +4718,11 @@ class ClientManager:
                         counts.skipped += 1
         return cancelled
 
+    def tools_left_out(self, name: str) -> tuple[int, int]:
+        """How many of the tools ``name`` offered last are not listed because of
+        ``max_tools_per_server``, and that limit."""
+        return self._tools_left_out.get(name, 0), self._max_tools_per_server
+
     def _index_tools(
         self,
         name: str,
@@ -4561,6 +4767,9 @@ class ClientManager:
         for tool_id, tool_info in entries:
             self._tools[tool_id] = tool_info
         indexed = _distinct_indexed(name, "tool", entries)
+        # Below the limit, what is missing is what pmcp could not read.
+        cut = len(entries) >= self._max_tools_per_server
+        self._tools_left_out[name] = len(_usable_names(tools)) - indexed if cut else 0
         if indexed and not self._catalog_publishing_suppressed(name):
             self._catalog_events.note_tools_changed()
         return indexed
@@ -4795,6 +5004,16 @@ class ClientManager:
             # Nothing is awaited from here to the caller's ONLINE.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
         self._refuse_if_superseded()
+        if managed.reader_ended:
+            # The connection closed after `tools/list` was answered. What it
+            # left unanswered reads as "not supported" above, and the reader
+            # saw a connection that was not ONLINE yet, so nothing else
+            # reports it. After the two causes above, which also stop the
+            # reader and say more.
+            raise ConnectionError(
+                f"Server {name} closed its connection while it was listing its "
+                "tools, resources and prompts"
+            )
 
         indexed = self._index_tools(name, listings["tools"] or [])
 
@@ -5079,12 +5298,19 @@ class ClientManager:
             # `drop_tasks=False`: the server is still connected, so its tracked
             # task records must survive a catalog refresh.
             self._remove_server_indexes(name, drop_tasks=False, kinds=refreshed)
+            # The counts move with the catalog, as at connect: `gateway.health`
+            # reports them.
+            status = managed.status
             if usable["tools"] and tools is not None:
-                self._index_tools(name, tools, parsed=parsed_tools)
+                status.tool_count = self._index_tools(name, tools, parsed=parsed_tools)
             if usable["resources"] and resources is not None:
-                self._index_resources(name, resources, parsed=parsed_resources)
+                status.resource_count = self._index_resources(
+                    name, resources, parsed=parsed_resources
+                )
             if usable["prompts"] and prompts is not None:
-                self._index_prompts(name, prompts, parsed=parsed_prompts)
+                status.prompt_count = self._index_prompts(
+                    name, prompts, parsed=parsed_prompts
+                )
         finally:
             depth = self._catalog_suppressed.get(name, 1) - 1
             if depth > 0:
@@ -5166,7 +5392,10 @@ class ClientManager:
         # A fresh dict per spawn: the resolved values go only into this
         # child's environment, never onto the config (plan 3.5).
         env = sanitized_subprocess_env(
-            _secret_refs.apply_overlay(local_config.env, overlay), self._project_root
+            _secret_refs.apply_overlay(local_config.env, overlay),
+            self._project_root,
+            withheld=config.withheld_env,
+            found=config.found,
         )
         del overlay
         # The exact value this child is given, for the provider check.
@@ -5176,10 +5405,15 @@ class ClientManager:
         process: asyncio.subprocess.Process | None = None
         async with self._spawn_semaphore:
             try:
+                argv = spawn_argv(
+                    [local_config.command, *local_config.args],
+                    config.key_argument,
+                    env,
+                    self._project_root,
+                )
                 process = await spawn_owned(
                     lambda: asyncio.create_subprocess_exec(
-                        local_config.command,
-                        *local_config.args,
+                        *argv,
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
@@ -5192,7 +5426,7 @@ class ClientManager:
                         **detached(),
                     )
                 )
-            except OSError as e:
+            except (OSError, MissingApiKeyError) as e:
                 not_spawned = describe_exception(e)
         if process is None:
             # Raised here, not in the handler: see `exception_text`.
@@ -5493,6 +5727,23 @@ class ClientManager:
         # These are client defaults; SDK 2.2+ enforces same-origin redirects
         # itself rather than allowing this client to follow arbitrary targets.
         remote_timeout = httpx2.Timeout(30.0, read=300.0)
+        answered: list[int] = []
+        pending_requests: dict[int, PendingRequest] = {}
+
+        async def note_status(response: httpx2.Response) -> None:
+            answered[:] = [response.status_code]
+            if response.status_code in ConnectionRefused.LOGIN:
+                # Which request it answers: several can be under way. A GET or
+                # DELETE has no body, a notification no id, and a reply to the
+                # server no method. After a redirect the body is not loaded.
+                with suppress(ValueError, httpx2.StreamError):
+                    body = await response.request.aread()
+                    sent = load_json(body, source="own request")
+                    if isinstance(sent, dict) and "method" in sent and "id" in sent:
+                        pending = pending_requests.get(sent["id"])
+                        if pending is not None:
+                            pending.refused_status = response.status_code
+
         if headers is not None:
             http_client = httpx2.AsyncClient(
                 follow_redirects=True, timeout=remote_timeout, headers=headers
@@ -5501,6 +5752,8 @@ class ClientManager:
             http_client = httpx2.AsyncClient(
                 follow_redirects=True, timeout=remote_timeout
             )
+        # The SDK drops the status of a refused request.
+        http_client.event_hooks = {"response": [note_status]}
         report = enforcement_report("streamable-http", limit, supported)
         logger.info(f"[{config.name}] {report}")
         await self._connect_remote_stream(
@@ -5512,6 +5765,8 @@ class ClientManager:
             resolved_headers=headers,
             remote_http_client=http_client,
             sse_event_limit=limit if supported else None,
+            answered=answered,
+            pending_requests=pending_requests,
         )
 
     async def _own_remote_transport(
@@ -5659,8 +5914,12 @@ class ClientManager:
         resolved_headers: dict[str, str] | None = None,
         remote_http_client: httpx2.AsyncClient | None = None,
         sse_event_limit: int | None = None,
+        answered: list[int] | None = None,
+        pending_requests: dict[int, PendingRequest] | None = None,
     ) -> None:
-        """Connect to a remote MCP server using a read/write stream transport."""
+        """Connect to a remote MCP server using a read/write stream transport.
+        ``answered`` holds the HTTP status of its last answer, if any, and
+        ``pending_requests`` becomes the connection's own."""
         name = config.name
 
         if name in self._clients:
@@ -5697,6 +5956,9 @@ class ClientManager:
             lambda t: self._on_transport_owner_done(name, shutdown, t)
         )
 
+        # Raised OUTSIDE the handlers: the error it replaces would stay attached
+        # as `__context__`, and `exception_text` then describes that one.
+        refused: ConnectionRefused | None = None
         try:
             read_stream, write_stream = await ready
             managed = ManagedClient(
@@ -5710,10 +5972,11 @@ class ClientManager:
                 transport_owner_task=owner_task,
                 transport_shutdown=shutdown,
                 sse_event_limit=sse_event_limit,
+                pending_requests={} if pending_requests is None else pending_requests,
             )
             # `ready` awaited: a refusal here unwinds the owner below.
             self._register_or_kill(name, managed)
-        except BaseException:
+        except BaseException as e:
             # BaseException, not Exception: cancellation is the case that
             # bites here, and it is a BaseException. Cancel rather than
             # signal-and-wait -- a cancelled caller must not linger, and the
@@ -5722,7 +5985,14 @@ class ClientManager:
             # from this task. Not awaited either (Consiliency/pmcp#324): an
             # owner whose enter ignores cancellation must not hold us.
             _abandon_owner(owner_task, shutdown)
-            raise
+            if isinstance(e, Exception):
+                refused = _refused_connection(config, e, None)
+            if refused is None:
+                raise
+        if refused is not None:
+            status.refusal_advice = refused.advice
+            status.login_refused = refused.login_refused
+            raise refused
 
         try:
             managed.read_task = self._track_background_task(
@@ -5730,7 +6000,17 @@ class ClientManager:
                 name,
             )
 
-            await self._send_initialize(managed)
+            try:
+                await self._send_initialize(managed)
+            except Exception as e:
+                status_code = answered[-1] if answered else None
+                refused = _refused_connection(config, e, status_code)
+                if refused is None:
+                    raise
+            if refused is not None:
+                status.refusal_advice = refused.advice
+                status.login_refused = refused.login_refused
+                raise refused
 
             # Fails with `SseEventLimitExceeded`, before it indexes anything,
             # when an SSE event passed the size limit during the handshake.
@@ -5896,6 +6176,12 @@ class ClientManager:
         alternative, failing it with fixed text, would let any line that
         parses with a colliding id end a caller's request.
 
+        One malformed frame is answered: a response that is valid except that
+        its `result` is not an object. It is a response to the request it
+        names, as a valid one would be, so the caller gets a fixed, value-free
+        error instead of a timeout (`answer_for_non_object_result`; the remote
+        transports apply it in their message adapter).
+
         The envelope rules also give the dispatcher what its accesses need: a
         JSON object; an id that is a string or an integer, so a bool or float
         cannot resolve request 1 by numeric equality. `set_result` /
@@ -5903,6 +6189,10 @@ class ClientManager:
         already settled (a caller cancelled it, and the response raced its
         `finally` pop), which is checked below.
         """
+        answer = answer_for_non_object_result(frame)
+        if answer is not None:
+            logger.debug(f"[{name}] a response's result is not a JSON object")
+            frame = answer
         problem = jsonrpc_envelope_problem(frame)
         if problem is not None:
             logger.debug(f"[{name}] dropped invalid frame: {problem}")
@@ -6023,6 +6313,7 @@ class ClientManager:
             read_failure_reason = f"stdout read error: {describe_exception(e)}"
             logger.warning(f"[{name}] {read_failure_reason}")
         finally:
+            managed.reader_ended = True
             # Mark server as offline when stdout closes
             # Only warn if status was ONLINE (unexpected disconnect)
             # If status is already OFFLINE, it's a graceful shutdown
@@ -6122,6 +6413,19 @@ class ClientManager:
                     return
                 except _StartSuperseded:
                     logger.info(f"[{name}] reconnect stopped: {_SUPERSEDED}")
+                    return
+                except _StartDenied as denied:
+                    logger.warning(f"[{name}] reconnect stopped: refused by policy")
+                    status = self._servers.get(name)
+                    if status is not None:
+                        status.status = ServerStatusEnum.ERROR
+                        # A tool call does not start it again after this.
+                        status.last_error = (
+                            f"{denied.refusal} pmcp has stopped reconnecting: once "
+                            "that is settled, call gateway.connect_server or "
+                            "gateway.refresh."
+                        )
+                        status.startup_phase = None
                     return
                 except _ResolutionStale:
                     self._record_unavailable(name, CONFIG_CHANGED)
@@ -6265,6 +6569,7 @@ class ClientManager:
             else:
                 logger.debug(f"[{name}] SSE read error: {describe_exception(e)}")
         finally:
+            managed.reader_ended = True
             if managed.status.status == ServerStatusEnum.ONLINE:
                 logger.warning(f"Server {name} disconnected unexpectedly")
                 managed.status.status = ServerStatusEnum.ERROR
@@ -6573,7 +6878,8 @@ class ClientManager:
             # (`_fail_sse_overflow`): a request sent now could be carried out
             # by the server, and its answer would never be read.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
-        request_id = self._next_request_id(managed)
+        answered, managed.answered = managed.answered, None
+        request_id = answered[0] if answered else self._next_request_id(managed)
         now = self._clock()
 
         request = {
@@ -6648,9 +6954,13 @@ class ClientManager:
                 if not managed.process or not managed.process.stdin:
                     raise RuntimeError("Process not running")
 
-                data = _encode_outbound_frame(request) + "\n"
-                managed.process.stdin.write(data.encode())
-                await managed.process.stdin.drain()
+                if answered:
+                    name = managed.config.name
+                    self._handle_stdout_line(name, managed, answered[1], now)
+                else:
+                    data = _encode_outbound_frame(request) + "\n"
+                    managed.process.stdin.write(data.encode())
+                    await managed.process.stdin.drain()
 
             result = await self._await_with_idle_timeout(
                 managed,
@@ -6661,6 +6971,9 @@ class ClientManager:
                 ceiling_s=ceiling_s,
             )
             return result
+        except DownstreamError as error:
+            error.status_code = pending.refused_status
+            raise
         except asyncio.TimeoutError:
             # Idle or absolute-ceiling timeout: tell the downstream to stop work
             # on this id (C-04). The arm covers both, so the reason is neutral.
@@ -6730,11 +7043,7 @@ class ClientManager:
 
     async def _send_initialize(self, managed: ManagedClient) -> None:
         """Negotiate once, with at most one compatible legacy fallback."""
-        params = {
-            "protocolVersion": PREFERRED_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "pmcp", "version": pmcp.__version__},
-        }
+        params = initialize_params()
         requested_protocol_version = PREFERRED_PROTOCOL_VERSION
         fallback: str | None = None
         refused = False
@@ -6779,7 +7088,6 @@ class ClientManager:
         if refused:
             raise UnsupportedProtocolVersion()
         if fallback is not None:
-            requested_protocol_version = fallback
             try:
                 result = await self._send_request(
                     managed,
@@ -6794,12 +7102,11 @@ class ClientManager:
                 raise UnsupportedProtocolVersion()
 
         protocol_version = result.get("protocolVersion")
-        if isinstance(protocol_version, str):
-            if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
-                raise UnsupportedProtocolVersion()
-            managed.status.protocol_version = protocol_version
-        else:
-            managed.status.protocol_version = requested_protocol_version
+        if not isinstance(protocol_version, str):
+            raise MissingProtocolVersion(ConnectionRefused.NO_VERSION)
+        if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            raise UnsupportedProtocolVersion()
+        managed.status.protocol_version = protocol_version
 
         capabilities = result.get("capabilities")
         if isinstance(capabilities, dict):
@@ -7179,6 +7486,7 @@ class ClientManager:
         config: ResolvedServerConfig,
         *,
         evidence: _auth_check.SpawnEvidence | None = None,
+        answered: tuple[int, bytes] | None = None,
     ) -> None:
         """Adopt an already-running subprocess as a managed MCP client.
 
@@ -7193,6 +7501,8 @@ class ClientManager:
                 provider checks name, and the credential to check;
                 Consiliency/pmcp#487 plan 3.8), captured when it was spawned;
                 never looked up again here. ``None``: unknown
+            answered: The id of an ``initialize`` request that the process was
+                sent, and the line it answered with. ``None``: it is sent here
 
         Adoption registers a client outside a start, so it holds the lifecycle
         lock until it is over, its handshake included: it waits for a
@@ -7216,6 +7526,8 @@ class ClientManager:
                 shutdown took effect while this waited for the lock, or for
                 the teardown of the client it replaces; the process is left to
                 the caller as well
+            _StartDenied: If the policy refuses ``config``; the process is
+                left to the caller as well
             RuntimeError: If process is not running or missing pipes
             Exception: If MCP initialization fails
         """
@@ -7244,6 +7556,7 @@ class ClientManager:
         try:
             if self.is_outranked(name, request) and not self._abandoned:
                 raise _StartSuperseded(name)
+            self._refuse_if_denied(config)
             await self._adopt_process_locked(
                 name,
                 process,
@@ -7251,6 +7564,7 @@ class ClientManager:
                 evidence,
                 request=request,
                 group_pgid=group_pgid,
+                answered=answered,
             )
         finally:
             self._lifecycle_lock.release()
@@ -7310,6 +7624,7 @@ class ClientManager:
         *,
         request: int,
         group_pgid: int | None = None,
+        answered: tuple[int, bytes] | None = None,
     ) -> None:
         """`adopt_process` with the lifecycle lock held. ``group_pgid``: the
         group the process led when it was handed over."""
@@ -7390,6 +7705,7 @@ class ClientManager:
             # now; `None` unless the process leads its own (it was validated
             # as running above).
             group_pgid=_own_group_pgid(process),
+            answered=answered,
         )
         # The same-name teardown above awaited: a `disconnect_all` cancelled
         # meanwhile ran `abandon_all_now()` (round 12, codex F001).
@@ -8204,7 +8520,7 @@ class ClientManager:
         managed = self._clients.get(tool_info.server_name)
         adapter = self._modern_adapter_for(tool_info.server_name)
         if adapter is not None:
-            if task is not None:
+            if _task_asked_for(task):
                 # The Tasks route is disabled in this slice: no dispatch.
                 raise AdapterRefused("unqualified_route")
             result = await self._modern_dispatch(
@@ -8230,7 +8546,7 @@ class ClientManager:
             )
 
         support = self._tool_task_support(tool_info)
-        asked = task is not None or support == "required"
+        asked = effective_task_mode(tool_info, task)
         if asked and support == "forbidden":
             raise RuntimeError(f"Tool {tool_id} does not support MCP task execution")
         if asked and not self._server_supports_tasks(managed):
@@ -8243,7 +8559,7 @@ class ClientManager:
         if trace_meta:
             params["_meta"] = {**params.get("_meta", {}), **trace_meta}
         requestor_context: dict[str, Any] | None = None
-        task_requested = effective_task_mode(tool_info, task)
+        task_requested = asked
         if task_requested:
             parsed_task = (
                 task
@@ -8771,7 +9087,12 @@ class ClientManager:
         arguments: dict[str, str] | None = None,
         timeout_ms: int = 30000,
     ) -> Any:
-        """Get a prompt from a downstream server."""
+        """Get a prompt from a downstream server.
+
+        Its base64 payloads are checked as the blobs of a resource read are
+        (`admit_prompt_result`) and returned unchanged; registered secrets are
+        redacted in the rest.
+        """
         prompt_info = self.get_prompt_info(prompt_id)
         if not prompt_info:
             raise ValueError(f"Unknown prompt: {prompt_id}")
@@ -8784,7 +9105,8 @@ class ClientManager:
             result = await self._modern_dispatch(
                 adapter, "prompts/get", modern_params, timeout_ms
             )
-            return redact_registered_in(result)
+            await admit_prompt_result(result)
+            return redact_prompt_result(result)
 
         managed = self._clients.get(prompt_info.server_name)
         if (
@@ -8810,8 +9132,8 @@ class ClientManager:
             timeout_ms=timeout_ms,
         )
         result = self._guard_result(managed, "prompts/get", result)
-
-        return redact_registered_in(result)
+        await admit_prompt_result(result)
+        return redact_prompt_result(result)
 
     def get_tool(self, tool_id: str) -> ToolInfo | None:
         """Get tool info by ID: the shared catalog, or the calling
@@ -8900,8 +9222,15 @@ class ClientManager:
     def get_starting_configs(self) -> dict[str, ResolvedServerConfig]:
         """The config of each start in flight, keyed by server name. A start
         has no client before its handshake, nor between two attempts, so
-        `get_connected_configs` does not list its server then."""
-        return {
+        `get_connected_configs` does not list its server then. The same goes
+        for a crashed server waiting for its next reconnect attempt, which
+        starts the published config or none."""
+        reconnecting = {
+            name: self._published_configs[name]
+            for name, task in self._reconnect_tasks.items()
+            if not task.done() and name in self._published_configs
+        }
+        return reconnecting | {
             start.name: start.config
             for start in self._start_by_task.values()
             if not start.superseded and not start.task.done()

@@ -1060,8 +1060,8 @@ async def test_probe_passes_bound_root_and_filters_child_env(
     seen = []
     original = probe.sanitized_subprocess_env
 
-    def env(own_env, project):
-        result = original(own_env, project)
+    def env(own_env, project, **more):
+        result = original(own_env, project, **more)
         seen.append((project, result))
         return result
 

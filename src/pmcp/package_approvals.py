@@ -33,7 +33,7 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +57,7 @@ from pmcp.trust_store import (
     trust_store_path,
 )
 from pmcp.validation import (
+    is_credential_shaped,
     is_valid_package_name,
     is_valid_package_version,
     matches_package_version_grammar,
@@ -99,22 +100,36 @@ class PackageApproval:
     integrity: str | None
     decision: str
     recorded_at: datetime
+    #: The variables the package may ask a key for. ``None`` in a record from
+    #: before they were recorded, which stays valid for any: a key gets there
+    #: only if one is stored for this package.
+    env_vars: tuple[str, ...] | None = None
 
 
 def package_approvals_path(*, project_root: Path | None = None) -> Path:
-    """Where the store lives. Raises ``TrustStoreError`` if checkout-resident.
+    """Where the store lives. Raises ``TrustStoreError`` if checkout-resident."""
+    return approvals_path(
+        PACKAGE_APPROVALS_FILENAME, "Package approvals", project_root=project_root
+    )
+
+
+def approvals_path(
+    filename: str, label: str, *, project_root: Path | None = None
+) -> Path:
+    """Where the approval store *filename* lives, beside the trust store.
+    Raises ``TrustStoreError`` if checkout-resident.
 
     The directory is the trust store's, whose residency ``trust_store_path``
     checks. Writes follow a symlinked store's final link chain
     (``pmcp.atomic_write``), and reads always did, so where that chain lands is
     checked too -- found by the writer's own chain follower, judged by file
-    identity -- or a ``package_approvals.json`` linked into a judged checkout
+    identity -- or, say, a ``package_approvals.json`` linked into a judged checkout
     would be a checkout-resident store reached through its final component.
     """
     # Residency is judged against the reader's bound project too
     # (Consiliency/pmcp#372 round 17), never the working directory alone.
     also = (Path(project_root),) if project_root is not None else ()
-    path = trust_store_path(also=also).parent / PACKAGE_APPROVALS_FILENAME
+    path = trust_store_path(also=also).parent / filename
     try:
         if is_absent(path.parent):
             # A fresh install: no store, no link to follow. Judge where it will
@@ -141,7 +156,7 @@ def package_approvals_path(*, project_root: Path | None = None) -> Path:
         ) from exc
     try:
         refuse_checkout_resident(
-            target if fd is None else path, "Package approvals", dir_fd=fd, also=also
+            target if fd is None else path, label, dir_fd=fd, also=also
         )
     finally:
         if fd is not None:
@@ -210,6 +225,16 @@ def _decode(entry: Any) -> PackageApproval:
     if failure is not None:
         raise PackageApprovalError(f"Unparseable package approval timestamp: {failure}")
 
+    # Optional: records of pmcp 4.0.1 and older have none.
+    env_vars = entry.get("env_vars")
+    if env_vars is not None and not (
+        isinstance(env_vars, list)
+        and all(isinstance(n, str) and is_credential_shaped(n) for n in env_vars)
+    ):
+        raise PackageApprovalError(
+            "Package approval env_vars is not a list of variable names"
+        )
+
     return PackageApproval(
         registry=registry,
         name=name,
@@ -217,6 +242,7 @@ def _decode(entry: Any) -> PackageApproval:
         integrity=integrity,
         decision=decision,
         recorded_at=parsed_at,
+        env_vars=None if env_vars is None else tuple(env_vars),
     )
 
 
@@ -337,6 +363,7 @@ def _write_store(path: Path, records: list[PackageApproval]) -> None:
                 "integrity": rec.integrity,
                 "decision": rec.decision,
                 "recorded_at": rec.recorded_at.isoformat(),
+                **({} if rec.env_vars is None else {"env_vars": [*rec.env_vars]}),
             }
             for rec in records
         ],
@@ -414,8 +441,12 @@ def _key(registry: str, name: str, version: str) -> tuple[str, str, str]:
     return (registry, name, version)
 
 
-def approve_package(identity: PackageIdentity) -> PackageApproval:
+def approve_package(
+    identity: PackageIdentity, env_vars: Iterable[str] = ()
+) -> PackageApproval:
     """Record an approval for *identity*, replacing any earlier decision for it.
+
+    *env_vars*: the variables it may ask a key for, by default none.
 
     Raises ``ValueError`` for an identity whose name or version is not safe for
     argv, and ``TrustStoreError`` if the store is unusable -- writing over a
@@ -431,6 +462,7 @@ def approve_package(identity: PackageIdentity) -> PackageApproval:
         integrity=identity.integrity or None,
         decision=APPROVED,
         recorded_at=datetime.now(timezone.utc),
+        env_vars=tuple(dict.fromkeys(env_vars)),
     )
     target = _key(entry.registry, entry.name, entry.resolved_version)
     store = package_approvals_path()
@@ -446,15 +478,18 @@ def approve_package(identity: PackageIdentity) -> PackageApproval:
 
 
 def is_package_approved(
-    identity: PackageIdentity, *, project_root: Path | None = None
+    identity: PackageIdentity,
+    *,
+    project_root: Path | None = None,
+    env_vars: Iterable[str] = (),
 ) -> bool:
-    """Has an operator approved exactly this identity?
+    """Has an operator approved exactly this identity, for these *env_vars*?
 
     ``True`` only for an ``"approved"`` record with the same registry, name and
     resolved version -- and, when both the record and *identity* carry an
     integrity digest, the same digest: a registry that now reports different
     bytes for a version the operator approved is not describing what they
-    approved.
+    approved. A record that names variables covers only those.
 
     Never raises. Every I/O, parse, residency and validation failure is
     ``False``, because a caller reading an exception as permission would be
@@ -473,7 +508,7 @@ def is_package_approved(
                 and rec.integrity != identity.integrity
             ):
                 return False
-            return True
+            return rec.env_vars is None or set(env_vars) <= set(rec.env_vars)
         return False
     except Exception:  # noqa: BLE001 -- fail closed; see docstring
         return False

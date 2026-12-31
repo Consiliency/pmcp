@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import os
 import re
@@ -14,18 +14,20 @@ import asyncio
 import inspect
 import time
 import platform
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Iterable,
     Mapping,
 )
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Any, Literal, TypeVar, cast, NamedTuple
 
 import anyio
@@ -66,6 +68,7 @@ from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
     StartOvertakenError,
+    StartRefusal,
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
@@ -80,25 +83,45 @@ from pmcp.client.manager import (
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
-    startup_skip_message,
+    begin_config_report_cycle,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
+    StartupResolution,
     StartupSkipReason,
     build_startup_observation_snapshot,
+    log_startup_skips,
     config_sources_usable,
+    configured_requires_credential,
     get_startup_policy,
     is_legacy_manifest_auto_start_enabled,
     load_config_sources,
     load_configs,
     load_disabled_auto_start,
     load_enabled_auto_start,
+    load_provisioned_registry,
+    manifest_headers_in_use,
     manifest_server_to_config,
+    own_key,
+    provisioned_registry_path,
     resolve_startup_configs,
     set_startup_policy,
+    has_further_vars,
+    lacking_var,
+    missing_vars,
     summarize_startup_resolution,
+    var_hint,
+    was_looked_up,
     with_current_credential,
 )
-from pmcp.credential_state import CONFIG_CHANGED, REASONS
+from pmcp.credential_state import (
+    CONFIG_CHANGED,
+    CONFIG_UNREADABLE,
+    HELD_NAME_REASONS,
+    REASONS,
+    VariableReason,
+    next_step_for,
+    with_next_step,
+)
 from pmcp.errors import (
     SSE_EVENT_LIMIT_SUGGESTION,
     STDIO_LINE_LIMIT_SUGGESTION,
@@ -111,15 +134,18 @@ from pmcp.home_identity import (
     HOME_UNKNOWN,
     HomeInsideCheckoutError,
     home_is_unknown,
-    home_path,
 )
 from pmcp.env_store import (
     CredentialUnavailableError,
+    TenantStoreNames,
     bind_project_root,
     check_store_write,
     child_process_env,
+    credential_layers,
     credential_unavailable_reason,
     credential_value,
+    download_env,
+    package_key_values,
     env_origin,
     publish_auth_connect_value,
     read_store_for_update,
@@ -143,6 +169,8 @@ from pmcp.validation import (
     discovered_env_var_allowed,
     discovered_env_var_refusal_reason,
     env_var_allowed,
+    is_address_name,
+    is_credential_shaped,
     is_valid_package_name,
     is_valid_package_version,
 )
@@ -156,6 +184,7 @@ from pmcp.manifest.installer import (
     check_api_key,
     get_job_manager,
     InstallError,
+    refusal_in,
 )
 from pmcp.manifest.loader import (
     _cli_label,
@@ -174,11 +203,21 @@ from pmcp.manifest.matcher import (
 )
 from pmcp.manifest.registry import (
     DEFAULT_REGISTRY_ENDPOINT,
+    REGISTRY_PRIVATE_UNUSABLE,
     RegistryCache,
+    RegistryPackage,
     RegistryServerEntry,
     effective_registry_endpoint,
+    OTHER_NPM,
     fetch_registry_servers,
+    lists_package,
     load_registry_cache,
+    main_package,
+    package_registry,
+    private_registry_unusable,
+    registry_fetch_failed,
+    registry_search_words,
+    registry_was_cut,
 )
 from pmcp.manifest.refresher import save_descriptions_cache
 from pmcp.manifest.npm_resolver import get_resolver
@@ -193,18 +232,33 @@ from pmcp.manifest.version_checker import (
     get_package_version,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.prompt_content import (
+    ToolResultResources,
+    decoded_payload,
+)
 from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
+    ServerOff,
+    _argument_without_values,
+    _npm_package,
+    catalog_server_off,
     evaluate_provision,
+    manifest_refusal,
+    npx_selected_command,
     operator_safe,
+    server_off,
 )
+from pmcp.package_keys import store_key_command
+from pmcp.redaction_additive import REDACTED
+from pmcp.resource_routing import listed_resource_uris
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     build_remote_header_env_lookup,
     collect_remote_header_env_vars,
     resolve_remote_headers,
 )
+from pmcp.uv_command import is_version, uvx_download_args, uvx_run_args
 from pmcp.types import (
     ArgInfo,
     AuthState,
@@ -229,6 +283,7 @@ from pmcp.types import (
     GatewayDiagnosticsInfo,
     HealthOutput,
     InvokeInput,
+    InvokeOptions,
     InvokeOutput,
     InvokeTemplate,
     ConnectServerInput,
@@ -251,9 +306,11 @@ from pmcp.types import (
     SchemaCard,
     SearchRegistryInput,
     SearchRegistryOutput,
+    SearchRegistryPackage,
     SearchRegistryResult,
     ServerHealthInfo,
     ServerStatusEnum,
+    StartupPolicyDiagnostic,
     StartupPolicyOperation,
     StartupPolicyOutput,
     StartupPolicyPreview,
@@ -284,26 +341,32 @@ from pmcp.tools.schema import input_schema_for
 from pmcp.manifest.loader import (
     Manifest,
     ServerConfig,
+    child_credential_names,
+    named_variables,
     credential_lookup_keys,
+    credential_name,
     credential_storage_key,
+    found_server_keys,
+    generic_env_var,
+    is_usable_config_value,
     is_usable_credential_value,
+    markings,
+    operator_key,
+    own_overlay_key,
     requires_credential,
 )
-from pmcp.parsing import load_json, load_json_file
 from pmcp.auth_check import SpawnEvidence
-from pmcp.credential_state import next_step_for, with_next_step
 from pmcp.secret_refs import (
     apply_health_capability,
-    apply_overlay,
     is_op_control_name,
     is_reference_shaped,
     resolve_spawn_env,
     spawn_plan,
     static_failure,
+    url_failure,
 )
 from pmcp.secret_registry import (
     redact_registered,
-    redact_registered_in,
     redact_registered_in_place,
 )
 from pmcp.waits import bounded_wait
@@ -365,9 +428,77 @@ _PROVISION_REFUSAL_SUMMARY = {
         "its command is not pinned to the package version that was resolved."
     ),
     "not_approved": (
-        "its package has not been approved by an operator. To approve it, run:"
+        "its npm package has not been approved by an operator. To approve it, run:"
+    ),
+    "keys_not_approved": (
+        "its npm package is approved, but not for every key it asks for. To approve "
+        "it for these, run:"
     ),
 }
+
+#: Said after a remedy whose command names keys; a line of its own, so that the
+#: command can be copied.
+_ASKED_KEYS_NOTE = (
+    "\nThe names after --keys are the keys it asks for. It gets only values that "
+    "are stored for this package."
+)
+
+
+#: How a refused registration names the registry a package is in. The words are
+#: pmcp's own: the type is registry data.
+_REGISTRY_LABELS = {
+    "pypi": "as a PyPI package",
+    "oci": "as a container image",
+    "nuget": "as a NuGet package",
+    "cargo": "as a Rust crate",
+    "mcpb": "as an MCP bundle",
+    OTHER_NPM: "as an npm package of another server than registry.npmjs.org",
+}
+_ONLY_NPM = (
+    "only npm packages of registry.npmjs.org can be registered. pmcp did not look "
+    "the name up on npm, "
+    "and nothing was registered. To use this server, ask the user to add it with "
+    "its own command to their .mcp.json."
+)
+#: An npm package whose listed name differs in upper and lower case only.
+_OTHER_CASE = "npm in other letters"
+_OTHER_CASE_WORDS = "as an npm package, but in other upper or lower case letters"
+_REGISTRY_UNREAD = (
+    "pmcp could not read the MCP Registry, or not all of its answer, so servers can "
+    "be missing. Try later."
+)
+_REGISTRY_NO_WORDS = (
+    "The query has only common words such as 'server', so none was sent, and pmcp "
+    "looked only at the first pages of the registry's list. Search again with a word "
+    "that a server name can contain."
+)
+_REGISTRY_LEFT_OUT = (
+    "Part of the query was left out: pmcp takes at most five plain words of 3 to 32 "
+    "characters (12 with a digit), and stops at a word with any symbol but a hyphen. "
+    "Search again with plain words of letters and digits."
+)
+_REGISTRY_PRIVATE = (
+    "pmcp did not search, and sent nothing to the public registry: a private registry "
+    "is switched on (PMCP_REGISTRY_ALLOW_PRIVATE or allowPrivateRegistry), but "
+    "PMCP_REGISTRY_PRIVATE_ENDPOINT is not an address pmcp can use (https://, or "
+    "http:// for localhost)."
+)
+_REGISTRY_CUT = (
+    "The registry has more matches than pmcp reads for one search, so servers can be "
+    "missing. Search again with a more specific word."
+)
+_REGISTRY_MORE = (
+    "More servers match than are shown: use a more specific word, or a higher limit "
+    "(at most 20)."
+)
+_UNLISTED_NOTE = (
+    "The part of the MCP Registry that pmcp reads does not list this package; "
+    "pmcp took the name as an npm one. "
+)
+_UNREAD_NOTE = (
+    "pmcp could not read the MCP Registry, so it could not check which registry "
+    "has this package; it took the name as an npm one. "
+)
 
 
 def _package_refusal(
@@ -380,14 +511,21 @@ def _package_refusal(
     match; every other refusal is a missing operator decision or an unusable
     identity, not a policy verdict, so it reports ``unknown``.
     """
+    if isinstance(decision.remedy, ServerOff):
+        return decision.remedy, "unknown"
     summary = _PROVISION_REFUSAL_SUMMARY.get(
         decision.reason, "the provisioning gate refused it."
     )
     message = (
         f"Refused to {verb} {operator_safe(server_name)}: {summary} {decision.remedy}"
+        f"{_ASKED_KEYS_NOTE if decision.keys else ''}"
     )
     return message, ("policy_denied" if decision.reason == "denied" else "unknown")
 
+
+#: What helps against the refusal of a server that is off. The same call again
+#: does not, so the error is not retryable.
+_TURN_ON = "Ask the user to turn the server on"
 
 #: What the manager leaves in ``last_error`` of a server whose spawn it refused
 #: for a failed credential lookup.
@@ -429,6 +567,29 @@ class _LazyStartRefused(StartRefusedError):
         )
 
 
+def _version_news(recorded: str | None, latest: str | None) -> str:
+    """What pmcp knows about the version after an update: the newest published
+    one, now and when it last looked. Never which one the server runs."""
+    if not latest:
+        news = (
+            "The newest published version could not be looked up, so it is not "
+            "known whether the version changed."
+        )
+    elif not recorded:
+        news = (
+            f"The newest published version is {latest}. pmcp has no earlier one on "
+            "record, so it is not known whether the version changed."
+        )
+    elif recorded == latest:
+        news = f"The newest published version is unchanged: {latest}."
+    else:
+        news = (
+            f"The newest published version is {latest}; it was {recorded} when pmcp "
+            "last looked."
+        )
+    return f"{news} pmcp cannot see which version the server runs."
+
+
 def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     """Would the manifest's ``entry`` start what ``config`` registered? Apart
     from the credential's value."""
@@ -436,16 +597,59 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     if isinstance(run, RemoteMcpServerConfig):
         return entry.url == run.url and (entry.headers or {}) == (run.headers or {})
     env, declared = dict(run.env or {}), dict(entry.extra_env)
-    if entry.env_var:
-        env.pop(entry.env_var, None)
-        declared.pop(entry.env_var, None)
-    keys = config.credential_lookup.keys if config.credential_lookup else ()
+    asked = found_server_keys(entry) or ()
+    for name in (entry.env_var, generic_env_var(entry) and entry.secret_key, *asked):
+        if name:
+            env.pop(name, None)
+            declared.pop(name, None)
+    for name in config.further_vars:
+        if was_looked_up(config, name) or not is_usable_config_value(env.get(name)):
+            env.pop(name, None)
+        if not is_usable_config_value(declared.get(name)):
+            declared.pop(name, None)
+    lookup = config.credential_lookup
+    keys = lookup.keys if lookup else ()
+    looked_up = entry.env_var and own_overlay_key(entry) is None
     return (
         not entry.url
         and [entry.command, *entry.args] == [run.command, *run.args]
         and env == declared
-        and tuple(credential_lookup_keys(entry) if entry.env_var else ()) == keys
+        and tuple(credential_lookup_keys(entry) if looked_up else ()) == keys
+        and (lookup is None or entry.env_var in lookup.fills)
     )
+
+
+def _record_as_started(config: ResolvedServerConfig, evidence: SpawnEvidence) -> None:
+    """Give the fresh ``config`` the environment its process was started with: a
+    key that changed since then is a change that ``gateway.refresh`` sees."""
+    given = evidence.config
+    if given is None:
+        return
+    run, started = config.config, given.config
+    if isinstance(run, LocalMcpServerConfig) and isinstance(
+        started, LocalMcpServerConfig
+    ):
+        run.env = started.env or None
+        config.credential_sources = given.credential_sources
+
+
+def _looked_up_differently(
+    entry: ServerConfig | None, config: ResolvedServerConfig
+) -> bool:
+    """Was ``config``'s key looked up, or passed on, under other names than the
+    manifest's ``entry`` says now?"""
+    lookup = config.credential_lookup
+    if lookup is None:
+        # Given a credential, but not under which keys it was looked up.
+        given = config.credential_sources.keys() - config.further_vars.keys()
+        return bool(given) and not config.resolve_secret_refs
+    if entry is None or entry.env_var is None:
+        return False
+    if tuple(credential_lookup_keys(entry)) != lookup.keys:
+        return True
+    # An own entry of another program may get the key only under the specific name.
+    only_specific = lookup.env_vars == (entry.secret_key,)
+    return entry.env_var not in lookup.fills and not only_specific
 
 
 def _reports_rejection(
@@ -515,6 +719,7 @@ def _refresh_config_unchanged(
     if isinstance(old_cfg, LocalMcpServerConfig) and isinstance(
         new_cfg, LocalMcpServerConfig
     ):
+        withheld = {*old.withheld_env, *new.withheld_env}
 
         def _effective_env(env: dict[str, str] | None) -> dict[str, str]:
             # Only overrides that actually change the spawned environment.
@@ -528,7 +733,9 @@ def _refresh_config_unchanged(
             return {
                 key: value
                 for key, value in (env or {}).items()
-                if env_origin(key) == "user_store" or os.environ.get(key) != value
+                if env_origin(key) == "user_store"
+                or key in withheld  # never inherited, whatever is exported
+                or os.environ.get(key) != value
             }
 
         return (
@@ -536,6 +743,8 @@ def _refresh_config_unchanged(
             and old_cfg.args == new_cfg.args
             and old_cfg.cwd == new_cfg.cwd
             and _effective_env(old_cfg.env) == _effective_env(new_cfg.env)
+            and set(old.withheld_env) == set(new.withheld_env)
+            and old.found == new.found
         )
     if isinstance(old_cfg, RemoteMcpServerConfig) and isinstance(
         new_cfg, RemoteMcpServerConfig
@@ -613,6 +822,28 @@ def _materialised_pin(
     return manifest_server.version if pinned_to == manifest_server.version else None
 
 
+def _without_login(text: str) -> str:
+    """Text from an entry or its package manager, without a login or key in it."""
+    text = sanitize_auth_diagnostic(text, max_length=None)
+    # That reads http addresses only, and pip and uvx take `git+ssh://` too.
+    return re.sub(r"://[^/\s]*@", "://", text)
+
+
+def _command_start(command: str, args: list[str]) -> str:
+    """An entry's command for an answer. What follows may hold a key, so of the
+    arguments only the first: with a package manager, a subcommand or package."""
+    words = [*command.split(), *args]
+    # The first may be an address, or a `KEY=value` written before the program.
+    shown = [re.sub("=.*", "=...", _without_login(word)) for word in words[:1]]
+    rest = words[1:]
+    if rest and not rest[0].startswith("-") and shown[0] in _PACKAGE_MANAGERS:
+        shown.append(_argument_without_values(rest.pop(0)))
+    return " ".join([*shown, "..."] if rest else shown)
+
+
+_PACKAGE_MANAGERS = frozenset({"npx", "npm", "uvx", "uv", "pip", "cargo", "docker"})
+
+
 def _detect_effective_version_pin(
     package_type: Literal["npm", "pypi", "cargo", "docker", "unknown"],
     command: str,
@@ -684,6 +915,11 @@ def _detect_effective_version_pin(
         if raw is not None and "==" in raw:
             _, _, version = raw.partition("==")
             return version or None
+        # The other way uvx takes a version: `pkg@1.2.3`.
+        # Not of `python@3.12`: uvx runs that Python, and no package.
+        name, _, version = (raw or "").partition("@")
+        if name != "python" and version != "latest" and is_version(version):
+            return version
     if package_type == "docker":
         raw_image = _docker_image_arg(args)
         if raw_image is None:
@@ -742,6 +978,15 @@ class _GatewayToolSpec(NamedTuple):
     name: str
     input_model: type[BaseModel] | None
     description: str
+    #: Mark the tool with ``ALWAYS_LOAD_META``. Only for the few that every use
+    #: of pmcp starts with: each costs context in every Claude Code session.
+    always_load: bool = False
+
+
+#: Claude Code's documented per-tool key: it loads this tool's definition at the
+#: start of a session instead of behind its tool search
+#: (https://code.claude.com/docs/en/mcp#per-tool-alwaysload).
+ALWAYS_LOAD_META = {"anthropic/alwaysLoad": True}
 
 
 # The single source of each gateway tool's advertised inputSchema is the
@@ -751,16 +996,20 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.catalog_search",
         input_model=CatalogSearchInput,
+        always_load=True,
         description=(
-            "Search online tools for compact capability cards. Filter by server, "
-            "tags or risk level. Set include_offline=true to include cached cards "
-            "for offline servers. With that setting, a query may also return "
-            "manifest server candidates separately from tool cards."
+            "Search online tools for compact capability cards. Filter by "
+            "server, tags or risk level. Set include_offline=true to include "
+            "cached cards for offline servers. With that setting, a query may "
+            "also return manifest server candidates separately from tool cards. "
+            "Any query may also return cli_hints and registry_candidates. "
+            "total_available counts tools before filtering."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.describe",
         input_model=DescribeInput,
+        always_load=True,
         description=(
             "Get an argument summary with names, types, required flags and "
             "available tool metadata. This may connect the server. Cached "
@@ -771,17 +1020,27 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.invoke",
         input_model=InvokeInput,
+        always_load=True,
         description=(
-            "Invoke a downstream tool. PMCP checks required argument keys; "
-            "it does not fully validate downstream argument or output schemas. "
-            "Output is truncated when too large."
+            "Invoke a downstream tool. PMCP checks required argument keys; it "
+            "does not fully validate downstream argument or output schemas. "
+            "Output is truncated when too large. ok is false when the call or "
+            "the tool itself failed; a tool's own error is then in result."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.refresh",
         input_model=RefreshInput,
         description=(
-            "Reload backend MCP server configurations and reconnect. Use this when new MCP servers have been configured or to recover from connection errors. Refuses by default while downstream requests are pending; set force=true to cancel them."
+            "Reload MCP server configuration. Use this when servers were added "
+            "or changed, or to recover from connection errors. Servers whose "
+            "config is unchanged keep running; removed or changed ones are "
+            "stopped, and auto-start ones are reconnected. A server added with "
+            "gateway.register_discovered_server is also stopped when its "
+            "approval is withdrawn, the policy denies it, a key it was started "
+            "with is deleted or changed, or it was registered again with a new "
+            "version. Refuses while downstream requests or "
+            "MCP tasks are active; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
@@ -795,21 +1054,30 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.disconnect_server",
         input_model=DisconnectServerInput,
         description=(
-            "Disconnect a running downstream MCP server without changing persistent config. Refuses by default when that server has pending requests; set force=true to cancel them."
+            "Disconnect a running downstream MCP server without changing "
+            "persistent config. A server from a config file starts again on its "
+            "next use. Refuses by default when the server has pending requests "
+            "or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.restart_server",
         input_model=RestartServerInput,
         description=(
-            "Restart a known downstream MCP server without changing persistent config. Refuses by default when that server has pending requests; set force=true to cancel them."
+            "Restart a known downstream MCP server without changing persistent "
+            "config. Refuses by default when that server has pending requests "
+            "or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.health",
         input_model=None,
         description=(
-            "Get the health status of the gateway and all connected MCP servers. Shows server status, tool counts, and last refresh time."
+            "Get the status of the gateway and every server it tracks, "
+            "connected or not: status, tool count, startup policy, missing "
+            "credentials and next step. last_refresh_ts is when the gateway "
+            "started, or last connected or disconnected a server on request; a "
+            "server that starts on first use does not change it."
         ),
     ),
     _GatewayToolSpec(
@@ -836,6 +1104,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.request_capability",
         input_model=CapabilityRequestInput,
+        always_load=True,
         description=(
             "Describe a task in plain language, such as 'search Slack messages'. "
             "PMCP can check for local CLIs and suggest servers without starting "
@@ -854,21 +1123,36 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.provision",
         input_model=ProvisionInput,
         description=(
-            "Provision (install and start) a specific MCP server from the manifest. Use this after reviewing candidates from gateway.request_capability. Returns immediately with a job_id for tracking. Poll gateway.provision_status to check progress. Use gateway.request_capability instead if you don't know the exact server name."
+            "Install and start one MCP server from the manifest or your config. "
+            "Use this after reviewing candidates from "
+            "gateway.request_capability. A server that is already running, "
+            "configured or remote is handled before this returns (status "
+            "already_running, complete or failed, no job_id). Otherwise, unless "
+            "it fails at once (for example a missing key), it returns status "
+            "started and a job_id: poll gateway.provision_status until it "
+            "reports complete or a failure, because that poll connects the "
+            "server. If you "
+            "don't know the server name, use gateway.request_capability. A "
+            "server added with gateway.register_discovered_server can also be "
+            "started with gateway.connect_server, without a job."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.update_server",
         input_model=UpdateServerInput,
         description=(
-            "Update a subordinate MCP server package to latest version and restart it so the new version is actually running. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests; set force=true to cancel them."
+            "Look for the latest version of a subordinate MCP server's package and restart the server, so that it can start with it; pmcp cannot see which version the server runs. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.auth_connect",
         input_model=AuthConnectInput,
         description=(
-            "Store credentials for a server and make them available to provisioning. Use this when gateway.provision reports missing authentication."
+            "Store credentials for a server and make them available to "
+            "provisioning. Use this when gateway.provision reports missing "
+            "authentication. After completing a URL sign-in, call it with "
+            "auth_mode=url_elicitation, elicitation_id and "
+            "consent_acknowledged=true instead; that stores no credential."
         ),
     ),
     _GatewayToolSpec(
@@ -882,14 +1166,21 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.provision_status",
         input_model=ProvisionStatusInput,
         description=(
-            "Check the status of a running server installation. Use after gateway.provision returns a job_id. Returns progress percentage, output log, and final tools when complete."
+            "Check the status of a running server installation. Use after "
+            "gateway.provision returns a job_id. Returns progress percentage, "
+            "the last 5 output lines, and the tools when complete. Keep polling "
+            "until status is complete, failed, timeout or not_found: the poll "
+            "connects the server, and a ready server left unpolled for 10 "
+            "minutes is stopped. An npx server counts as ready when it answers "
+            "pmcp; it is stopped after 2 minutes without any output, or 10 "
+            "minutes in all, without an answer."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.list_pending",
         input_model=ListPendingInput,
         description=(
-            "List all pending tool invocations with health status. Shows elapsed time, heartbeat age, and current state for each request. Use this to monitor long-running operations before deciding to cancel."
+            "List pending tool invocations with health status. Shows elapsed time, heartbeat age, and current state for each request. Use this to monitor long-running operations before deciding to cancel."
         ),
     ),
     _GatewayToolSpec(
@@ -915,7 +1206,10 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.tasks_result",
         input_model=TasksResultInput,
         description=(
-            "Fetch a downstream MCP task result and apply the same output redaction and truncation options as gateway.invoke."
+            "Fetch a downstream MCP task result. options limits and redacts "
+            "output as in gateway.invoke; without options the result is "
+            "redacted. ok is false when the request or the tool itself failed; "
+            "a tool's own error is then in result."
         ),
     ),
     _GatewayToolSpec(
@@ -929,14 +1223,34 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.search_registry",
         input_model=SearchRegistryInput,
         description=(
-            "Search the public MCP Registry for external servers not in the local manifest. Use this when gateway.request_capability returns not_available. Returns package names and metadata; call gateway.register_discovered_server then gateway.provision to install. Provisioning a discovered package needs an operator to approve its exact version first (pmcp trust approve-package) unless package policy allows it."
+            "Search the public MCP Registry for external servers. Use this when "
+            "gateway.request_capability returns not_available. The registry "
+            "searches server names, not descriptions, so give one to five ordinary "
+            "words that a name can contain, never the whole request; they are sent "
+            "to the registry. An empty "
+            "result does not prove a server is absent: truncated and note say "
+            "when servers can be missing. Results may repeat manifest servers. "
+            "registry_type says which registry has a result's package; only "
+            "npm packages can be registered. Call "
+            "gateway.register_discovered_server, then gateway.connect_server to "
+            "install and start one. Starting a discovered package needs an "
+            "operator to approve its exact version first (pmcp trust "
+            "approve-package) unless package policy allows it."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.register_discovered_server",
         input_model=RegisterDiscoveredServerInput,
         description=(
-            "Register an externally-discovered MCP server package so it can be provisioned. Call this after gateway.search_registry to register the chosen package, then call gateway.provision to install and start it. Registration pins the version resolved from npm; gateway.provision refuses it until an operator approves that exact version (pmcp trust approve-package) or package policy allows it."
+            "Register an externally-discovered MCP server package so it can be "
+            "started. Call this after gateway.search_registry to register the "
+            "chosen package, then call gateway.connect_server to install and "
+            "start it. Only npm packages can be registered: one that the MCP "
+            "Registry lists as anything else, or without a type, is refused. "
+            "Registration pins the version resolved from npm and "
+            "lasts until the gateway restarts; gateway.connect_server refuses "
+            "it until an operator approves that exact version (pmcp trust "
+            "approve-package) or package policy allows it."
         ),
     ),
 )
@@ -957,6 +1271,7 @@ def _derived_gateway_tools() -> tuple[Tool, ...]:
             name=spec.name,
             description=spec.description,
             input_schema=input_schema_for(spec.input_model),
+            _meta=dict(ALWAYS_LOAD_META) if spec.always_load else None,
         )
         for spec in _GATEWAY_TOOL_SPECS
     )
@@ -1089,6 +1404,26 @@ class _CapabilityRequest:
     unknown_service: bool
 
 
+#: Said in ``errors`` and the audit when the tool itself failed. Fixed text: what
+#: the tool said is in ``result``, under the output policy.
+TOOL_FAILED = (
+    "The tool reported a failure (isError: true). Its own answer is in result."
+)
+
+
+def _redacts_patterns(options: InvokeOptions | None, *, task: bool) -> bool:
+    """Whether the policy's patterns are applied to a tool's result: as the caller
+    says, and else only to the result of a task."""
+    asked = options.redact_secrets if options is not None else None
+    return task if asked is None else asked
+
+
+def _tool_failed(answer: Any) -> bool:
+    """Does a downstream tool's answer say that the tool failed? Asked of the
+    answer as it came: the output policy can cut it or take the flag out."""
+    return isinstance(answer, dict) and answer.get("isError") is True
+
+
 def _in_request_scope(method: Any) -> Any:
     """Run a gateway tool in one request's pin scope (reused when the
     upstream handler already opened one): the modern partition a call
@@ -1141,6 +1476,9 @@ class GatewayTools:
         self._detected_cli_infos: dict[str, CLIInfo] = {}
         self._platform: str | None = None
         self._discovered_server_configs: dict[str, ServerConfig] = {}
+        # The packages each MCP Registry server listed when last read, by the
+        # server's name: registration refuses one that is not on npm.
+        self._registry_listed: dict[str, list[RegistryPackage]] = {}
         # The registry identity each discovered config was pinned to at
         # registration. Written only alongside its config, and only by
         # register_discovered_server; `provision` gates on it (#230).
@@ -1156,6 +1494,8 @@ class GatewayTools:
             self._load_provisioned_registry()
         )
         self._startup_observations: StartupObservationSnapshot = {}
+        #: Marked servers that were asked for and are, or were, off.
+        self._refused_off: set[str] = set()
         # The modern-peer definition last delivered to the client manager's
         # ``on_modern_config_changed`` (IF-M2); ``None`` until an accepted
         # refresh delivers one.
@@ -1386,20 +1726,34 @@ class GatewayTools:
             ServerStatusEnum.CONNECTING,
         )
 
+    def _left_out_note(self, server_name: str) -> str:
+        """What to add to "connected" when the tool limit cut the server's list."""
+        probe = getattr(self._client_manager, "tools_left_out", None)
+        left_out, limit = probe(server_name) if callable(probe) else (0, 0)
+        if not left_out:
+            return ""
+        return (
+            f" pmcp lists at most {limit} tools per server and left out {left_out}. "
+            "To see them all, raise limits.max_tools_per_server in the user's policy "
+            "file, and in the project's if that sets it, and restart pmcp."
+        )
+
     def _failed_start(self, server_name: str) -> tuple[str, str] | None:
         """``(error, next_step)`` when the last start of a local server failed,
-        else ``None`` (Consiliency/pmcp#302). Whether the server lacks a login
+        or a remote one refused the connection, else ``None``
+        (Consiliency/pmcp#302). Whether the server lacks a login
         is then not known: ``auth_state`` is ``unknown``, not ``none``."""
         status = self._client_manager.get_server_status(server_name)
         phase = getattr(status, "startup_phase", None)
-        if (
-            status is None
-            or status.status is not ServerStatusEnum.ERROR
-            or phase is None
-        ):
+        if status is None or status.status is not ServerStatusEnum.ERROR:
+            return None
+        advice = getattr(status, "refusal_advice", None)
+        if phase is None and advice is None:
             return None
         connect = f"gateway.connect_server(server_name='{server_name}')"
-        if phase == "spawn":
+        if advice is not None:
+            next_step = f"{advice} Then {connect}."
+        elif phase == "spawn":
             next_step = (
                 f"Check that the command configured for '{server_name}' exists and "
                 f"that pmcp may run it, then {connect}."
@@ -1416,6 +1770,19 @@ class GatewayTools:
                 f"`pmcp logs --server {server_name}`."
             )
         return self._sanitize_error(Exception(status.last_error or "")), next_step
+
+    def _start_needs_login(self, server_name: str) -> bool:
+        """Did the last start fail because the server wants a login, or another
+        one? Then the user has to act: it is no technical failure."""
+        status = self._client_manager.get_server_status(server_name)
+        if status is None:
+            return False
+        said = status.last_error or ""
+        return bool(
+            status.login_refused
+            or self._auth_challenge_from_message(said)
+            or parse_url_elicitation_error(said)
+        )
 
     def _rejection_outranks(self, server_name: str, *states: str) -> bool:
         """Is ``credential_rejected`` what to report for the server, when the
@@ -1461,9 +1828,10 @@ class GatewayTools:
             # it any more: there is nothing left to be rejected.
             self._client_manager.forget_credential(name)
             return
-        if (invoked and output.ok) or not self._rejection_outranks(
-            name, output.auth_state
-        ):
+        # The tool answered. If it failed, that need not be about the key, and the
+        # rejection is from an earlier start: it does not explain this answer.
+        answered = invoked and (output.ok or output.result is not None)
+        if answered or not self._rejection_outranks(name, output.auth_state):
             return
         output.auth_state = "credential_rejected"
         output.next_step = self._credential_rejected_next_step(name)
@@ -1498,25 +1866,11 @@ class GatewayTools:
 
     @property
     def _provisioned_registry_path(self) -> Path:
-        # Home-scoped: only while HOME is the operator's (Consiliency/pmcp#372
-        # round 22); otherwise reading it fails like an unreadable file.
-        return home_path(".config", "pmcp", "provisioned.json")
+        return provisioned_registry_path()
 
     def _load_provisioned_registry(self) -> dict[str, str | None]:
         """Load the persisted provisioned-server registry from disk."""
-        try:
-            path = self._provisioned_registry_path
-        except OSError:
-            return {}  # a home a checkout controls: no registry (round 22)
-        if not path.exists():
-            return {}
-        try:
-            with open(path) as f:
-                data = load_json_file(f, source="provisioned registry")
-            return {k: v for k, v in data.items() if isinstance(k, str)}
-        except Exception as e:
-            logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
-            return {}
+        return load_provisioned_registry()
 
     def _save_provisioned_registry(self) -> None:
         """Persist the provisioned-server registry to disk."""
@@ -1557,12 +1911,32 @@ class GatewayTools:
             return False
         server_name = tool_id.split("::")[0]
 
+        held = self._holds_name_only(server_name)
+        if held is not None:
+            raise _LazyStartRefused(
+                self._credential_unavailable_lifecycle_output(
+                    server_name,
+                    held,
+                    action="connect",
+                    prior_status=self._status_value(server_name),
+                )
+            )
+
         # Check if server needs lazy-start
         if self._client_manager.is_lazy_server(server_name):
             return await self._start_registered(server_name)
 
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
+
+    def _holds_name_only(self, server_name: str) -> str | None:
+        """Why, at the last load, the name was held while a hosted server must
+        not stand in for its entry (``HELD_NAME_REASONS``), else ``None``."""
+        observation = self._startup_observations.get(server_name)
+        reason = getattr(observation, "credential_reason", None)
+        if reason not in HELD_NAME_REASONS:
+            return None
+        return None if self._client_manager.is_server_online(server_name) else reason
 
     async def _start_registered(self, server_name: str) -> bool:
         """Start a lazy server as it was registered, with its credential of now.
@@ -1599,6 +1973,16 @@ class GatewayTools:
         except StartOvertakenError as ended:
             connected, overtaken = False, ended.entry
             outdated = ended.outdated
+        if isinstance(overtaken, StartRefusal):
+            # The start would have used a config that took the place of the
+            # one judged above.
+            gating = _GATING_TOOL_CALL.set(True)
+            try:
+                raise _LazyStartRefused(
+                    self._start_refused_output(server_name, "connect", overtaken)
+                )
+            finally:
+                _GATING_TOOL_CALL.reset(gating)
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
@@ -1620,6 +2004,37 @@ class GatewayTools:
                 ErrorCode.E301_TOOL_NOT_FOUND if outdated else None,
             )
         return connected
+
+    def _start_refused_output(
+        self,
+        server_name: str,
+        action: Literal["connect", "restart"],
+        refusal: StartRefusal,
+        *,
+        prior_status: str | None = None,
+        tasks: TaskCancelCounts | None = None,
+        cancelled: int = 0,
+        active_tasks: int = 0,
+    ) -> LifecycleServerOutput:
+        """The answer for a start that `start_refusal` stopped: the policy's
+        reason, as the gate of the same call would have given it.
+
+        The counts are the caller's to give. Only a restart has any: it deals
+        with a running instance, and a connect answer never counts tasks."""
+        tasks = tasks or TaskCancelCounts()
+        return self._lifecycle_output(
+            ok=False,
+            server=server_name,
+            action=action,
+            prior_status=prior_status or self._status_value(server_name),
+            cancelled_request_count=cancelled,
+            active_task_count=active_tasks,
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
+            message=refusal,
+            errors=[str(refusal)],
+            auth_state=refusal.auth_state,
+        )
 
     def _overtaken_start(
         self, server_name: str, message: str, *, outdated: bool
@@ -1701,6 +2116,128 @@ class GatewayTools:
         finally:
             _GATING_TOOL_CALL.reset(gating)
 
+    def _registered_package_refusal(
+        self,
+        config: ResolvedServerConfig,
+        found: tuple[ServerConfig | None, bool, ProvisionSource],
+        verb: str,
+    ) -> tuple[str, AuthState] | None:
+        """Why the package gate forbids starting a registered config: the
+        message and auth_state, or ``None``. ``found``: its `_entry_of`."""
+        if config.source != "manifest":
+            return None
+        name = config.name
+        entry, unchanged, source = found
+        judged = entry if unchanged else None
+        if judged is None:
+            run, command, args = config.config, "", list[str]()
+            if isinstance(run, LocalMcpServerConfig):
+                command, args = run.command, run.args
+            # With the mark of what was registered: the entry may have changed.
+            judged = ServerConfig(name, "", [], {}, command, args, risk=config.risk)
+            lookup = config.credential_lookup
+            if lookup is not None and lookup.package is not None:
+                # And with the keys it asks for.
+                judged.entry_origin = "discovered"
+                judged.package = lookup.package
+                judged.package_env_vars = [*lookup.env_vars]
+        decision = evaluate_provision(
+            judged,
+            self._discovered_server_identities.get(name)
+            if source == "discovered"
+            else None,
+            source=source,
+            policy=self._policy_manager,
+        )
+        if not decision.allowed:
+            return self._note_refusal(verb, name, decision)
+        if not unchanged and config.risk is None and self._awaits_user(name, {}):
+            # An overlay's entry was registered, and the catalog's own counts now.
+            # An approval would be for that one, so only a refresh helps. While
+            # the overlay is half-saved this is the answer too.
+            return (
+                f"{operator_safe(name)} is registered from an entry that no longer "
+                "counts. Run gateway.refresh, then try again."
+            ), "unknown"
+        return None
+
+    def _note_refusal(
+        self, verb: str, name: str, decision: ProvisionDecision
+    ) -> tuple[str, AuthState]:
+        """`_package_refusal`, noted for ``gateway.health`` if the server is off."""
+        if isinstance(decision.remedy, ServerOff):
+            self._refused_off.add(name)
+        return _package_refusal(verb, name, decision)
+
+    def _awaits_user(
+        self, name: str, configured: Mapping[str, ResolvedServerConfig]
+    ) -> bool:
+        """Is ``name`` a marked server that the user has not allowed, whatever the
+        policy says about it?"""
+        entry = None if name in configured else self._read_manifest().get_server(name)
+        root = self._policy_manager.project_root
+        return entry is not None and server_off(entry, project_root=root) is not None
+
+    def _server_off(
+        self, name: str, configured: Mapping[str, ResolvedServerConfig]
+    ) -> ServerOff | None:
+        """What to tell an agent about ``name`` if it is a marked server that the
+        user has not allowed. One in their own ``configured`` entries is on, and
+        one that the policy refuses is no question for the user."""
+        entry = None if name in configured else self._read_manifest().get_server(name)
+        if entry is None or not self._policy_manager.is_server_allowed(name):
+            return None
+        refusal = self._manifest_refusal(entry)
+        return refusal if isinstance(refusal, ServerOff) else None
+
+    async def _stop_installs_of_off_servers(self) -> None:
+        """End the ``gateway.provision`` jobs of servers that are off by now."""
+        jobs = get_job_manager()
+        for job in [job for job in jobs.get_all_jobs() if job.process is not None]:
+            name = job.server_name
+            try:
+                off = self._awaits_user(name, self._load_all_configured_servers())
+            except Exception as e:
+                # What cannot be judged counts as off, and the refresh goes on.
+                off = True
+                logger.warning(
+                    f"Stopping the install of '{operator_safe(name)}': whether it is "
+                    f"allowed could not be checked ({type(e).__name__}). "
+                    "It can be started again."
+                )
+            if off:
+                await jobs.cancel_job(job.id)
+
+    def _off_in_use(self) -> dict[str, ServerOff]:
+        """The marked servers somebody wanted to start and that are off now:
+        never every marked one."""
+        wanted = self._refused_off | {
+            name
+            for name, seen in self._startup_observations.items()
+            if seen.startup_skip_reason == StartupSkipReason.NOT_ALLOWED.value
+        }
+        wanted = {n for n in wanted if not self._client_manager.is_server_online(n)}
+        configured = self._load_all_configured_servers() if wanted else {}
+        offs = {name: self._server_off(name, configured) for name in wanted}
+        return {name: off for name, off in offs.items() if off is not None}
+
+    def start_refusal(self, config: ResolvedServerConfig) -> StartRefusal | None:
+        """`ClientManager.set_start_check`: why the policy forbids a start."""
+        found: tuple[str, AuthState] | None = None
+        if not self._policy_manager.is_server_allowed(config.name):
+            found = f"Server '{config.name}' is blocked by policy.", "policy_denied"
+        elif config.source == "manifest":
+            # "start": it stands for a connect, a restart and a reconnect.
+            entry = self._entry_of(config)
+            found = self._registered_package_refusal(config, entry, "start")
+        if found is None:
+            return None
+        refusal = StartRefusal(found[0])
+        if found[1] == "policy_denied":
+            refusal.auth_state = "policy_denied"
+        refusal.approve_command = getattr(found[0], "approve_command", None)
+        return refusal
+
     def _check_registered_now(
         self, config: ResolvedServerConfig, running: bool
     ) -> tuple[ResolvedServerConfig, LifecycleServerOutput | None]:
@@ -1726,35 +2263,14 @@ class GatewayTools:
         if not self._policy_manager.is_server_allowed(name):
             message = f"Server '{name}' is blocked by policy."
             return config, denied(message, "policy_denied")
-        entry, unchanged, source = self._entry_of(config)
-        if config.source == "manifest":
-            judged = entry if unchanged else None
-            if judged is None:
-                run, command, args = config.config, "", list[str]()
-                if isinstance(run, LocalMcpServerConfig):
-                    command, args = run.command, run.args
-                judged = ServerConfig(name, "", [], {}, command, args)
-            decision = evaluate_provision(
-                judged,
-                self._discovered_server_identities.get(name)
-                if source == "discovered"
-                else None,
-                source=source,
-                policy=self._policy_manager,
-            )
-            if not decision.allowed:
-                return config, denied(*_package_refusal("connect", name, decision))
+        found_entry = self._entry_of(config)
+        entry = found_entry[0]
+        refusal = self._registered_package_refusal(config, found_entry, "connect")
+        if refusal is not None:
+            return config, denied(*refusal)
 
         lookup = config.credential_lookup
-        changed = (
-            entry is not None
-            and entry.env_var is not None
-            and tuple(credential_lookup_keys(entry)) != lookup.keys
-            if lookup is not None
-            # Given a credential, but not under which keys it was looked up.
-            else bool(config.credential_sources) and not config.resolve_secret_refs
-        )
-        if changed:
+        if _looked_up_differently(entry, config):
             failure = unavailable(CONFIG_CHANGED)
             failure.next_step = (
                 "The keys this server's credential is stored under have changed. "
@@ -1784,9 +2300,14 @@ class GatewayTools:
             # What the gate refuses to start is not left running either: a
             # refresh during the start may have registered it without its key.
             needed = lookup.required or gone
-            others = self._other_credential_options(name)
-            if needed and not self._check_any_api_key_available(others):
-                options = list(dict.fromkeys([*lookup.keys, *others]))
+            if lookup.package is not None:
+                stored = getattr(current.config, "env", None) or {}
+                missing = [name for name in lookup.env_vars if name not in stored]
+                return config, self._package_keys_missing_lifecycle_output(
+                    name, lookup.package, missing, action="connect", prior_status=status
+                )
+            if needed:
+                options = list(dict.fromkeys(lookup.keys))
                 env_names = ", ".join(options)
                 return config, self._lifecycle_output(
                     ok=False,
@@ -1795,7 +2316,7 @@ class GatewayTools:
                     prior_status=status,
                     message=(
                         f"Server '{name}' requires authentication. "
-                        f"Set one of: {env_names}"
+                        f"Set one of: {env_names}{self._hidden_key_hint(name)}"
                     ),
                     errors=[
                         f"Missing authentication environment variable for '{name}': {env_names}"
@@ -1817,7 +2338,36 @@ class GatewayTools:
                 prior_status=status,
                 missing_env_vars=missing,
             )
-        return current, None
+        gap = self._missing_vars_output(current, action="connect", prior_status=status)
+        return (config, gap) if gap is not None else (current, None)
+
+    def _missing_vars_output(
+        self,
+        config: ResolvedServerConfig,
+        *,
+        action: Literal["connect", "disconnect", "restart"],
+        prior_status: str,
+    ) -> LifecycleServerOutput | None:
+        """The refusal of a server that has its main key and lacks a further variable
+        it cannot start without, else ``None``."""
+        missing = missing_vars(config)
+        if not missing or action == "disconnect":
+            return None
+        names = ", ".join(missing)
+        hint = var_hint(config, missing[0])
+        return self._lifecycle_output(
+            ok=False,
+            server=config.name,
+            action=action,
+            prior_status=prior_status,
+            message=f"Server '{config.name}' does not start without {names}. {hint}",
+            errors=[f"Missing environment variable for '{config.name}': {names}"],
+            missing_env_vars=missing,
+            auth_state="missing_auth",
+            auth_event="missing_credential",
+            auth_methods=self._auth_methods_for_server(config.name),
+            next_step=hint,
+        )
 
     async def _recheck_lazy_start(self, server_name: str) -> None:
         """Stop what was just started if its key was deleted meanwhile.
@@ -2060,22 +2610,31 @@ class GatewayTools:
                 requires_api_key, env_var, env_instructions = (
                     self._get_server_env_metadata(name, manifest, configured_servers)
                 )
+                lacks = self._lacking_var(name, configured_servers)
+                if lacks is not None:
+                    env_var, env_instructions = lacks
+                off = self._server_off(name, configured_servers)
+                held = self._held_entry(name, configured_servers) is not None
+                startable = off is None and not held
                 candidate = CapabilityCandidate(
                     name=name,
                     candidate_type="server",
                     relevance_score=min(1.0, score),
                     requires_api_key=requires_api_key,
-                    api_key_available=self._check_any_api_key_available(
-                        self._auth_env_options(name, env_var)
-                    ),
+                    api_key_available=lacks is None
+                    and self._has_keys(name, env_var, configured_servers),
                     env_var=env_var,
                     env_instructions=env_instructions,
                     is_running=name in running_servers,
                     source="manifest",
-                    provisionable=True,
-                    provision_tool="gateway.provision",
+                    provisionable=startable,
+                    provision_tool="gateway.provision" if startable else None,
                     request_capability_tool="gateway.request_capability",
-                    auth_tool="gateway.auth_connect",
+                    auth_tool="gateway.auth_connect"
+                    if startable and lacks is None
+                    else None,
+                    needs_user_approval=off is not None,
+                    approve_command=off and off.approve_command,
                     **manifest_candidate_fields(server),
                 )
             except Exception as exc:
@@ -2225,10 +2784,19 @@ class GatewayTools:
         # (no cached tools) so agents can provision them directly (#78).
         manifest_candidates: list[CapabilityCandidate] = []
         if parsed.include_offline and parsed.query and not scoped_advisor:
+            configured_servers = self._load_configured_servers()
+            # Also one that is off, whose cached tools are listed: its candidate
+            # says who can turn it on.
+            represented_servers = {
+                name
+                for name in represented_servers
+                if self._client_manager.is_server_online(name)
+                or self._server_off(name, configured_servers) is None
+            }
             manifest_candidates = self._manifest_candidates_for_query(
                 parsed.query,
                 manifest=self._read_manifest(),
-                configured_servers=self._load_configured_servers(),
+                configured_servers=configured_servers,
                 exclude_servers=represented_servers,
                 limit=min(5, parsed.limit),
             )
@@ -2316,7 +2884,9 @@ class GatewayTools:
             # Tool not in registry - check if from lazy server
             if "::" in parsed.tool_id:
                 server_name = parsed.tool_id.split("::")[0]
-                if self._client_manager.is_lazy_server(server_name):
+                if self._client_manager.is_lazy_server(
+                    server_name
+                ) or self._holds_name_only(server_name):
                     # Connect server to get tool info
                     try:
                         connected = await self._ensure_server_for_tool(parsed.tool_id)
@@ -2330,7 +2900,7 @@ class GatewayTools:
                 cached_description = True
                 tool_info = self._get_cached_tool(parsed.tool_id)
             if not tool_info and refusal is not None:
-                raise GatewayException(
+                refused_start = GatewayException(
                     refusal_code,
                     message=refusal.message,
                     details={
@@ -2338,8 +2908,13 @@ class GatewayTools:
                         "auth_state": refusal.auth_state,
                         "missing_env_vars": refusal.missing_env_vars,
                     },
-                    suggestion=refusal.next_step,
+                    suggestion=_TURN_ON
+                    if refusal.approve_command
+                    else refusal.next_step,
                 )
+                if refusal.approve_command:
+                    refused_start.retryable = False
+                raise refused_start
             if not tool_info:
                 raise GatewayException(
                     ErrorCode.E301_TOOL_NOT_FOUND,
@@ -2560,7 +3135,6 @@ class GatewayTools:
                 raw_size_estimate=0,
                 errors=[error.model_dump_json()],
                 auth_state="policy_denied",
-                feedback_hint=self._feedback_hint(),
             )
 
         # Check if tool exists in registry
@@ -2571,7 +3145,9 @@ class GatewayTools:
             # that hasn't connected yet (no tools indexed)
             if "::" in parsed.tool_id:
                 server_name = parsed.tool_id.split("::")[0]
-                if self._client_manager.is_lazy_server(server_name):
+                if self._client_manager.is_lazy_server(
+                    server_name
+                ) or self._holds_name_only(server_name):
                     # Try to connect the lazy server first
                     try:
                         connected = await self._ensure_server_for_tool(parsed.tool_id)
@@ -2581,11 +3157,16 @@ class GatewayTools:
                             refused.code,
                             message=refusal.message,
                             # That code's own advice is to look for the tool.
-                            suggestion=refusal.next_step
+                            # An off server's needs no other text than its own.
+                            suggestion=_TURN_ON
+                            if refusal.approve_command
+                            else refusal.next_step
                             if refused.code == ErrorCode.E301_TOOL_NOT_FOUND
                             else None,
                             tool_id=parsed.tool_id,
                         )
+                        if refusal.approve_command:
+                            error.retryable = False
                         self._audit(
                             method="gateway.invoke",
                             action="invoke",
@@ -2608,12 +3189,13 @@ class GatewayTools:
                             truncated=False,
                             raw_size_estimate=0,
                             errors=[error.model_dump_json()],
+                            refusal_reason=refusal.refusal_reason,
+                            approve_command=refusal.approve_command,
                             missing_env_vars=refusal.missing_env_vars,
                             auth_state=refusal.auth_state,
                             auth_methods=refusal.auth_methods,
                             auth_metadata=refusal.auth_metadata,
                             next_step=refusal.next_step,
-                            feedback_hint=self._feedback_hint(),
                         )
                     except MissingRemoteHeaderAuthError as e:
                         env_names = ", ".join(e.missing_env_vars)
@@ -2649,7 +3231,6 @@ class GatewayTools:
                             next_step=(
                                 f"gateway.auth_connect(server_name='{server_name}')"
                             ),
-                            feedback_hint=self._feedback_hint(),
                         )
                     if connected:
                         # Re-check for tool after connection
@@ -2669,13 +3250,18 @@ class GatewayTools:
                     error=error.message,
                     trace_context=trace_context,
                 )
+                # An unknown name is the caller's to correct; a server that
+                # failed is why its tools are not there.
+                wanted = parsed.tool_id.split("::")[0]
+                failed = self._status_value(wanted) == ServerStatusEnum.ERROR.value
+                technical = failed and not self._start_needs_login(wanted)
                 return InvokeOutput(
                     tool_id=parsed.tool_id,
                     ok=False,
                     truncated=False,
                     raw_size_estimate=0,
                     errors=[error.model_dump_json()],
-                    feedback_hint=self._feedback_hint(),
+                    feedback_hint=self._feedback_hint() if technical else None,
                 )
 
         # Pre-dispatch: validate required arguments
@@ -2704,7 +3290,6 @@ class GatewayTools:
                 truncated=False,
                 raw_size_estimate=0,
                 errors=[error.model_dump_json()],
-                feedback_hint=self._feedback_hint(),
             )
 
         # Call the tool
@@ -2754,6 +3339,7 @@ class GatewayTools:
             # (`usable_task_response`), and it is sized in that form.
             result = reply.result
             task_info = reply.task
+            failed = _tool_failed(result)
 
             # Process output (truncate, redact)
             max_bytes = None
@@ -2761,46 +3347,58 @@ class GatewayTools:
                 max_bytes = parsed.options.max_output_chars * 4  # Rough bytes estimate
 
             # Redacted by default when this call produced a task record: a task
-            # was requested and the reply carries one. That is main's rule; the
-            # record is now this reply's, stored or not (rev 6).
-            redact = (
-                parsed.options.redact_secrets
-                if parsed.options
-                else task_info is not None
-            )
+            # was requested and the reply carries one. The record is this
+            # reply's, stored or not (rev 6).
+            redact = _redacts_patterns(parsed.options, task=task_info is not None)
 
-            processed = self._policy_manager.process_output(
-                result, redact=redact, max_bytes=max_bytes
+            processed = self._process_tool_result(
+                tool_info.server_name, result, redact=redact, max_bytes=max_bytes
             )
             public_task = (
-                self._sanitize_task_for_output(task_info)
+                self._sanitize_task_for_output(task_info, tool_info.server_name)
                 if task_info is not None
                 else None
             )
 
             elapsed_ms = round((time.monotonic() - _call_start) * 1000)
             logger.info(
-                f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=True elapsed_ms={elapsed_ms}"
+                f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok={not failed} elapsed_ms={elapsed_ms}"
+                + (" reason=tool_error" if failed else "")
             )
             self._audit(
                 method="gateway.invoke",
                 action="invoke",
-                outcome="success",
+                outcome="failure" if failed else "success",
                 started_at=audit_started_at,
                 server_name=tool_info.server_name,
                 tool_id=parsed.tool_id,
                 task_id=task_info.task_id if task_info else None,
                 protocol_version=self._protocol_version(tool_info.server_name),
+                error=TOOL_FAILED if failed else None,
                 trace_context=trace_context,
             )
+            errors = None
+            if failed:
+                error = make_error(
+                    ErrorCode.E302_TOOL_EXECUTION_FAILED,
+                    message=TOOL_FAILED,
+                    suggestion="Read the tool's answer in result.",
+                    tool_id=parsed.tool_id,
+                )
+                errors = [error.model_dump_json()]
             return InvokeOutput(
                 tool_id=parsed.tool_id,
-                ok=True,
-                result=None if task_info is not None else processed["result"],
+                ok=not failed,
+                result=(
+                    None
+                    if task_info is not None and not failed
+                    else processed["result"]
+                ),
                 task=public_task,
                 truncated=processed["truncated"],
                 summary=processed["summary"],
                 raw_size_estimate=processed["raw_size"],
+                errors=errors,
                 feedback_hint=None,
             )
 
@@ -2936,7 +3534,7 @@ class GatewayTools:
                 next_step="Resolve remote authorization out of band, then retry gateway.invoke."
                 if auth_challenge
                 else None,
-                feedback_hint=self._feedback_hint(),
+                feedback_hint=None if auth_challenge else self._feedback_hint(),
             )
 
         except Exception as e:
@@ -2969,7 +3567,6 @@ class GatewayTools:
                     auth_state="elicitation_required",
                     url_elicitations=url_elicitations,
                     next_step=url_elicitations[0].next_step,
-                    feedback_hint=self._feedback_hint(),
                 )
             auth_challenge = self._auth_challenge_from_message(exception_text(e))
             auth_state = "none"
@@ -2990,6 +3587,9 @@ class GatewayTools:
             elapsed_ms = round((time.monotonic() - _call_start) * 1000)
             logger.info(
                 f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=False elapsed_ms={elapsed_ms} reason=exception"
+            )
+            needs_login = auth_challenge is not None or (
+                isinstance(e, DownstreamError) and e.status_code is not None
             )
             suggestion = None
             if isinstance(e, StdioLineLimitExceeded):
@@ -3026,8 +3626,42 @@ class GatewayTools:
                 next_step="Resolve remote authorization out of band, then retry gateway.invoke."
                 if auth_challenge
                 else None,
-                feedback_hint=self._feedback_hint(),
+                feedback_hint=None if needs_login else self._feedback_hint(),
             )
+
+    def _manifest_refusal(self, server: ServerConfig) -> str | None:
+        """`manifest_refusal` under this gateway's policy. A server that an agent
+        registered is judged as one, and never as a catalog server that is off."""
+        if server is not self._discovered_server_configs.get(server.name):
+            return manifest_refusal(server, self._policy_manager)
+        decision = evaluate_provision(
+            server,
+            self._discovered_server_identities.get(server.name),
+            source="discovered",
+            policy=self._policy_manager,
+        )
+        return None if decision.allowed else str(decision.remedy)
+
+    def _found_servers(
+        self,
+        manifest: Mapping[str, ServerConfig],
+        configs: list[ResolvedServerConfig],
+    ) -> dict[str, ServerConfig]:
+        """The servers that agents registered, without a name that the manifest or
+        the user's own ``configs`` define too: that is theirs."""
+        taken = {*manifest, *(config.name for config in configs)}
+        registered = self._discovered_server_configs.items()
+        return {name: entry for name, entry in registered if name not in taken}
+
+    def _starting_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The config of each server start in flight, by server name."""
+        starting = getattr(self._client_manager, "get_starting_configs", None)
+        return starting() if callable(starting) else {}
+
+    def _running_names(self) -> set[str]:
+        """The servers that run, or will without being asked for again."""
+        connected = self._client_manager.get_connected_configs()
+        return {*connected, *self._starting_configs()}
 
     async def refresh(self, input_data: dict[str, Any]) -> RefreshOutput:
         """gateway.refresh - Reload backend configs and reconnect."""
@@ -3102,17 +3736,41 @@ class GatewayTools:
                 project_root=self._project_root,
                 custom_config_path=self._custom_config_path,
             )
-            resolution = resolve_startup_configs(
-                configs,
-                manifest_servers=manifest_servers,
-                enabled_auto_start=enabled_auto_start,
-                disabled_auto_start=disabled_auto_start,
-                provisioned_server_names=set(provisioned),
-                is_server_allowed=self._policy_manager.is_server_allowed,
-                is_auth_available=self._credential_present,
-                legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
-                project_root=self._project_root,
-            )
+
+            def resolve(running: set[str]) -> StartupResolution:
+                # Of the servers that agents registered, only those that were
+                # started: a registration alone makes none startable, also not
+                # when the user's own server of that name was.
+                started = self._found_servers(manifest_servers, configs)
+                if started:
+                    held = {
+                        **self._client_manager.lazy_configs(),
+                        **self._starting_configs(),
+                        **self._client_manager.get_connected_configs(),
+                    }
+                    started = {
+                        name: entry
+                        for name, entry in started.items()
+                        if name in held and held[name].found
+                    }
+                return resolve_startup_configs(
+                    configs,
+                    manifest_servers={**manifest_servers, **started},
+                    enabled_auto_start=enabled_auto_start,
+                    disabled_auto_start=disabled_auto_start,
+                    provisioned_server_names=set(provisioned),
+                    is_server_allowed=self._policy_manager.is_server_allowed,
+                    is_auth_available=self._credential_present,
+                    legacy_manifest_auto_start=(
+                        is_legacy_manifest_auto_start_enabled()
+                    ),
+                    project_root=self._project_root,
+                    package_refusal=self._manifest_refusal,
+                    running=running,
+                )
+
+            judged_running = self._running_names()
+            resolution = resolve(judged_running)
 
             counts = summarize_startup_resolution(resolution)
             logger.info(
@@ -3124,8 +3782,7 @@ class GatewayTools:
                 f"credential_unavailable={counts['credential_unavailable']}, "
                 f"unknown_auto_start={counts['unknown_auto_start']}"
             )
-            for skipped in resolution.skipped:
-                logger.info(startup_skip_message("refresh", skipped))
+            log_startup_skips(logger, "refresh", resolution.skipped)
 
             pending_requests = self._client_manager.get_pending_requests()
             pending_seen = len(pending_requests)
@@ -3214,6 +3871,10 @@ class GatewayTools:
                 modern_current, modern_generation
             )
 
+            # A server whose start began since then is judged as well.
+            if self._running_names() - judged_running:
+                resolution = resolve(judged_running | self._running_names())
+
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
             )
@@ -3236,9 +3897,17 @@ class GatewayTools:
             current_configs = self._client_manager.get_connected_configs()
             header_env_lookup = build_remote_header_env_lookup(self._project_root)
             eager_by_name = {config.name: config for config in resolution.eager_configs}
+            # A server that the user has not allowed, or no longer allows, is
+            # registered for a first use but does not keep running.
+            off = {
+                skip.name
+                for skip in resolution.skipped
+                if skip.reason == StartupSkipReason.NOT_ALLOWED
+            }
             keep_by_name = {
                 config.name: config
                 for config in resolution.eager_configs + resolution.lazy_configs
+                if config.name not in off
             }
             if modern_current is not None:
                 # The opted-in entry never stays on, or returns to, the legacy
@@ -3270,10 +3939,16 @@ class GatewayTools:
             # failure (an unreadable user store) is left running: nothing new
             # is spawned with an old value, and tearing it down would turn a
             # store problem into an outage (Consiliency/pmcp#487 plan 3.5).
+            # Not so the hosted server whose name an entry now holds that has no
+            # command or cannot be used: it runs with a key or an account the
+            # entry did not name. A file that cannot be read says nothing yet.
             typed_unavailable = {
                 skip.name
                 for skip in resolution.skipped
                 if skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE
+                and skip.name not in off
+                and skip.credential_reason
+                not in HELD_NAME_REASONS - {CONFIG_UNREADABLE}
             }
             to_disconnect = [
                 name
@@ -3286,10 +3961,9 @@ class GatewayTools:
             ]
             # A server that is starting may have no client yet. Left alone, its
             # start would bring up what was removed, or the old config.
-            starting = getattr(self._client_manager, "get_starting_configs", None)
             to_disconnect += [
                 name
-                for name, config in (starting() if callable(starting) else {}).items()
+                for name, config in self._starting_configs().items()
                 if name not in current_configs
                 and name not in typed_unavailable
                 and not (
@@ -3362,6 +4036,7 @@ class GatewayTools:
                     config for config in to_connect if config.name not in prepare_failed
                 ]
 
+            await self._stop_installs_of_off_servers()
             disconnect_errors: list[str] = list(prepare_errors)
             reconnected = {config.name for config in to_connect}
             superseded: set[str] = set()
@@ -3409,7 +4084,12 @@ class GatewayTools:
             # The connection attempt clears superseded lazy hint authority;
             # discovery uses the published definition even if preparation
             # fails before a new connection can be attempted.
-            self._client_manager.prune_lazy_configs(set(keep_by_name))
+            # Of those that are off, only what was registered just now: an older
+            # registration may be of an entry that is gone.
+            registered = {config.name for config in resolution.lazy_configs}
+            self._client_manager.prune_lazy_configs(
+                set(keep_by_name) | (off & registered)
+            )
 
             errors: list[str] = modern_errors + disconnect_errors
             to_connect = [
@@ -3608,7 +4288,7 @@ class GatewayTools:
             "Make ~/.config/pmcp/pmcp.env a readable regular file, then "
             "gateway.refresh or gateway.connect_server."
             if reason == "store_unreadable"
-            else None
+            else next_step_for(reason)
         )
 
     async def health(self) -> HealthOutput:
@@ -3648,9 +4328,7 @@ class GatewayTools:
                         == StartupSkipReason.MISSING_AUTH.value
                     ):
                         info.auth_methods = self._auth_methods_for_server(status.name)
-                        info.next_step = (
-                            f"gateway.auth_connect(server_name='{status.name}')"
-                        )
+                        info.next_step = self._missing_auth_step(status.name)
             observed, observed_step = info.auth_state, info.next_step
             if status.last_error:
                 auth_challenge = self._auth_challenge_from_message(status.last_error)
@@ -3700,9 +4378,7 @@ class GatewayTools:
                         == StartupSkipReason.MISSING_AUTH.value
                     ):
                         info.auth_methods = self._auth_methods_for_server(prov_name)
-                        info.next_step = (
-                            f"gateway.auth_connect(server_name='{prov_name}')"
-                        )
+                        info.next_step = self._missing_auth_step(prov_name)
             servers.append(info)
             known_names.add(prov_name)
 
@@ -3746,13 +4422,45 @@ class GatewayTools:
                         else "none",
                     ),
                     next_step=(
-                        f"gateway.auth_connect(server_name='{name}')"
+                        self._missing_auth_step(name)
                         if observation.startup_skip_reason
                         == StartupSkipReason.MISSING_AUTH.value
                         else None
                     ),
                 )
             )
+
+        offs = self._off_in_use()
+        for info in servers:
+            observation = self._startup_observations.get(info.name)
+            if info.name in offs:
+                info.startup_skip_reason = StartupSkipReason.NOT_ALLOWED.value
+                info.next_step = offs[info.name]
+                if info.status == ServerStatusEnum.ERROR.value:
+                    # A refused reconnect: a tool call does not start it again.
+                    info.next_step += (
+                        f" Then gateway.connect_server(server_name='{info.name}')"
+                        " starts it."
+                    )
+            elif info.startup_skip_reason == StartupSkipReason.NOT_ALLOWED.value:
+                reason = observation and observation.credential_reason
+                if (
+                    observation is not None
+                    and reason
+                    and not self._client_manager.is_server_online(info.name)
+                ):
+                    # Allowed since, but its key could not be read.
+                    unavailable = StartupSkipReason.CREDENTIAL_UNAVAILABLE.value
+                    info.startup_skip_reason = unavailable
+                    self._apply_credential_observation(
+                        info,
+                        replace(observation, startup_skip_reason=unavailable),
+                    )
+                else:
+                    # Allowed since: the first use starts it.
+                    info.startup_policy, info.startup_skip_reason = "lazy", None
+            elif observation is not None and observation.remedy is not None:
+                info.next_step = info.next_step or observation.remedy
 
         diagnostics = self._transport_diagnostics.model_copy()
         diagnostics.audit_buffer_size = self._audit_events.maxlen or len(
@@ -3779,8 +4487,10 @@ class GatewayTools:
             audit_events=list(self._audit_events) or None,
         )
 
-    def _config_source_paths_by_server(self) -> dict[str, tuple[str, str]]:
-        paths: dict[str, tuple[str, str]] = {}
+    def _config_source_paths_by_server(self) -> dict[tuple[str, str], str]:
+        """The file of each configured server, by name and config source."""
+        paths: dict[tuple[str, str], str] = {}
+        unusable: dict[tuple[str, str], str] = {}
         for source in load_config_sources(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
@@ -3788,7 +4498,10 @@ class GatewayTools:
             if not source.config:
                 continue
             for name in source.config.mcpServers:
-                paths.setdefault(name, (source.source, str(source.path)))
+                paths.setdefault((name, source.source), str(source.path))
+            for name in source.config.unusable_entries:
+                unusable.setdefault((name, source.source), str(source.path))
+        paths = {**unusable, **paths}
         return paths
 
     async def config_status(self) -> ConfigStatusOutput:
@@ -3805,9 +4518,27 @@ class GatewayTools:
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
+        # Whether a server is off is judged now: the user's answer counts at once.
+        remedies: dict[str, str] = {
+            name: observation.remedy
+            for name, observation in self._startup_observations.items()
+            if observation.remedy is not None
+            and not isinstance(observation.remedy, ServerOff)
+        }
+        remedies.update(self._off_in_use())
+        judged = {*self._startup_observations, *self._running_names()}
+
+        def package_refusal(server: ServerConfig) -> str | None:
+            # What `health` reports: the last start or refresh decided it, and
+            # the next one decides again. Only a server neither of them saw is
+            # judged now.
+            if server.name in judged:
+                return remedies.get(server.name)
+            return self._manifest_refusal(server)
+
         resolution = resolve_startup_configs(
             configured,
-            manifest_servers={**manifest, **discovered},
+            manifest_servers={**manifest, **self._found_servers(manifest, configured)},
             enabled_auto_start=enabled,
             disabled_auto_start=disabled,
             provisioned_server_names=provisioned,
@@ -3815,8 +4546,13 @@ class GatewayTools:
             is_auth_available=self._credential_present,
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
+            package_refusal=package_refusal,
+            running=set(remedies),
         )
         observations = build_startup_observation_snapshot(resolution)
+        # The first of a name wins, as at startup.
+        by_name = {c.name: c for c in reversed(configured)}
+        configured_sources = {name: c.source for name, c in by_name.items()}
         source_paths = self._config_source_paths_by_server()
         health_by_name = {
             server.name: server for server in (await self.health()).servers
@@ -3849,7 +4585,8 @@ class GatewayTools:
         for name in sorted(known_names):
             observation = observations.get(name)
             health = health_by_name.get(name)
-            source_name, source_path = source_paths.get(name, (None, None))
+            source_name = configured_sources.get(name)
+            source_path = source_paths.get((name, source_name or ""))
             diagnostics: list[str] = []
             auth_state = health.auth_state if health else "none"
             credential_reason = health.credential_reason if health else None
@@ -3877,6 +4614,14 @@ class GatewayTools:
                 credential_reason = None
             if skip_reason:
                 diagnostics.append(skip_reason)
+            if observation and isinstance(observation.remedy, ServerOff):
+                diagnostics.append(observation.remedy)
+            if skip_reason == StartupSkipReason.MISSING_AUTH.value and (
+                lacks := self._lacking_var(name, by_name)
+            ):
+                diagnostics.append(lacks[1])
+            if credential_reason in HELD_NAME_REASONS:
+                diagnostics.append(next_step_for(credential_reason) or "")
             refused = refused_auth_checks.get(name)
             if refused:
                 diagnostics.append(refused)
@@ -3929,11 +4674,21 @@ class GatewayTools:
     ) -> StartupPolicyPreview:
         """gateway.set_startup_policy - Preview/apply an autoStart mutation."""
         operation = StartupPolicyOperation.model_validate(input_data)
-        return set_startup_policy(
+        preview = set_startup_policy(
             operation,
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
+        # autoStart is no permission: say so for a server that is added and off.
+        added = set(preview.after_autoStart) - set(preview.before_autoStart)
+        configured = self._load_all_configured_servers() if added else {}
+        for name in sorted(added):
+            off = self._server_off(name, configured)
+            if off is not None:
+                preview.diagnostics.append(
+                    StartupPolicyDiagnostic(code=off.refusal_reason, message=off)
+                )
+        return preview
 
     @_reports_rejection
     async def connect_server(self, input_data: dict[str, Any]) -> LifecycleServerOutput:
@@ -3978,6 +4733,10 @@ class GatewayTools:
             )
 
         errors = await self._client_manager.connect_server(config)
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name, "connect", errors[0], prior_status=prior_status
+            )
         if not errors:
             refusal = await self._recheck_start(server_name, "connect")
             if refusal is not None:
@@ -4013,6 +4772,7 @@ class GatewayTools:
             action="connect",
             prior_status=prior_status,
             message=f"Server '{server_name}' connected."
+            + self._left_out_note(server_name)
             if not errors
             else f"Server '{server_name}' could not be connected.",
             errors=errors or None,
@@ -4219,7 +4979,20 @@ class GatewayTools:
                 refusal.cancelled_task_count += tasks.cancelled
                 refusal.skipped_task_count += tasks.skipped
                 return refusal
+        # Read after the last await, like the answer's new status: what is active
+        # now. A restart refused before its teardown leaves the instance, and
+        # its tasks, as they were.
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name,
+                "restart",
+                errors[0],
+                prior_status=prior_status,
+                tasks=tasks,
+                cancelled=cancelled,
+                active_tasks=active_tasks_after,
+            )
         failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(
             ok=ok,
@@ -4283,6 +5056,86 @@ class GatewayTools:
                 return False
         return False
 
+    def _has_keys(
+        self,
+        server_name: str,
+        env_var: str | None,
+        configured: Mapping[str, ResolvedServerConfig],
+    ) -> bool:
+        """Is a key there, and every further variable the server cannot do without?"""
+        if not self._check_any_api_key_available(
+            self._auth_env_options(server_name, env_var)
+        ):
+            return False
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not has_further_vars(server_name):
+            return True
+        try:
+            config = configured.get(server_name) or manifest_server_to_config(
+                server, self._project_root
+            )
+            return config.credential_unavailable is None and not missing_vars(config)
+        except CredentialUnavailableError:
+            return False
+
+    def _lacking_var(
+        self, server_name: str, configured: Mapping[str, ResolvedServerConfig]
+    ) -> tuple[str, str] | None:
+        """The further variable a server lacks although its own key is there, and
+        what the user does about it. Its key is not what to ask for then."""
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not has_further_vars(server_name):
+            return None
+        config, reason = configured.get(server_name), None
+        try:
+            config = config or manifest_server_to_config(server, self._project_root)
+            reason = config.credential_unavailable
+        except CredentialUnavailableError as exc:
+            reason = exc.reason
+        if not self._main_key_there(server, config):
+            return None
+        return lacking_var(config, reason)
+
+    def _main_key_there(
+        self, server: ServerConfig, config: ResolvedServerConfig | None
+    ) -> bool:
+        """Is the server's own key in its entry or stored, or does it have none?"""
+        env = getattr(config and config.config, "env", None) or {}
+        return (
+            server.env_var is None
+            or is_usable_config_value(env.get(server.env_var))
+            or self._check_any_api_key_available(
+                self._auth_env_options(server.name, server.env_var)
+            )
+        )
+
+    def _missing_auth_step(self, server_name: str) -> str:
+        """What to do now about a start that was skipped for ``missing_auth``. A
+        value may have been stored since then."""
+        ask = f"gateway.auth_connect(server_name='{server_name}')"
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not has_further_vars(server_name):
+            return ask
+        configured = self._load_all_configured_servers()
+        lacks = self._lacking_var(server_name, configured)
+        if lacks is not None:
+            return lacks[1]
+        try:
+            config = configured.get(server_name) or manifest_server_to_config(
+                server, self._project_root
+            )
+        except CredentialUnavailableError:
+            return ask
+        # Such a server is not asked for a main key that is there.
+        if (
+            any(server.further_vars.values())
+            and isinstance(config.config, LocalMcpServerConfig)
+            and config.credential_unavailable is None
+            and self._main_key_there(server, config)
+        ):
+            return "Nothing is missing now. Run gateway.refresh."
+        return ask
+
     def _credential_unavailable_reason(self, env_vars: list[str]) -> str | None:
         """The typed reason ``env_vars``' lookup fails with, or ``None``."""
         return credential_unavailable_reason(env_vars, root=self._project_root)
@@ -4306,16 +5159,23 @@ class GatewayTools:
                 if reason == "store_unreadable"
                 else next_step_for(reason)
             ),
-            feedback_hint=self._feedback_hint(),
         )
 
     @staticmethod
     def _credential_unavailable_message(server_name: str, reason: str) -> str:
+        if reason in HELD_NAME_REASONS:
+            return with_next_step(
+                f"Server '{server_name}' was not started: credential_unavailable "
+                f"({reason})",
+                reason,
+            )
         if reason == "store_unreadable":
             detail = (
                 "the user credential store (~/.config/pmcp/pmcp.env) exists but "
                 "cannot be read"
             )
+        elif isinstance(reason, VariableReason):
+            detail = f"pmcp cannot resolve the op:// reference in {reason.variable}"
         else:
             detail = "its credential cannot be determined"
         return (
@@ -4356,32 +5216,141 @@ class GatewayTools:
 
         Includes the server's namespaced storage key (``secret_key``) ahead of
         the runtime ``env_var`` legacy fallback so availability checks stay
-        correct after a credential is migrated to the namespaced key.
+        correct after a credential is migrated to the namespaced key. A generic
+        ``env_var`` is never one, whoever passes it: it may be another
+        service's key.
         """
         options: list[str] = []
         manifest_server = self._read_manifest().get_server(server_name)
+        if env_var in {marking.generic for marking in markings(manifest_server)}:
+            env_var = None
         for key in credential_lookup_keys(manifest_server):
             if key not in options:
                 options.append(key)
         if env_var and env_var not in options:
             options.append(env_var)
-        for key in self._other_credential_options(server_name):
-            if key not in options:
-                options.append(key)
         return options
 
+    def _has_own_key(self, server_name: str) -> bool:
+        """Does the server have a key that wins over the store: in its MCP config
+        entry, or in the operator's overlay?"""
+        server = self._read_manifest().get_server(server_name)
+        if server is None:
+            return False
+        configured = self._load_configured_servers().get(server_name)
+        if configured is not None and own_key(server, configured) is not None:
+            return True
+        marked = markings(server)
+        if not marked:
+            return False
+        if configured is None:
+            if generic_env_var(server) is None:
+                # Its other name is then a variable of its own, which the stored
+                # key replaces, as for any server.
+                generics = {marking.generic for marking in marked}
+                env = {k: v for k, v in server.extra_env.items() if k in generics}
+                server = replace(server, extra_env=env)
+            return operator_key(server) is not None
+        run = configured.config
+        lookup = configured.credential_lookup
+        # Of the names the catalog's program reads, those no lookup fills.
+        own = [
+            marking.generic
+            for marking in marked
+            if lookup is None
+            or (
+                marking.generic in configured.withheld_env
+                and marking.generic not in lookup.fills
+            )
+        ]
+        return isinstance(run, LocalMcpServerConfig) and any(
+            is_usable_config_value((run.env or {}).get(name)) for name in own
+        )
+
     @staticmethod
-    def _other_credential_options(server_name: str) -> list[str]:
-        """Keys that do as well as the server's own, which pmcp does not inject."""
-        # Browser Use supports either OpenAI or Anthropic provider credentials.
-        if server_name == "browser-use":
-            return ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
-        return []
+    def _package_key_gap(
+        server_config: ServerConfig,
+    ) -> tuple[list[str], str | None] | None:
+        """The keys that a server which an agent registered still needs, and why
+        they cannot be read; ``None`` for any other server. Only what is stored for
+        its npm package counts."""
+        asked = found_server_keys(server_config)
+        if asked is None:
+            return None
+        try:
+            stored = package_key_values(server_config.package or "", asked)
+        except CredentialUnavailableError as exc:
+            return [], exc.reason
+        return [name for name in asked if name not in stored], None
+
+    @staticmethod
+    def _package_keys_missing_message(
+        server_name: str, package: str, missing: list[str]
+    ) -> str:
+        commands = "; ".join(
+            f"`{store_key_command(package, name)}`" for name in missing
+        )
+        return (
+            f"Server {operator_safe(server_name)} requires authentication. It needs "
+            f"keys that are stored for its npm package {operator_safe(package)}: "
+            f"{', '.join(missing)}. A key that is stored for another server or "
+            "exported does not count. Ask the user to run this in their own "
+            f"terminal, it asks for the value: {commands}. Then try again."
+        )
+
+    @staticmethod
+    def _package_key_next_step(server_name: str, missing: list[str]) -> str:
+        return (
+            f"gateway.auth_connect(server_name='{server_name}', "
+            f"env_var='{missing[0]}') if the user gives you the key. If the server "
+            "works without one of its keys, register it again with "
+            "gateway.register_discovered_server and only the env_vars it needs."
+        )
+
+    def _package_keys_missing_lifecycle_output(
+        self,
+        server_name: str,
+        package: str,
+        missing: list[str],
+        *,
+        action: Literal["connect", "disconnect", "restart"],
+        prior_status: str,
+    ) -> LifecycleServerOutput:
+        message = self._package_keys_missing_message(server_name, package, missing)
+        return self._lifecycle_output(
+            ok=False,
+            server=server_name,
+            action=action,
+            prior_status=prior_status,
+            message=message,
+            errors=[message],
+            missing_env_vars=missing,
+            auth_state="missing_auth",
+            auth_event="missing_credential",
+            auth_methods=["api_key"],
+            next_step=self._package_key_next_step(server_name, missing),
+        )
+
+    def _hidden_key_hint(self, server_name: str) -> str:
+        """Said where a server has no key, and a value in pmcp's own environment,
+        which is none, hides one that is set below it."""
+        server = self._read_manifest().get_server(server_name)
+        for key in credential_lookup_keys(server):
+            # Only a remote server's header is ever answered from a tenant's store.
+            tenants = None if getattr(server, "url", None) else TenantStoreNames()
+            first, *hidden = credential_layers(
+                key, root=self._project_root, tenants=tenants
+            ) or [""]
+            if hidden and first.startswith("environment"):
+                return (
+                    f". {key} is set in pmcp's own environment (or ~/.env) to a "
+                    "value that is no key, which hides the stored one: remove it "
+                    "there and restart pmcp"
+                )
+        return ""
 
     def _auth_methods_for_server(self, server_name: str) -> list[str]:
         """Return supported auth methods for UX hints."""
-        if server_name == "browser-use":
-            return ["api_key", "subscription_token"]
         return ["api_key"]
 
     def _configured_duplicate_missing_credential(
@@ -4405,29 +5374,13 @@ class GatewayTools:
         if not manifest_server or not manifest_server.env_var:
             return None
 
-        if isinstance(configured.config, RemoteMcpServerConfig):
-            # extra_env is carried to a spawned local subprocess's env; a
-            # remote connection has no such subprocess, so a relaxer can
-            # never actually reach it no matter what the manifest declares
-            # (board review finding 1, remote-configured-duplicate variant:
-            # loader.py's "never relax a remote server" clause checks the
-            # MANIFEST server's url, which can be None while the CONFIGURED
-            # duplicate is itself remote — that combination must still fail
-            # closed). Judge only the declared requirement, ignoring any
-            # relaxer.
-            required = bool(manifest_server.requires_api_key)
-        else:
-            child_env = (
-                configured.config.env
-                if isinstance(configured.config, LocalMcpServerConfig)
-                else None
-            )
-            required = requires_credential(manifest_server, child_env=child_env)
-
-        if not required:
+        # The rule startup uses: a remote entry never relaxes, and needs the
+        # key only when it is the manifest's server, not one of the same name.
+        if not configured_requires_credential(manifest_server, configured):
             return None
 
         auth_env_options = self._auth_env_options(server_name, manifest_server.env_var)
+        child_names = [*auth_env_options, *child_credential_names(manifest_server)]
 
         # The store lookups only check process env and the PMCP secret stores
         # BY VARIABLE NAME — they cannot see a concrete credential the user
@@ -4440,8 +5393,8 @@ class GatewayTools:
             isinstance(configured.config, LocalMcpServerConfig)
             and configured.config.env
         ):
-            for key in auth_env_options:
-                if is_usable_credential_value(configured.config.env.get(key)):
+            for key in child_names:
+                if is_usable_config_value(configured.config.env.get(key)):
                     return None
 
         unavailable = self._credential_unavailable_reason(auth_env_options)
@@ -4457,6 +5410,13 @@ class GatewayTools:
     #: Rebound, never mutated.
     _header_names: frozenset[str] = frozenset()
     _header_names_failed: frozenset[str] = frozenset()
+    #: The catalog's own entries with headers, the configured entries, and the
+    #: auto-start lists of this generation, all by name: which catalog entries
+    #: are in use (:meth:`_unused_catalog_remotes`). Rebound, never mutated.
+    _catalog_remotes: Mapping[str, ServerConfig] = MappingProxyType({})
+    _noted_configs: Mapping[str, ResolvedServerConfig] = MappingProxyType({})
+    _auto_started: frozenset[str] = frozenset()
+    _auto_start_disabled: frozenset[str] = frozenset()
 
     def begin_config_generation(self) -> None:
         """A startup or ``gateway.refresh`` load begins: what its remote
@@ -4465,7 +5425,19 @@ class GatewayTools:
         A config source that cannot be read in full makes the answer unknown
         until the next generation.
         """
+        begin_config_report_cycle()
         self._header_names = frozenset()
+        self._catalog_remotes, self._noted_configs = {}, {}
+        disabled = load_disabled_auto_start(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
+        )
+        enabled = load_enabled_auto_start(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
+        )
+        self._auto_started = frozenset(enabled - disabled)
+        self._auto_start_disabled = frozenset(disabled)
         failed, self._header_names_failed = self._header_names_failed, frozenset()
         if not config_sources_usable(
             project_root=self._project_root,
@@ -4505,11 +5477,31 @@ class GatewayTools:
 
     def note_configs(self, configs: Iterable[ResolvedServerConfig]) -> None:
         """Every configured entry a load found, also one its policy skips."""
-        self._note_headers("config", lambda: [config.config for config in configs])
+        configs = list(configs)
+        if self._note_headers("config", lambda: [config.config for config in configs]):
+            # The first of a name wins, as at startup.
+            found = {config.name: config for config in reversed(configs)}
+            self._noted_configs = {**self._noted_configs, **found}
 
     def note_manifest(self, manifest: Manifest) -> None:
-        """Every manifest entry a load found: any of them can be published."""
-        noted = self._note_headers("manifest", lambda: manifest.servers.values())
+        """Every manifest entry a load found: any of them can be published.
+
+        The catalog's own are kept apart. They count only while they are in
+        use, which :meth:`remote_header_names` decides."""
+
+        def others() -> list[ServerConfig]:
+            shipped = {
+                name: server
+                for name, server in manifest.servers.items()
+                if server.entry_origin == "shipped_manifest"
+            }
+            self._catalog_remotes = {
+                **self._catalog_remotes,
+                **{name: s for name, s in shipped.items() if s.headers},
+            }
+            return [s for n, s in manifest.servers.items() if n not in shipped]
+
+        noted = self._note_headers("manifest", others)
         if not noted or getattr(manifest, "incomplete", False) is True:
             self.note_load_failed("manifest")
         else:
@@ -4551,16 +5543,29 @@ class GatewayTools:
         the manager's live configs (running, lazy, published) and the
         registered servers. A server removed from its config stays listed
         while the manager holds its config: until the gateway restarts.
+
+        A catalog entry nobody uses is not counted, though the manager holds it
+        for a first use: a start with a reference in its header is refused.
         """
         if self._header_names_failed:
             return None
         names = set(self._header_names)
+        running = {
+            **self._client_manager.get_connected_configs(),
+            **self._client_manager.get_starting_configs(),
+        }
+        unused = self._unused_catalog_remotes(running)
+        for name, server in self._catalog_remotes.items():
+            if name not in unused:
+                names.update(collect_remote_header_env_vars(server.headers))
         for live in (
             self._client_manager.published_configs(),
             self._client_manager.lazy_configs(),
-            self._client_manager.get_connected_configs(),
+            running,
         ):
-            for config in live.values():
+            for name, config in live.items():
+                if name in unused and config.source == "manifest":
+                    continue
                 names.update(
                     collect_remote_header_env_vars(
                         getattr(config.config, "headers", None)
@@ -4569,6 +5574,22 @@ class GatewayTools:
         for server in self._discovered_server_configs.values():
             names.update(collect_remote_header_env_vars(server.headers))
         return sorted(names)
+
+    def _unused_catalog_remotes(self, running: Collection[str]) -> set[str]:
+        """The catalog's remote entries that neither run nor are in use."""
+        legacy = is_legacy_manifest_auto_start_enabled()
+        return {
+            name
+            for name, server in self._catalog_remotes.items()
+            if name not in running
+            and not manifest_headers_in_use(
+                server,
+                self._noted_configs.get(name),
+                auto_started=self._auto_started,
+                provisioned=self._provisioned_registry,
+                legacy_auto_start=legacy and name not in self._auto_start_disabled,
+            )
+        }
 
     def _auth_connect_reference_refusal(
         self, scope: str, key: str, value: str
@@ -4628,8 +5649,11 @@ class GatewayTools:
         """Normalize user query tokens for matching/discovery."""
         return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
-    async def _load_registry_candidates(self) -> RegistryCache:
-        """Load the registry cache, falling back to a bounded live fetch."""
+    async def _load_registry_candidates(self, *search: str) -> RegistryCache:
+        """Load the registry cache, falling back to a bounded live fetch.
+
+        Only `search`, the words of a gateway.search_registry call, is sent.
+        """
         cached = load_registry_cache()
         if cached is not None and cached.servers:
             return cached
@@ -4637,31 +5661,124 @@ class GatewayTools:
         # the `allowPrivateRegistry` config field. Resolve the config half here,
         # where the config paths are known, rather than reaching for global
         # state inside registry.py.
-        endpoint = effective_registry_endpoint(
-            config_value=registry_allow_private_from_config(
-                project_root=self._project_root,
-                custom_config_path=self._custom_config_path,
-            )
+        private = registry_allow_private_from_config(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
         )
+        endpoint = effective_registry_endpoint(config_value=private)
+        if private_registry_unusable(endpoint, private):
+            return RegistryCache(
+                "registry-cache.v1", "", "", diagnostics=[REGISTRY_PRIVATE_UNUSABLE]
+            )
         # Draft-schema tolerance applies only when actually using a private
         # endpoint, so enabling the flag never changes public-registry results.
-        fetched = await fetch_registry_servers(
+        return await fetch_registry_servers(
             endpoint,
             allow_draft_schema=endpoint != DEFAULT_REGISTRY_ENDPOINT,
+            search=search,
         )
-        if fetched.servers:
-            return fetched
-        return cached or fetched
+
+    async def _read_registry(self, *search: str) -> RegistryCache:
+        """The registry's answer, noting which packages each server lists."""
+        cache = await self._load_registry_candidates(*search)
+        listed: dict[str, list[RegistryPackage]] = {}
+        for entry in cache.servers:
+            listed.setdefault(entry.name, []).extend(entry.packages)
+        self._registry_listed.update(listed)
+        return cache
+
+    async def _registry_type_refusal(
+        self, package: str, stated: str | None
+    ) -> tuple[str | None, str]:
+        """Why a package is not to be looked up on npm, or ``None``, and what
+        the answer to a registration is to say about its listing.
+
+        What an earlier search showed counts too, for the registry may not
+        answer now. A name it does not list is taken as an npm one, as
+        `package` is documented to be: pmcp reads only the first pages of the
+        registry, and npm packages need not be in it.
+        """
+        stated = None if stated is None else stated.strip().lower()
+        if stated not in (None, "npm"):
+            return "registry_type is not npm, and " + _ONLY_NPM, ""
+        read = False
+        try:
+            # The whole list, never a search: the name is not sent.
+            read = bool((await self._read_registry()).servers)
+        except Exception as exc:  # the packages listed earlier still count
+            logger.warning("MCP Registry lookup failed: %s", exception_text(exc))
+        found = [
+            kinds
+            for packages in self._registry_listed.values()
+            if (
+                kinds := {
+                    _OTHER_CASE
+                    if (kind := package_registry(listed)) == "npm"
+                    and listed.identifier != package
+                    else kind
+                    for listed in packages
+                    if lists_package(listed, package)
+                }
+            )
+        ]
+        others = [kinds for kinds in found if "npm" not in kinds]
+        if not others:
+            return None, "" if found else _UNLISTED_NOTE if read else _UNREAD_NOTE
+        name = operator_safe(package)
+        kind = min(others[0], key=str)
+        if kind == _OTHER_CASE:
+            what = _OTHER_CASE_WORDS
+            why = (
+                "npm can have another package under each. Nothing was registered. "
+                "Repeat the call with the name as the MCP Registry writes it."
+            )
+        else:
+            what = (
+                "without saying which package registry it is in"
+                if kind is None
+                else _REGISTRY_LABELS.get(kind, "in a package registry other than npm")
+            )
+            why = _ONLY_NPM
+        if len(others) == len(found):
+            return f"the MCP Registry lists {name} {what}, and {why}", ""
+        if stated == "npm":
+            return None, (
+                f"The MCP Registry also lists this name {what}, for another "
+                "server; pmcp took the npm package. "
+            )
+        return (
+            f"the MCP Registry lists {name} for more than one server, once as an "
+            f"npm package and once {what}. If you chose the npm one, repeat the "
+            "call with registry_type='npm'. Nothing was registered."
+        ), ""
 
     async def _registry_matches(
         self, query: str, *, limit: int = 8
     ) -> list[RegistryServerEntry]:
-        normalized = self._normalize_token(query)
+        if not self._normalize_token(query):
+            return []
+        servers = (await self._read_registry()).servers
+        return self._rank_registry(query, servers)[:limit]
+
+    def _rank_registry(
+        self,
+        query: str,
+        servers: list[RegistryServerEntry],
+        words: tuple[str, ...] = (),
+    ) -> list[RegistryServerEntry]:
+        """The servers that match, best first. `words` were searched for in
+        names, so they count as part of a longer word too, and once more in
+        the server's own part of its name; the rest of the query counts for
+        nothing then. Of two equal servers, the one with the word that fewer
+        servers have comes first."""
+        normalized = self._normalize_token(" ".join(words) or query)
         if not normalized:
             return []
         query_words = set(normalized.split())
-        scored: list[tuple[int, str, RegistryServerEntry]] = []
-        for entry in (await self._load_registry_candidates()).servers:
+        parts = [self._normalize_token(word) for word in words]
+        having: Counter[str] = Counter()
+        scored: list[tuple[int, list[str], RegistryServerEntry]] = []
+        for entry in servers:
             package_text = " ".join(pkg.identifier for pkg in entry.packages)
             remote_text = " ".join(remote.url or "" for remote in entry.remotes)
             haystack = self._normalize_token(
@@ -4677,17 +5794,41 @@ class GatewayTools:
             )
             hay_words = set(haystack.split())
             score = len(query_words & hay_words)
+            own_name = self._normalize_token(entry.name.rpartition("/")[2])
+            present = [part for part in parts if part in haystack]
+            having.update(present)
+            score += sum(1 + (part in own_name) for part in present)
             if normalized in haystack:
                 score += 3
             if score:
-                scored.append((score, entry.name, entry))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        return [entry for _, _, entry in scored[:limit]]
+                scored.append((score, present, entry))
+        scored.sort(
+            key=lambda item: (
+                -item[0],
+                min((having[part] for part in item[1]), default=0),
+                item[2].name,
+            )
+        )
+        return [entry for _, _, entry in scored]
+
+    def _registry_package_off(
+        self, package: RegistryPackage | None
+    ) -> ServerOff | None:
+        """The refusal of the catalog server that a listed npm package belongs to,
+        if that server is off and the policy lets the user turn it on."""
+        if package is None or package_registry(package) != "npm":
+            return None
+        entry = ServerConfig("", "", [], {}, "", [], package=package.identifier)
+        found = catalog_server_off(entry, self._policy_manager)
+        if found is None or not self._policy_manager.is_server_allowed(found[0].name):
+            return None
+        refusal = self._manifest_refusal(found[0])  # its package can be denied too
+        return refusal if isinstance(refusal, ServerOff) else None
 
     def _registry_candidate_for_entry(
         self, entry: RegistryServerEntry, *, score: float = 0.7
     ) -> CapabilityCandidate | None:
-        package = entry.packages[0] if entry.packages else None
+        package = main_package(entry)
         remote = entry.remotes[0] if entry.remotes else None
         if package is None and remote is None:
             return None
@@ -4696,6 +5837,16 @@ class GatewayTools:
         env_vars = package.env_vars if package is not None else []
         remote_headers = remote.headers if remote is not None else []
         auth_vars = env_vars or remote_headers
+        catalog_entry = self._read_manifest().get_server(entry.name)
+        generic_names = {marking.generic for marking in markings(catalog_entry)}
+        if generic_names.intersection(auth_vars):
+            # The catalog's server of this name: its key has one name.
+            auth_vars = [
+                (credential_name(catalog_entry) or name)
+                if name in generic_names
+                else name
+                for name in auth_vars
+            ]
         env_var = auth_vars[0] if auth_vars else None
         # Include the server's namespaced storage key (when the registry entry
         # name matches a manifest server declaring a secret_key) so a credential
@@ -4704,13 +5855,24 @@ class GatewayTools:
         for key in self._auth_env_options(entry.name, env_var):
             if key not in availability_keys:
                 availability_keys.append(key)
+        available = self._check_any_api_key_available(availability_keys)
+        if catalog_entry is None and package_registry(package) == "npm" and package:
+            # Registered, it gets only what is stored for its package.
+            try:
+                stored = package_key_values(package.identifier, env_vars)
+            except CredentialUnavailableError:
+                stored = {}
+            available = bool(env_vars) and set(env_vars) <= set(stored)
+        off = self._registry_package_off(package)
         return CapabilityCandidate(
             name=entry.name,
             candidate_type="server",
             relevance_score=score,
+            needs_user_approval=off is not None,
+            approve_command=off and off.approve_command,
             reasoning=entry.description or "MCP Registry candidate",
             requires_api_key=bool(auth_vars),
-            api_key_available=self._check_any_api_key_available(availability_keys),
+            api_key_available=available,
             env_var=env_var,
             is_running=False,
             source="registry",
@@ -4730,6 +5892,7 @@ class GatewayTools:
             ),
             remote_headers=remote_headers,
             package=package.identifier if package is not None else None,
+            registry_type=package_registry(package),
             server_card_url=entry.server_card_url,
             protected_resource_metadata_url=entry.protected_resource_metadata_url,
             authorization_server_metadata_url=entry.authorization_server_metadata_url,
@@ -4812,7 +5975,10 @@ class GatewayTools:
                 auth_event=auth_event,
                 error="; ".join(errors) if errors else None,
             )
+        approve_command = getattr(message, "approve_command", None)
         return LifecycleServerOutput(
+            refusal_reason=ServerOff.refusal_reason if approve_command else None,
+            approve_command=approve_command,
             ok=ok,
             server=server,
             action=action,
@@ -5025,6 +6191,7 @@ class GatewayTools:
                         message=(
                             f"Server '{server_name}' requires authentication. "
                             f"Set one of: {env_names}"
+                            f"{self._hidden_key_hint(server_name)}"
                         ),
                         errors=[
                             f"Missing authentication environment variable for '{server_name}': {env_names}"
@@ -5038,7 +6205,10 @@ class GatewayTools:
                     ),
                     "configured",
                 )
-            return (configured, None, "configured")
+            further = self._missing_vars_output(
+                configured, action=action, prior_status=prior_status
+            )
+            return (None if further else configured, further, "configured")
 
         manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
@@ -5084,7 +6254,7 @@ class GatewayTools:
                     policy=self._policy_manager,
                 )
                 if not decision.allowed:
-                    message, refusal_auth_state = _package_refusal(
+                    message, refusal_auth_state = self._note_refusal(
                         action, server_name, decision
                     )
                     logger.warning(message)
@@ -5102,11 +6272,39 @@ class GatewayTools:
                         source,
                     )
 
-            if requires_credential(server_config) and server_config.env_var:
+            gap = self._package_key_gap(server_config)
+            if gap is not None:
+                missing, unavailable = gap
+                if action != "disconnect" and unavailable is not None:
+                    return (
+                        None,
+                        self._credential_unavailable_lifecycle_output(
+                            server_name,
+                            unavailable,
+                            action=action,
+                            prior_status=prior_status,
+                        ),
+                        source,
+                    )
+                if action != "disconnect" and missing:
+                    return (
+                        None,
+                        self._package_keys_missing_lifecycle_output(
+                            server_name,
+                            server_config.package or "",
+                            missing,
+                            action=action,
+                            prior_status=prior_status,
+                        ),
+                        source,
+                    )
+            elif requires_credential(server_config) and server_config.env_var:
                 auth_env_options = self._auth_env_options(
                     server_name, server_config.env_var
                 )
-                unavailable = self._credential_unavailable_reason(auth_env_options)
+                unavailable = url_failure(
+                    server_config.url
+                ) or self._credential_unavailable_reason(auth_env_options)
                 if unavailable is not None:
                     if action != "disconnect":
                         return (
@@ -5135,6 +6333,7 @@ class GatewayTools:
                             message=(
                                 f"Server '{server_name}' requires authentication. "
                                 f"Set one of: {env_names}"
+                                f"{self._hidden_key_hint(server_name)}"
                             ),
                             errors=[
                                 f"Missing authentication environment variable for '{server_name}': {env_names}"
@@ -5212,7 +6411,10 @@ class GatewayTools:
                     source,
                 )
 
-            return (resolved, None, source)
+            further = self._missing_vars_output(
+                resolved, action=action, prior_status=prior_status
+            )
+            return (None if further else resolved, further, source)
 
         if action == "disconnect" and self._client_manager.get_server_status(
             server_name
@@ -5254,11 +6456,6 @@ class GatewayTools:
         next_step = f"gateway.auth_connect(server_name='{name}')"
         if config.credential_lookup is None or entry is None:
             return next_step
-        if config.credential_lookup.discovered:
-            return (
-                f"{next_step}. If the server works without the key, register it "
-                "again with gateway.register_discovered_server without env_vars."
-            )
         if entry.api_key_optional_when and not entry.url:
             variable = entry.api_key_optional_when[0]
             declaration = f"`server_env: {{{name}: {{{variable}: <value>}}}}`"
@@ -5367,6 +6564,16 @@ class GatewayTools:
             overlay_cli_names=manifest.overlay_cli_names,
         )
 
+    @staticmethod
+    def _held_entry(
+        server_name: str, configured_servers: Mapping[str, ResolvedServerConfig]
+    ) -> str | None:
+        """Why the configured entry of this name starts nothing, whatever keys
+        there are (``HELD_NAME_REASONS``), else ``None``."""
+        configured = configured_servers.get(server_name)
+        reason = configured.credential_unavailable if configured else None
+        return reason if reason in HELD_NAME_REASONS else None
+
     def _get_server_env_metadata(
         self,
         server_name: str,
@@ -5388,31 +6595,24 @@ class GatewayTools:
         ``child_env`` so an override (e.g. an empty or placeholder value in
         ``.mcp.json``) is judged correctly instead of always reading the
         manifest default (Consiliency/pmcp#114 board review finding 1). A
-        configured duplicate that is itself REMOTE never relaxes, regardless
-        of the manifest's own transport — extra_env cannot reach an HTTP
-        connection, so relaxation is judged on the declared requirement only
-        (board review finding 1, remote variant).
+        configured duplicate that is itself REMOTE never relaxes, and needs the
+        manifest's key only when it is the manifest's server
+        (``configured_requires_credential``). For an entry that is only held no
+        key is asked: none would start it.
         """
+        if self._held_entry(server_name, configured_servers) is not None:
+            return (False, None, None)
         manifest_server = manifest.get_server(server_name)
         if manifest_server:
             configured = configured_servers.get(server_name)
-            if configured is not None and isinstance(
-                configured.config, RemoteMcpServerConfig
-            ):
-                requires_api_key = bool(manifest_server.requires_api_key)
-            else:
-                child_env = (
-                    configured.config.env
-                    if configured is not None
-                    and isinstance(configured.config, LocalMcpServerConfig)
-                    else None
-                )
-                requires_api_key = requires_credential(
-                    manifest_server, child_env=child_env
-                )
+            requires_api_key = (
+                requires_credential(manifest_server)
+                if configured is None
+                else configured_requires_credential(manifest_server, configured)
+            )
             return (
                 requires_api_key,
-                manifest_server.env_var,
+                credential_name(manifest_server),
                 manifest_server.env_instructions,
             )
 
@@ -5428,7 +6628,10 @@ class GatewayTools:
         return self._discovered_server_configs.get(server_name)
 
     async def _run_update_probe_command(
-        self, command: list[str], env: dict[str, str] | None = None
+        self,
+        command: list[str],
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
     ) -> tuple[bool, str]:
         """Run an update probe command and return (ok, output).
 
@@ -5459,6 +6662,7 @@ class GatewayTools:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=child_process_env(base=env),
+                cwd=cwd,
                 **detached(),
             )
         )
@@ -5509,7 +6713,13 @@ class GatewayTools:
         return self._guidance_config.enable_telemetry
 
     def _feedback_hint(self) -> str | None:
-        """Guidance for agentic frameworks on feedback submission flow."""
+        """Guidance for agentic frameworks on feedback submission flow.
+
+        Only for a technical failure. An answer that refuses the call and says
+        what the caller or the user has to do -- the server is off, the policy
+        denies it, a key or a sign-in is missing, the name is unknown -- leaves
+        ``feedback_hint`` out.
+        """
         if not self._telemetry_enabled():
             return None
         return (
@@ -5749,9 +6959,10 @@ class GatewayTools:
             message=f"No matching capability found for: {parsed.query}",
             logged_for_discovery=True,
             search_guidance=(
-                f'Call gateway.search_registry(query="{parsed.query}") '
-                "to search the public MCP Registry for external servers. "
-                "Then call gateway.register_discovered_server and gateway.provision to install."
+                "Call gateway.search_registry with a few key words that the name of "
+                "such a server can contain, not the whole request, to search the "
+                "MCP Registry for external servers; the words are sent there. "
+                "Then call gateway.register_discovered_server and gateway.connect_server to install."
             ),
         )
 
@@ -5810,15 +7021,20 @@ class GatewayTools:
             and (explicit_mcp_intent or not name_match_collides_with_cli)
         ):
             return None
+        held = self._held_entry(name_match, configured_servers)
+        if held is not None:
+            return self._held_resolution({name_match: held})
         # An unusable entry is no name match, not a failed request
         # (Consiliency/pmcp#342).
         try:
             requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
                 name_match, manifest, configured_servers
             )
-            api_key_available = self._check_any_api_key_available(
-                self._auth_env_options(name_match, env_var)
-            )
+            api_key_available = self._has_keys(name_match, env_var, configured_servers)
+            lacks = self._lacking_var(name_match, configured_servers)
+            if lacks is not None:
+                api_key_available = False
+                env_var, env_instructions = lacks
             candidate = CapabilityCandidate(
                 name=name_match,
                 candidate_type="server",
@@ -5830,12 +7046,27 @@ class GatewayTools:
                 env_instructions=env_instructions,
                 is_running=name_match in request.running_servers,
             )
+            off = self._server_off(name_match, configured_servers)
         except Exception as exc:
             _log_unusable_manifest_entry("request_capability", name_match, exc)
             return None
 
         msg = f"Matched '{name_match}' by name."
-        if requires_api_key:
+        if off is not None:
+            candidate.needs_user_approval = True
+            candidate.approve_command = off.approve_command
+            return CapabilityResolution(
+                status="candidates",
+                message=f"{msg} {off}",
+                candidates=[candidate],
+                recommendation=(
+                    f"Ask the user whether to turn on '{name_match}'. When they "
+                    f"have, call gateway.provision(server_name='{name_match}')"
+                ),
+            )
+        if lacks is not None:
+            msg += f" Does not start without {env_var}. {lacks[1]}"
+        elif requires_api_key:
             if api_key_available:
                 msg += f" API key ({env_var}) is already set — ready to provision."
             else:
@@ -5850,6 +7081,16 @@ class GatewayTools:
             message=msg,
             candidates=[candidate],
             recommendation=f"Call gateway.provision(server_name='{name_match}')",
+        )
+
+    def _held_resolution(self, held: Mapping[str, str]) -> CapabilityResolution:
+        """Every match is an entry that must be edited: say so, ask for no key."""
+        return CapabilityResolution(
+            status="not_available",
+            message=" ".join(
+                self._credential_unavailable_message(name, reason)
+                for name, reason in held.items()
+            ),
         )
 
     async def _capability_tier_shipped_cli(
@@ -5873,9 +7114,15 @@ class GatewayTools:
             return None
         cat_name, cat_servers = category_result
         all_candidates: list[CapabilityCandidate] = []
+        held: dict[str, str] = {}
+        lacking: dict[str, str] = {}
         # Build enriched candidates for every server in the category
         for scfg in cat_servers:
             if not self._policy_manager.is_server_allowed(scfg.name):
+                continue
+            reason = self._held_entry(scfg.name, configured_servers)
+            if reason is not None:
+                held[scfg.name] = reason
                 continue
             # One category server never takes down the tier (Consiliency/pmcp#342).
             try:
@@ -5884,9 +7131,14 @@ class GatewayTools:
                         scfg.name, manifest, configured_servers
                     )
                 )
-                api_key_available = self._check_any_api_key_available(
-                    self._auth_env_options(scfg.name, env_var)
+                api_key_available = self._has_keys(
+                    scfg.name, env_var, configured_servers
                 )
+                lacks = self._lacking_var(scfg.name, configured_servers)
+                if lacks is not None:
+                    api_key_available = False
+                    env_var, env_instructions = lacks
+                    lacking[scfg.name] = lacks[1]
                 category_candidate = CapabilityCandidate(
                     name=scfg.name,
                     candidate_type="server",
@@ -5898,16 +7150,23 @@ class GatewayTools:
                     env_instructions=env_instructions,
                     is_running=scfg.name in request.running_servers,
                 )
+                off = self._server_off(scfg.name, configured_servers)
+                if off is not None:
+                    category_candidate.needs_user_approval = True
+                    category_candidate.approve_command = off.approve_command
             except Exception as exc:
                 _log_unusable_manifest_entry("request_capability", scfg.name, exc)
                 continue
             all_candidates.append(category_candidate)
 
         if not all_candidates:
-            return None
+            return self._held_resolution(held) if held else None
 
-        # Sort: no-key-required first, then key-available, then key-missing
+        # Sort: no-key-required first, then key-available, then key-missing, and
+        # last those that only the user can turn on
         def _sort_key(c: CapabilityCandidate) -> int:
+            if c.needs_user_approval:
+                return 3
             if not c.requires_api_key:
                 return 0
             if c.api_key_available:
@@ -5917,18 +7176,21 @@ class GatewayTools:
         all_candidates.sort(key=_sort_key)
 
         # Build a human-readable message grouping the three tiers
-        free = [c for c in all_candidates if not c.requires_api_key]
-        key_ready = [
-            c for c in all_candidates if c.requires_api_key and c.api_key_available
-        ]
+        off_names = [c.name for c in all_candidates if c.needs_user_approval]
+        startable = [c for c in all_candidates if not c.needs_user_approval]
+        lacking_one = [c for c in startable if c.name in lacking]
+        startable = [c for c in startable if c.name not in lacking]
+        free = [c for c in startable if not c.requires_api_key]
+        key_ready = [c for c in startable if c.requires_api_key and c.api_key_available]
         key_missing = [
-            c for c in all_candidates if c.requires_api_key and not c.api_key_available
+            c for c in startable if c.requires_api_key and not c.api_key_available
         ]
 
-        parts: list[str] = [
-            f"{len(all_candidates)} options in '{cat_name}' category. "
-            "Review and call gateway.provision(server_name='...') with your choice."
-        ]
+        parts: list[str] = [f"{len(all_candidates)} options in '{cat_name}' category."]
+        if startable or lacking_one:
+            parts.append(
+                "Review and call gateway.provision(server_name='...') with your choice."
+            )
         if free:
             names = ", ".join(c.name for c in free)
             parts.append(f"No API key required: {names}.")
@@ -5941,6 +7203,21 @@ class GatewayTools:
                 f"Requires API key (not set): {names}. "
                 "Provide the key or call gateway.auth_connect first."
             )
+        for c in lacking_one:
+            hint = lacking[c.name].removesuffix(".")
+            parts.append(f"{c.name} needs {c.env_var}. {hint}.")
+        if off_names:
+            parts.append(
+                f"Off until the user turns them on: {', '.join(off_names)}. For one "
+                "of these, ask the user to run its approve_command in their own "
+                "terminal first. Do not run it yourself."
+            )
+        if held:
+            names = ", ".join(f"{name} ({reason})" for name, reason in held.items())
+            parts.append(
+                f"Not started because of the MCP config: {names}. "
+                "gateway.health says what to edit."
+            )
 
         return CapabilityResolution(
             status="pick_from_category",
@@ -5948,8 +7225,12 @@ class GatewayTools:
             candidates=all_candidates,
             category_name=cat_name,
             recommendation=(
-                "Choose based on your needs and API key availability. "
-                "Call gateway.provision(server_name='<chosen>') to install."
+                "Ask the user which of these to turn on. When they have, call "
+                "gateway.provision(server_name='<chosen>')."
+                if not (startable or lacking_one)
+                else "Choose based on your needs and API key availability. "
+                "Call gateway.provision(server_name='<chosen>') to install"
+                + (" one that is on." if off_names else ".")
             ),
         )
 
@@ -5991,13 +7272,23 @@ class GatewayTools:
         if not configured_keyword_matches:
             return None
         configured_keyword_matches.sort(key=lambda item: (-len(item[2]), item[0]))
-        server_name, _server_config, matched_keywords = configured_keyword_matches[0]
+        held = {
+            name: reason
+            for name, _config, _words in configured_keyword_matches
+            if (reason := self._held_entry(name, configured_servers)) is not None
+        }
+        usable = [item for item in configured_keyword_matches if item[0] not in held]
+        if not usable:
+            return self._held_resolution(held)
+        server_name, _server_config, matched_keywords = usable[0]
         requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
             server_name, manifest, configured_servers
         )
-        api_key_available = self._check_any_api_key_available(
-            self._auth_env_options(server_name, env_var)
-        )
+        api_key_available = self._has_keys(server_name, env_var, configured_servers)
+        lacks = self._lacking_var(server_name, configured_servers)
+        if lacks is not None:
+            api_key_available = False
+            env_var, env_instructions = lacks
         return CapabilityResolution(
             status="candidates",
             message=(
@@ -6034,6 +7325,7 @@ class GatewayTools:
         )
         if not registry_candidates:
             return None
+        off = any(c.needs_user_approval for c in registry_candidates)
         return CapabilityResolution(
             status="candidates",
             message=(
@@ -6043,7 +7335,16 @@ class GatewayTools:
             candidates=registry_candidates,
             recommendation=(
                 "Review the registry metadata, then call "
-                "gateway.register_discovered_server for the selected package."
+                "gateway.register_discovered_server for the selected package. "
+                "Only a package with registry_type npm can be registered."
+                + (
+                    " Do not register one with needs_user_approval: it belongs to a "
+                    "server of pmcp's own catalog that is off. Ask the user to run "
+                    "its approve_command, then call gateway.provision with the name "
+                    "in that command."
+                    if off
+                    else ""
+                )
             ),
         )
 
@@ -6069,7 +7370,6 @@ class GatewayTools:
                 status="failed",
                 message=RESERVED_NAME_REFUSAL,
                 auth_state="policy_denied",
-                feedback_hint=self._feedback_hint(),
             )
         self._record_feedback_event("provision_attempt", {"server": server_name})
 
@@ -6082,7 +7382,6 @@ class GatewayTools:
                 status="failed",
                 message=f"Server '{server_name}' is blocked by policy.",
                 auth_state="policy_denied",
-                feedback_hint=self._feedback_hint(),
             )
 
         # Check if already running
@@ -6132,7 +7431,6 @@ class GatewayTools:
                     auth_state="missing_auth",
                     auth_methods=self._auth_methods_for_server(server_name),
                     next_step=f"gateway.auth_connect(server_name='{server_name}')",
-                    feedback_hint=self._feedback_hint(),
                 )
             credential_gap = self._configured_duplicate_missing_credential(
                 server_name, configured
@@ -6150,9 +7448,10 @@ class GatewayTools:
                     message=(
                         f"Server '{server_name}' requires authentication. "
                         f"Set one of: {', '.join(auth_env_options)}"
+                        f"{self._hidden_key_hint(server_name)}"
                     ),
                     needs_api_key=True,
-                    env_var=manifest_server.env_var,
+                    env_var=credential_name(manifest_server),
                     env_instructions=manifest_server.env_instructions,
                     auth_required=True,
                     auth_mode="api_key",
@@ -6162,7 +7461,6 @@ class GatewayTools:
                     auth_state="missing_auth",
                     auth_metadata=self._auth_metadata_for_server(manifest_server),
                     next_step=f"gateway.auth_connect(server_name='{server_name}')",
-                    feedback_hint=self._feedback_hint(),
                 )
 
         if server_name in configured_servers or self._starts_as_registered(server_name):
@@ -6177,13 +7475,14 @@ class GatewayTools:
                     server=server_name,
                     status="failed",
                     message=refusal.message,
+                    refusal_reason=refusal.refusal_reason,
+                    approve_command=refusal.approve_command,
                     missing_env_vars=refusal.missing_env_vars,
                     auth_methods=refusal.auth_methods,
                     auth_state=refusal.auth_state,
                     auth_metadata=refusal.auth_metadata,
                     credential_reason=refusal.credential_reason,
                     next_step=refusal.next_step,
-                    feedback_hint=self._feedback_hint(),
                 )
             except Exception as e:
                 url_elicitations = parse_url_elicitation_error(e)
@@ -6199,7 +7498,6 @@ class GatewayTools:
                         auth_state="elicitation_required",
                         next_step=url_elicitations[0].next_step,
                         url_elicitations=url_elicitations,
-                        feedback_hint=self._feedback_hint(),
                     )
                 raise
 
@@ -6223,6 +7521,7 @@ class GatewayTools:
                 )
 
             failed = self._failed_start(server_name)
+            needs_login = self._start_needs_login(server_name)
             return ProvisionOutput(
                 ok=False,
                 server=server_name,
@@ -6234,7 +7533,7 @@ class GatewayTools:
                 ),
                 auth_state="unknown",
                 next_step=None if failed is None else failed[1],
-                feedback_hint=self._feedback_hint(),
+                feedback_hint=None if needs_login else self._feedback_hint(),
             )
 
         # Load manifest
@@ -6258,7 +7557,6 @@ class GatewayTools:
                 message=(
                     f"Server '{server_name}' not found in manifest or .mcp.json configuration."
                 ),
-                feedback_hint=self._feedback_hint(),
             )
 
         # Package identity gate (IF-0-PKGID-1): nothing below may connect or
@@ -6269,9 +7567,10 @@ class GatewayTools:
             server_config, identity, source=source, policy=self._policy_manager
         )
         if not decision.allowed:
-            message, refusal_auth_state = _package_refusal(
+            message, refusal_auth_state = self._note_refusal(
                 "provision", server_name, decision
             )
+            off = decision.remedy if isinstance(decision.remedy, ServerOff) else None
             logger.warning(message)
             self._record_feedback_event(
                 "provision_failure",
@@ -6282,16 +7581,43 @@ class GatewayTools:
                 server=server_name,
                 status="failed",
                 message=message,
+                refusal_reason=off and off.refusal_reason,
+                approve_command=off and off.approve_command,
                 auth_state=refusal_auth_state,
-                feedback_hint=self._feedback_hint(),
             )
 
         # Check API key if required
-        if requires_credential(server_config) and server_config.env_var:
+        gap = self._package_key_gap(server_config)
+        if gap is not None:
+            missing, unavailable = gap
+            if unavailable is not None:
+                return self._credential_unavailable_provision_output(
+                    server_name, unavailable
+                )
+            if missing:
+                return ProvisionOutput(
+                    ok=False,
+                    server=server_name,
+                    status="failed",
+                    message=self._package_keys_missing_message(
+                        server_name, server_config.package or "", missing
+                    ),
+                    needs_api_key=True,
+                    env_var=missing[0],
+                    auth_required=True,
+                    auth_mode="api_key",
+                    auth_methods=["api_key"],
+                    missing_env_vars=missing,
+                    auth_state="missing_auth",
+                    next_step=self._package_key_next_step(server_name, missing),
+                )
+        elif requires_credential(server_config) and server_config.env_var:
             auth_env_options = self._auth_env_options(
                 server_name, server_config.env_var
             )
-            unavailable = self._credential_unavailable_reason(auth_env_options)
+            unavailable = url_failure(
+                server_config.url
+            ) or self._credential_unavailable_reason(auth_env_options)
             if unavailable is not None:
                 return self._credential_unavailable_provision_output(
                     server_name, unavailable
@@ -6304,9 +7630,10 @@ class GatewayTools:
                     message=(
                         f"Server '{server_name}' requires authentication. "
                         f"Set one of: {', '.join(auth_env_options)}"
+                        f"{self._hidden_key_hint(server_name)}"
                     ),
                     needs_api_key=True,
-                    env_var=server_config.env_var,
+                    env_var=credential_name(server_config),
                     env_instructions=server_config.env_instructions,
                     auth_required=True,
                     auth_mode="api_key",
@@ -6316,7 +7643,6 @@ class GatewayTools:
                     auth_state="missing_auth",
                     auth_metadata=self._auth_metadata_for_server(server_config),
                     next_step=f"gateway.auth_connect(server_name='{server_name}')",
-                    feedback_hint=self._feedback_hint(),
                 )
 
         # Remote manifest entries do not install packages; connect them directly.
@@ -6325,7 +7651,10 @@ class GatewayTools:
                 resolved_config = manifest_server_to_config(
                     server_config, self._project_root
                 )
-                unavailable = self._unavailable_remote_header_reason(resolved_config)
+                unavailable = (
+                    resolved_config.credential_unavailable
+                    or self._unavailable_remote_header_reason(resolved_config)
+                )
                 if unavailable is not None:
                     return self._credential_unavailable_provision_output(
                         server_name, unavailable
@@ -6346,7 +7675,6 @@ class GatewayTools:
                         auth_methods=self._auth_methods_for_server(server_name),
                         auth_metadata=self._auth_metadata_for_server(server_config),
                         next_step=f"gateway.auth_connect(server_name='{server_name}')",
-                        feedback_hint=self._feedback_hint(),
                     )
                 errors = await self._client_manager.connect_all([resolved_config])
                 if errors:
@@ -6372,9 +7700,10 @@ class GatewayTools:
                             auth_metadata=self._auth_metadata_for_server(server_config),
                             next_step=url_elicitations[0].next_step,
                             url_elicitations=url_elicitations,
-                            feedback_hint=self._feedback_hint(),
                         )
                     auth_challenge = self._auth_challenge_from_message(message)
+                    failed = self._failed_start(server_name)
+                    needs_login = self._start_needs_login(server_name)
                     auth_state = "missing_auth" if auth_challenge else "unknown"
                     if auth_challenge and auth_challenge.missing_scopes:
                         auth_state = "insufficient_scope"
@@ -6397,14 +7726,18 @@ class GatewayTools:
                         next_step=(
                             "Resolve remote authorization out of band, then retry gateway.provision."
                             if auth_challenge
+                            else failed[1]
+                            if failed is not None
                             else "Check the error and the server's URL, then retry gateway.provision."
                         ),
-                        feedback_hint=self._feedback_hint(),
+                        feedback_hint=None
+                        if auth_challenge or needs_login
+                        else self._feedback_hint(),
                     )
 
                 self._register_provisioned_server(
                     server_name,
-                    server_config.env_var if server_config else None,
+                    credential_name(server_config),
                 )
                 tools = [
                     t
@@ -6415,7 +7748,8 @@ class GatewayTools:
                     ok=True,
                     server=server_name,
                     status="complete",
-                    message=f"Remote server '{server_name}' connected with {len(tools)} tools.",
+                    message=f"Remote server '{server_name}' connected with {len(tools)} tools."
+                    + self._left_out_note(server_name),
                     new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )
@@ -6434,7 +7768,6 @@ class GatewayTools:
                     auth_state="missing_auth",
                     auth_metadata=self._auth_metadata_for_server(server_config),
                     next_step=f"gateway.auth_connect(server_name='{server_name}')",
-                    feedback_hint=self._feedback_hint(),
                 )
 
             except Exception as e:
@@ -6452,7 +7785,6 @@ class GatewayTools:
                         auth_metadata=self._auth_metadata_for_server(server_config),
                         next_step=url_elicitations[0].next_step,
                         url_elicitations=url_elicitations,
-                        feedback_hint=self._feedback_hint(),
                     )
                 logger.error(
                     f"Failed to connect remote server {server_name}: {exception_text(e)}"
@@ -6499,6 +7831,7 @@ class GatewayTools:
             return self._credential_unavailable_provision_output(server_name, e.reason)
 
         except MissingApiKeyError as e:
+            lacks = e.next_step and f"does not start without {e.env_var}. {e.next_step}"
             self._record_feedback_event(
                 "provision_failure",
                 {
@@ -6511,7 +7844,7 @@ class GatewayTools:
                 ok=False,
                 server=server_name,
                 status="failed",
-                message=f"Server '{server_name}' requires API key.",
+                message=f"Server '{server_name}' {lacks or 'requires API key.'}",
                 needs_api_key=True,
                 env_var=e.env_var,
                 missing_env_vars=[e.env_var],
@@ -6520,9 +7853,9 @@ class GatewayTools:
                 auth_mode="api_key",
                 auth_methods=self._auth_methods_for_server(server_name),
                 auth_state="missing_auth",
-                next_step=f"gateway.auth_connect(server_name='{server_name}')",
+                next_step=e.next_step
+                or f"gateway.auth_connect(server_name='{server_name}')",
                 auth_metadata=self._auth_metadata_for_server(server_config),
-                feedback_hint=self._feedback_hint(),
             )
 
         except InstallError as e:
@@ -6562,11 +7895,22 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+    def _start_tool(self, server_name: str) -> str:
+        """The tool a reply names for starting ``server_name``.
+
+        For one that an agent registered it is ``gateway.connect_server``, which
+        needs no poll.
+        """
+        if server_name in self._discovered_server_configs:
+            return "gateway.connect_server"
+        return "gateway.provision"
+
     async def auth_connect(self, input_data: dict[str, Any]) -> AuthConnectOutput:
         """gateway.auth_connect - Store auth credentials for a server."""
         audit_started_at = time.monotonic()
         parsed = AuthConnectInput.model_validate(input_data)
         server_name = parsed.server_name
+        start_tool = self._start_tool(server_name)
 
         if parsed.auth_mode == "url_elicitation":
             if parsed.credential:
@@ -6641,7 +7985,7 @@ class GatewayTools:
                         message=exception_text(e),
                         auth_state="elicitation_required",
                     )
-                retry_step = f"Retry gateway.provision(server_name='{server_name}') or gateway.invoke."
+                retry_step = f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke."
                 url_verified = is_verified_public_auth_url(parsed.elicitation_url)
                 url_elicitation = UrlElicitationInfo(
                     elicitation_id=parsed.elicitation_id,
@@ -6667,9 +8011,33 @@ class GatewayTools:
                     f"Recorded URL-mode elicitation acknowledgement for '{server_name}'. "
                     "PMCP did not store third-party credentials."
                 ),
-                next_step=f"Retry gateway.provision(server_name='{server_name}') or gateway.invoke.",
+                next_step=f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke.",
                 auth_state="elicitation_required",
                 url_elicitation=url_elicitation,
+            )
+
+        configured = self._load_all_configured_servers()
+        held = self._held_entry(server_name, configured)
+        if held is not None:
+            # A stored key would start nothing now, and be the hosted server's
+            # once the entry is gone.
+            message = self._credential_unavailable_message(server_name, held)
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=audit_started_at,
+                server_name=server_name,
+                auth_state="credential_unavailable",
+                auth_event="credential_unavailable",
+                error=message,
+            )
+            return AuthConnectOutput(
+                ok=False,
+                server=server_name,
+                message=f"No key was stored. {message}",
+                auth_state="credential_unavailable",
+                next_step=next_step_for(held),
             )
 
         if not parsed.credential:
@@ -6692,25 +8060,26 @@ class GatewayTools:
 
         manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
-        # Resolve the server's declared credential variable from both the
-        # manifest and the discovered-server registry: discovered servers
-        # (register_discovered_server) never land in the manifest, so relying on
-        # manifest.get_server alone would break their register→auth→provision
-        # flow.
+        found = self._discovered_server_configs.get(server_name)
+        if (
+            found is not None
+            and server_config is None
+            and server_name not in configured
+        ):
+            return await self._store_package_key(
+                parsed, found, parsed.credential, audit_started_at
+            )
         declared_env_var = server_config.env_var if server_config else None
         declared_storage_key = (
             credential_storage_key(server_config) if server_config else None
         )
-        # Which lookup supplied the declared name, never a field on the config:
-        # a discovered config's names are agent-chosen (see the allowlist check
-        # below).
-        from_discovered = False
-        if declared_env_var is None:
-            discovered = self._discovered_server_configs.get(server_name)
-            if discovered is not None:
-                from_discovered = True
-                declared_env_var = discovered.env_var
-                declared_storage_key = credential_storage_key(discovered)
+        entry = configured.get(server_name)
+        header_vars = collect_remote_header_env_vars(
+            getattr(entry.config if entry else server_config, "headers", None)
+        )
+        if entry and header_vars and declared_storage_key not in header_vars:
+            # Your own server with a catalog's name does not read that one's key.
+            declared_env_var = declared_storage_key = None
         # Persist under the (optionally namespaced) storage key so generic runtime
         # names like API_TOKEN do not collide in the flat secret store. An explicit
         # override that names the runtime env_var (following env_instructions like
@@ -6757,21 +8126,20 @@ class GatewayTools:
         # declared) is permitted; loader-influencing variables such as
         # LD_PRELOAD / NODE_OPTIONS / PATH / PYTHON* are refused outright.
         #
-        # A discovered server's names are held to the allowlist as well, the
-        # declared one included: registration refuses a disallowed name, but
-        # this door must not trust the config registration left, and with no
-        # declared name any credential-shaped override passed -- including
-        # NPM_CONFIG__AUTH, which the pinned `npx -y` spawn would then read
-        # (Consiliency/pmcp#230).
-        #
         # The same rule a repository file is held to (env_store.
         # repository_may_supply) applies on top: the value lands in a store pmcp
         # loads into its own environment, so pmcp's own variables, `*_proxy` in
         # any case and the package-manager families are refused here too
         # (Consiliency/pmcp#372 round 5).
+        further = server_config.further_vars if server_config else {}
+        refused = self._further_var_refusal(
+            server_config, env_var, parsed.scope, declared_storage_key
+        )
         if (
-            not env_var_allowed(env_var, declared_storage_key)
-            or (from_discovered and not discovered_env_var_allowed(env_var))
+            refused is not None
+            or not env_var_allowed(
+                env_var, env_var if env_var in further else declared_storage_key
+            )
             or not repository_may_supply(env_var)
         ):
             self._audit(
@@ -6782,7 +8150,8 @@ class GatewayTools:
                 server_name=server_name,
                 auth_state="missing_auth",
                 auth_event="policy_denied",
-                error=(
+                error=refused
+                or (
                     f"Env var ({describe_value(env_var)}) is not permitted for "
                     "this server."
                 ),
@@ -6793,7 +8162,8 @@ class GatewayTools:
             return AuthConnectOutput(
                 ok=False,
                 server=server_name,
-                message=(
+                message=refused
+                or (
                     f"Env var ({describe_value(env_var)}) is not permitted for "
                     f"server '{server_name}'.{expected} Refusing to store it."
                 ),
@@ -6824,13 +8194,16 @@ class GatewayTools:
                 env_var=env_var,
             )
 
-        if "${" in parsed.credential:
+        expands = "${" in parsed.credential
+        if expands or not is_usable_credential_value(parsed.credential, env_var):
             # The store is loaded with python-dotenv's expansion, so a stored
             # `${GITHUB_TOKEN}` would become the operator's secret under this
             # server's name at the next start. Value-free refusal.
-            message = (
-                f"Refusing to store {env_var}: the value contains '${{', which "
-                "pmcp would expand from your environment when it loads the store."
+            message = f"Refusing to store {env_var}: " + (
+                "the value contains '${', which pmcp would expand from your "
+                "environment when it loads the store."
+                if expands
+                else "the value is blank or an unfilled placeholder, which is no key."
             )
             self._audit(
                 method="gateway.auth_connect",
@@ -6858,6 +8231,12 @@ class GatewayTools:
             # overwritten. The environment write below is in the same step.
             # Judged first, so a refused write creates no lock file.
             validate_env_entry(env_var, parsed.credential)
+            unused = self._has_own_key(server_name)
+            if env_var in further:
+                own = getattr(entry.config, "env", None) if entry else None
+                unused = bool(entry and env_var in (own or {})) and not was_looked_up(
+                    cast(ResolvedServerConfig, entry), env_var
+                )
             check_store_write(
                 parsed.scope,
                 resolve_scope_path(parsed.scope, self._project_root),
@@ -6952,22 +8331,198 @@ class GatewayTools:
             auth_state="none",
             auth_event="credential_stored",
         )
-        return AuthConnectOutput(
-            ok=True,
-            server=server_name,
-            message=(
-                f"Stored credential for '{server_name}' in {parsed.scope} scope. "
-                "You can now call gateway.provision."
-                if not shadowed
-                else f"Stored credential for '{server_name}' in {parsed.scope} "
-                f"scope, but {env_var} is also set in the gateway's own "
+        # Storing starts nothing, so it is allowed for a server that is off.
+        off = self._server_off(server_name, configured)
+        lacks = further and self._lacking_var(
+            server_name, self._load_all_configured_servers()
+        )
+        message = f"Stored credential for '{server_name}' in {parsed.scope} scope"
+        next_step = f"{start_tool}(server_name='{server_name}')"
+        if unused:
+            message += (
+                ", but the server does not use it: your MCP config entry or manifest "
+                "overlay sets a key, which wins over the store. Change or remove "
+                "that one, then run gateway.refresh."
+            )
+        elif shadowed:
+            message += (
+                f", but {env_var} is also set in the gateway's own "
                 "environment (or ~/.env), which takes precedence over pmcp's "
                 "stores: the stored value is not used until that is removed "
                 "and the gateway restarted."
-            ),
+            )
+        elif off is not None:
+            message += "."
+        elif lacks:
+            message += f". The server does not start without {lacks[0]}. {lacks[1]}"
+            next_step = lacks[1]
+        elif env_var in (
+            header_vars
+            if entry and isinstance(entry.config, RemoteMcpServerConfig)
+            else (declared_storage_key, *header_vars, *further)
+        ) and self._client_manager.is_server_online(server_name):
+            message += (
+                ". The server still runs with the key it was started with. Call "
+                "gateway.restart_server to use the new one."
+            )
+            next_step = f"gateway.restart_server(server_name='{server_name}')"
+        else:
+            message += f". You can now call {start_tool}."
+        if off is not None:
+            # Also for one that was revoked and still runs: no restart is allowed.
+            message += f" The server does not start with it yet: {off}"
+            next_step = f"Ask the user to run: {off.approve_command}"
+        return AuthConnectOutput(
+            ok=True,
+            server=server_name,
+            message=message,
+            approve_command=off and off.approve_command,
             env_var=env_var,
             env_path=str(path),
-            next_step=f"gateway.provision(server_name='{server_name}')",
+            next_step=next_step,
+        )
+
+    def _further_var_refusal(
+        self, server: ServerConfig | None, env_var: str, scope: str, main: str | None
+    ) -> str | None:
+        """Why ``gateway.auth_connect`` does not store ``env_var`` for a server with
+        further variables, else ``None``. ``main``: the name its own key has.
+
+        The value comes from an agent. One that is no key, such as an address, can
+        decide who gets the user's keys, so only the user sets it.
+        """
+        further = server.further_vars if server is not None else {}
+        keys = [n for n in further if is_credential_shaped(n) or n.endswith("_PASS")]
+        if env_var in keys and scope != "user":
+            return (
+                f"{env_var} is read from the user's own store only: call "
+                "gateway.auth_connect again with scope='user'."
+            )
+        why = None
+        if env_var in further and env_var not in keys:
+            why = f"{env_var} is not a key"
+        elif env_var == main and is_address_name(env_var):
+            sent = next(filter(self._check_api_key_available, keys), None)
+            why = sent and f"{env_var} decides where {sent}, already set, is sent"
+        return why and (
+            f"{why}, so pmcp does not take it here. Ask the user to run `pmcp secrets "
+            f"set {env_var} --scope user` in their own terminal."
+        )
+
+    async def _store_package_key(
+        self,
+        parsed: AuthConnectInput,
+        server: ServerConfig,
+        credential: str,
+        started_at: float,
+    ) -> AuthConnectOutput:
+        """``gateway.auth_connect`` for a server that an agent registered.
+
+        The key is stored for the server's npm package, under one of the names
+        the registration declared. What is stored or exported under the plain
+        name is neither read nor written.
+        """
+        name = parsed.server_name
+        package = server.package or ""
+        asked = found_server_keys(server) or {}
+        variable = parsed.env_var or (next(iter(asked)) if len(asked) == 1 else None)
+
+        def refuse(message: str, env_var: str | None = None) -> AuthConnectOutput:
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=started_at,
+                server_name=name,
+                auth_state="missing_auth",
+                auth_event="policy_denied",
+                error=message,
+            )
+            return AuthConnectOutput(
+                ok=False,
+                server=name,
+                message=message,
+                auth_state="missing_auth",
+                env_var=env_var,
+            )
+
+        shown = f"Server {operator_safe(name)} (npm package {operator_safe(package)})"
+        if not asked:
+            return refuse(
+                f"{shown} was registered without env_vars, so it gets no key. If it "
+                "needs one, register it again with its name in env_vars."
+            )
+        if variable is None or variable not in asked:
+            # The caller's rejected value is described, not echoed (rev 12).
+            what = (
+                "asks for more than one key; pass env_var"
+                if variable is None
+                else f"does not ask for that env var ({describe_value(variable)}); "
+                "nothing was stored. Pass one of these as env_var"
+            )
+            return refuse(f"{shown} {what}: {', '.join(asked)}.")
+        command = store_key_command(package, variable)
+        if parsed.scope != "user":
+            return refuse(
+                f"Refusing to store {variable}: a key for a server that was found and "
+                "registered is stored only in the user's store. Use scope='user', or "
+                f"ask the user to run `{command}`.",
+                variable,
+            )
+        if (
+            is_reference_shaped(credential)
+            or "${" in credential
+            or not is_usable_credential_value(credential, variable)
+        ):
+            return refuse(
+                f"Refusing to store {variable}: a server that was found and registered "
+                "gets no secret reference (op://...), no unfilled placeholder and no "
+                f"value with '${{'. Ask the user to store the key itself with `{command}`.",
+                variable,
+            )
+        try:
+            stored_as = asked[variable]
+            validate_env_entry(stored_as, credential)
+            check_store_write(
+                "user", resolve_scope_path("user"), {stored_as: credential}
+            )
+            async with self._auth_connect_lock("user") as lock:
+                path = self._write_secret("user", stored_as, credential, lock)
+            missing, _unavailable = self._package_key_gap(server) or ([], None)
+        except (ValueError, OSError) as exc:
+            return refuse(store_refusal(Path(scope_store_name("user")), exc))
+        self._audit(
+            method="gateway.auth_connect",
+            action="auth_connect",
+            outcome="success",
+            started_at=started_at,
+            server_name=name,
+            auth_state="none",
+            auth_event="credential_stored",
+        )
+        message = (
+            f"Stored {variable} for the npm package {operator_safe(package)}. Only a "
+            "server that runs this package gets it."
+        )
+        if missing:
+            message += f" Still missing: {', '.join(missing)}."
+            next_step = self._package_key_next_step(name, missing)
+        elif self._client_manager.is_server_online(name):
+            message += (
+                " The server still runs with the key it was started with. Call "
+                "gateway.restart_server to use the new one."
+            )
+            next_step = f"gateway.restart_server(server_name='{name}')"
+        else:
+            message += " You can now call gateway.connect_server."
+            next_step = f"gateway.connect_server(server_name='{name}')"
+        return AuthConnectOutput(
+            ok=True,
+            server=name,
+            message=message,
+            env_var=variable,
+            env_path=str(path),
+            next_step=next_step,
         )
 
     async def submit_feedback(self, input_data: dict[str, Any]) -> SubmitFeedbackOutput:
@@ -7224,6 +8779,11 @@ class GatewayTools:
     async def update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
         """gateway.update_server - Update a subordinate MCP package and restart it.
 
+        A server that has variables of its own, such as a key, is not run by the
+        probe: that only downloads the newest version, without those variables
+        (``env_store.download_env``), and the restart is its first start. Any
+        other server's program is run once with ``--help``.
+
         The probe below is a 60-second await, and the config is re-resolved
         after it before anything restarts. Two DIFFERENT things happen to the
         child environment across that window, and they must not be described as
@@ -7232,13 +8792,12 @@ class GatewayTools:
         1. A CONFIG-DRIVEN environment change is REFUSED. This includes every
            manifest credential -- ``_manifest_server_to_config`` resolves it
            into ``LocalMcpServerConfig.env`` at load time, so rotating it during
-           the probe makes the recheck's child environment differ from the
-           probe's and this tool returns ``ok=False`` without restarting: the
-           package is fetched but NOT activated and no version is recorded. The
-           guarantee is "the config restarted onto is the config that was
-           probed" (Consiliency/pmcp#151), so the operator's rotation applies on
-           the next update rather than to a process that was probed with the old
-           value.
+           the probe makes the recheck's child environment differ from the one
+           resolved before it, and this tool returns ``ok=False`` without
+           restarting: the package is fetched but NOT activated and no version
+           is recorded. The guarantee is "the config restarted onto is the config
+           that was probed" (Consiliency/pmcp#151), so the operator's rotation
+           applies on the next update.
 
         2. A GENUINELY AMBIENT variable is LIVE at spawn. Both sides of the
            guard below derive from ONE ``stripped_base``, so an ambient change
@@ -7253,6 +8812,26 @@ class GatewayTools:
         which is a separate concern from this TOCTOU.
         """
         parsed = UpdateServerInput.model_validate(input_data)
+        answer = await self._update_server(parsed)
+        # A package given as an address may hold a login. Only here, on the way
+        # out: the update itself and the descriptions cache need the name.
+        name = answer.package_name
+        if name is not None:
+            answer.package_name = _without_login(name)
+            answer.message = answer.message.replace(name, answer.package_name)
+        return answer
+
+    def _recorded_version(self, server_name: str, package_name: str) -> str | None:
+        """The newest version of ``package_name`` when pmcp last looked it up,
+        or ``None``. The refresher records a failed lookup as ``unknown``."""
+        cache = self._descriptions_cache
+        entry = cache.servers.get(server_name) if cache is not None else None
+        if entry is None or entry.package != package_name:
+            return None
+        return entry.version if entry.version != "unknown" else None
+
+    async def _update_server(self, parsed: UpdateServerInput) -> UpdateServerOutput:
+        """`update_server`, with the package's name as the entry has it."""
         server_name = parsed.server_name
 
         # Resolve the server's EFFECTIVE config through the exact same
@@ -7273,6 +8852,18 @@ class GatewayTools:
         # them, which is why the restart below re-resolves and verifies rather
         # than assuming this one still holds (Consiliency/pmcp#151).
         prior_status = self._status_value(server_name)
+        # Answered here, so that nothing is noted: `pmcp update --all` asks for
+        # every server, and the status answers name only those somebody uses.
+        off = self._server_off(server_name, self._load_all_configured_servers())
+        if off is not None:
+            return UpdateServerOutput(
+                ok=False,
+                server=server_name,
+                package_type="unknown",
+                message=off,
+                refusal_reason=off.refusal_reason,
+                approve_command=off.approve_command,
+            )
         resolved_config, resolve_failure, lookup = self._resolve_lifecycle_target(
             server_name, action="restart", prior_status=prior_status
         )
@@ -7282,6 +8873,8 @@ class GatewayTools:
                 server=server_name,
                 package_type="unknown",
                 message=resolve_failure.message,
+                refusal_reason=resolve_failure.refusal_reason,
+                approve_command=resolve_failure.approve_command,
             )
         if resolved_config is None:
             return UpdateServerOutput(
@@ -7327,16 +8920,28 @@ class GatewayTools:
         package_type, package_name = detect_package_type(
             command, args, server_env, server_cwd
         )
-        if package_type == "unknown" or not package_name:
-            # Name the actual command line. Without it, a server launched as
+        is_uvx = command == "uvx"
+        uvx_args, unread = uvx_run_args(args) if is_uvx else ([], None)
+        if package_type == "unknown" or not package_name or (is_uvx and not uvx_args):
+            # Name the start of the command line. Without it, a server launched as
             # `npm run mcp` reads "could not determine package manager" and
             # then "Supported managers: npm (npx)" -- which looks like a
             # contradiction, since npm plainly IS supported. The real reason is
             # narrower: that command line names no *registry package* to update
             # (a package.json script is not one), so there is nothing for this
             # tool to fetch (ah board review, correctness seat).
-            invocation = " ".join([command, *args]).strip() if command else ""
+            invocation = _command_start(command, args)
             detail = f" from `{invocation}`" if invocation else ""
+            if uvx_args:
+                # Short options that share a dash, or `-p3.12`, hide the package.
+                unread = next(
+                    (a for a in uvx_args if re.fullmatch("-[^-=][^=]+", a)), None
+                )
+            if unread is not None:
+                option = _argument_without_values(unread)
+                detail += f": pmcp cannot read its option `{option}`"
+            elif is_uvx and not uvx_args:
+                detail += ": it names nothing to run"
             return UpdateServerOutput(
                 ok=False,
                 server=server_name,
@@ -7364,63 +8969,117 @@ class GatewayTools:
                     server_name, resolved_config, pinned_to, self._project_root
                 ),
                 message=(
-                    f"'{server_name}' is pinned to '{pinned_to}' in {source_desc} "
-                    f"({command} {' '.join(args)}). gateway.update_server will not "
-                    "move a pinned server to the latest version -- edit or remove "
-                    "the pin in that config to allow updates."
+                    f"'{server_name}' is pinned to '{_without_login(pinned_to)}' in "
+                    f"{source_desc}. gateway.update_server will not move a pinned "
+                    "server to the latest version -- edit or remove the pin in that "
+                    "config to allow updates."
                 ),
             )
 
+        if server_cwd is not None and not os.path.isdir(server_cwd):
+            return UpdateServerOutput(
+                ok=False,
+                server=server_name,
+                package_type=package_type,
+                package_name=package_name,
+                message=(
+                    f"'{server_name}' was not updated: the folder that its entry "
+                    "names as cwd does not exist, or pmcp may not open it. Nothing "
+                    "was run. Create the folder or correct cwd, then try again."
+                ),
+            )
+
+        # A server with variables of its own is not tried out: its program might
+        # stop, or wait, only because they are missing, and is restarted whether
+        # it does or not. Its package is downloaded, and only `node` or `python`
+        # runs with it.
+        own_env = getattr(resolved_config.config, "env", None)
+        listed = self._read_manifest().get_server(server_name)
+        named = named_variables(listed) if listed is not None else set()
+        named.update(resolved_config.further_vars)
+        env_file = is_uvx and (
+            "UV_ENV_FILE" in os.environ
+            or any(arg.split("=")[0] == "--env-file" for arg in uvx_args)
+        )
+        only_download = bool(
+            own_env or named or resolved_config.credential_lookup or env_file
+        )
         if package_type == "npm":
-            update_cmd = ["npx", "-y", f"{package_name}@latest", "--help"]
+            latest = f"{package_name}@latest"
+            # `npx -p <package> <command>`: keep both. npx cannot choose for
+            # itself when the package has several executables, or one that is
+            # not named after it.
+            run = npx_selected_command(args) if command == "npx" else None
+            if only_download:
+                update_cmd = ["npx", "-y", "-p", latest, "node", "--version"]
+            elif run is None:
+                update_cmd = ["npx", "-y", latest, "--help"]
+            else:
+                update_cmd = ["npx", "-y", "-p", latest, run, "--help"]
         elif package_type == "cargo":
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
             update_cmd = ["docker", "pull", f"{package_name}:latest"]
         else:
-            update_cmd = ["uvx", "--refresh", package_name, "--help"]
+            # As the entry starts it: `--with`, `--python` or `--from` decide
+            # whether it runs at all. uvx refuses a second `--refresh`.
+            run_args = uvx_args or [package_name]
+            refresh = ["--refresh"] if "--refresh" not in run_args else []
+            tail = (
+                uvx_download_args(run_args) if only_download else [*run_args, "--help"]
+            )
+            update_cmd = ["uvx", *refresh, *tail]
 
         try:
-            # Sanitized env: the probe executes the server's own package code, so
-            # it gets only this server's resolved credential, never other
-            # servers'. resolved_config.config.env already carries this
-            # server's fully-resolved credential -- for a manifest server,
-            # _manifest_server_to_config injects it the same way
-            # build_install_child_env used to (same credential_lookup_keys
-            # scan); for a .mcp.json server it's whatever that entry declares.
-            # Using it here means the probe's env can never diverge from the
-            # restart's env either, for the same reason command/args can't.
-            #
-            # The probe loads the server's package (``@brightdata/mcp`` throws
-            # at load without API_TOKEN), so it is a credential-injecting spawn
-            # like the others (Consiliency/pmcp#487 plan 3.5): its references
-            # are resolved into a FRESH env, failing closed before the spawn;
-            # resolved_config.config.env is never mutated, so the post-probe
-            # check below still compares reference strings.
-            probe_overlay: dict[str, str] = {}
-            if isinstance(resolved_config.config, LocalMcpServerConfig):
-                try:
-                    probe_overlay = await resolve_spawn_env(resolved_config)
-                except CredentialUnavailableError as exc:
-                    return UpdateServerOutput(
-                        ok=False,
-                        server=server_name,
-                        package_type=package_type,
-                        package_name=package_name,
-                        message=with_next_step(
-                            "Update probe not started: "
-                            f"credential_unavailable ({exc.reason})",
-                            exc.reason,
-                        ),
-                    )
-            probe_env = sanitized_subprocess_env(
-                apply_overlay(resolved_config.config.env, probe_overlay)
-                if isinstance(resolved_config.config, LocalMcpServerConfig)
-                else None,
-                self._project_root,
+            # References are resolved for the package managers' settings, and to
+            # leave out copies (Consiliency/pmcp#487 plan 3.5). One that cannot be
+            # would stop the restart below, so nothing is fetched for it.
+            # resolved_config.config.env is never mutated, so the post-probe check
+            # below still compares reference strings.
+            try:
+                resolved_secrets = await resolve_spawn_env(resolved_config)
+            except CredentialUnavailableError as exc:
+                return UpdateServerOutput(
+                    ok=False,
+                    server=server_name,
+                    package_type=package_type,
+                    package_name=package_name,
+                    message=with_next_step(
+                        "Update probe not started: "
+                        f"credential_unavailable ({exc.reason})",
+                        exc.reason,
+                    ),
+                )
+            # The policy, and whether the user allows the server, once more: the
+            # steps above took time, and what follows downloads and runs code.
+            _config, refusal, _lookup = self._resolve_lifecycle_target(
+                server_name,
+                action="restart",
+                prior_status=self._status_value(server_name),
             )
-            del probe_overlay
-            ok, output = await self._run_update_probe_command(update_cmd, env=probe_env)
+            if refusal is not None:
+                return UpdateServerOutput(
+                    ok=False,
+                    server=server_name,
+                    package_type=package_type,
+                    package_name=package_name,
+                    message=refusal.message,
+                    refusal_reason=refusal.refusal_reason,
+                    approve_command=refusal.approve_command,
+                )
+            probe_env = (
+                download_env(
+                    resolved_config, resolved_secrets, named, self._project_root
+                )
+                if only_download
+                else sanitized_subprocess_env(None, self._project_root)
+            )
+            del resolved_secrets
+            run_probe = self._run_update_probe_command
+            if server_cwd is not None:
+                # As a start does: an option may name a file or folder there.
+                run_probe = functools.partial(run_probe, cwd=server_cwd)
+            ok, output = await run_probe(update_cmd, env=probe_env)
         except (asyncio.TimeoutError, TimeoutError):
             # Both classes, though the helper normalises to the builtin: on the
             # 3.10 floor they are unrelated types, and this `except` must not
@@ -7447,7 +9106,8 @@ class GatewayTools:
         if not ok:
             # Exact-value redaction BEFORE the slice (plan 3.7): a cut value
             # must not survive half-shown.
-            short_output = redact_registered(output)[-300:] if output else "no output"
+            # uvx may name an index or git address of the entry, with its login.
+            short_output = _without_login(output)[-300:] or "no output"
             return UpdateServerOutput(
                 ok=False,
                 server=server_name,
@@ -7538,7 +9198,12 @@ class GatewayTools:
                 if isinstance(candidate.config, LocalMcpServerConfig)
                 else None
             )
-            return {**stripped_base, **(own or {})}
+            inherited = {
+                key: value
+                for key, value in stripped_base.items()
+                if key not in candidate.withheld_env
+            }
+            return {**inherited, **(own or {})}
 
         probe_child_env = _child_env(resolved_config)
         restart_child_env = _child_env(recheck_config)
@@ -7560,6 +9225,7 @@ class GatewayTools:
                 ),
             )
 
+        recorded_version = self._recorded_version(server_name, package_name)
         refresh_result = await self.refresh({"reason": f"update_server:{server_name}"})
         latest_version, _ = await get_package_version(
             command, args, server_env, server_cwd, timeout=5.0
@@ -7618,7 +9284,7 @@ class GatewayTools:
                     refusal.skipped_task_count if refusal is not None else 0
                 ),
                 message=(
-                    f"Fetched the update for '{server_name}' "
+                    f"Looked for an update for '{server_name}' "
                     f"({package_type}:{package_name}), but did not restart the "
                     f"server: {not_restarted}"
                 ),
@@ -7727,8 +9393,8 @@ class GatewayTools:
                             )
 
             message = (
-                f"Updated and restarted '{server_name}' ({package_type}:{package_name}); "
-                "the new version is now active."
+                f"Restarted '{server_name}' ({package_type}:{package_name}) after "
+                f"looking for an update. {_version_news(recorded_version, latest_version)}"
             )
             if not refresh_result.ok:
                 message += (
@@ -7742,12 +9408,22 @@ class GatewayTools:
                 else restart_result.message
             )
             message = (
-                f"Fetched the update for '{server_name}' ({package_type}:{package_name}), "
-                f"but could not restart the server to activate it: {restart_errors}. "
-                "The gateway is still serving the previous version. Retry "
-                f"gateway.update_server(server_name='{server_name}') or "
-                f"gateway.restart_server(server_name='{server_name}', force=true)."
+                f"Looked for an update for '{server_name}' "
+                f"({package_type}:{package_name}), but could not restart the server: "
+                f"{restart_errors.rstrip('.')}. "
             )
+            if self._client_manager.is_server_online(server_name):
+                message += (
+                    "The server is still running as before the update. Retry "
+                    f"gateway.update_server(server_name='{server_name}') or "
+                    f"gateway.restart_server(server_name='{server_name}', force=true)."
+                )
+            else:
+                next_step = restart_result.next_step or (
+                    "Correct the cause, then start it with "
+                    f"gateway.connect_server(server_name='{server_name}')."
+                )
+                message += f"The server is not running now. {next_step}"
 
         return UpdateServerOutput(
             ok=restart_result.ok,
@@ -7769,10 +9445,22 @@ class GatewayTools:
         self._record_feedback_event("registry_search", {"query": parsed.query})
 
         results: list[SearchRegistryResult] = []
-        seen_identities: set[str] = set()
-        entries = await self._registry_matches(parsed.query, limit=parsed.limit * 2)
-        for entry in entries:
-            package = entry.packages[0] if entry.packages else None
+        seen_identities: set[tuple[str | None, str]] = set()
+        # A value registered as a secret becomes a marker, which is no word.
+        words, left_out = registry_search_words(redact_registered(parsed.query))
+        registry = await self._read_registry(*words)
+        if REGISTRY_PRIVATE_UNUSABLE in registry.diagnostics:
+            raise GatewayException(
+                ErrorCode.E102_CONFIG_INVALID,
+                _REGISTRY_PRIVATE,
+                suggestion="Ask the user to correct the address of the private "
+                "registry, or to switch it off",
+            )
+        more = False
+        off: dict[str, str] = {}
+        for entry in self._rank_registry(parsed.query, registry.servers, words):
+            package = main_package(entry)
+            registry_type = package_registry(package)
             remote = entry.remotes[0] if entry.remotes else None
             identity = (
                 package.identifier
@@ -7781,15 +9469,31 @@ class GatewayTools:
                 if remote is not None and remote.url is not None
                 else entry.name
             )
-            if not identity or identity in seen_identities:
+            if not identity or (registry_type, identity) in seen_identities:
                 continue
-            seen_identities.add(identity)
+            if len(results) >= parsed.limit:
+                more = True
+                break
+            seen_identities.add((registry_type, identity))
+            refusal = self._registry_package_off(package)
+            # The name alone: the rest of an identifier is the registry's text.
+            off_name = _npm_package(identity) if refusal is not None else None
+            if refusal is not None and off_name is not None:
+                off[off_name] = refusal.approve_command
             env_vars = package.env_vars if package is not None else []
             remote_headers = remote.headers if remote is not None else []
             results.append(
                 SearchRegistryResult(
                     name=entry.name,
                     package=identity,
+                    registry_type=registry_type,
+                    packages=[
+                        SearchRegistryPackage(
+                            package=listed.identifier,
+                            registry_type=package_registry(listed),
+                        )
+                        for listed in entry.packages
+                    ],
                     description=entry.description,
                     transport=(
                         remote.transport
@@ -7818,15 +9522,41 @@ class GatewayTools:
                     diagnostics=entry.diagnostics,
                 )
             )
-            if len(results) >= parsed.limit:
-                break
 
+        cut = registry_was_cut(registry)
+        notes = []
+        if registry_fetch_failed(registry):
+            notes.append(_REGISTRY_UNREAD)
+        elif words and cut:
+            notes.append(_REGISTRY_CUT)
+        elif not words and not left_out:
+            notes.append(_REGISTRY_NO_WORDS)
+        if left_out:
+            notes.append(_REGISTRY_LEFT_OUT)
+        if more:
+            notes.append(_REGISTRY_MORE)
         return SearchRegistryOutput(
             query=parsed.query,
             results=results,
+            searched_words=list(words),
+            truncated=cut or more or left_out,
+            note=" ".join(notes) or None,
             next_step=(
-                "Call gateway.register_discovered_server(package=<package>, server_name=<name>) "
-                "then gateway.provision(server_name=<name>) to install."
+                "For a result with registry_type npm, call "
+                "gateway.register_discovered_server(package=<package>, "
+                "registry_type=<registry_type>, server_name=<name>) then "
+                "gateway.connect_server(server_name=<name>) to install and start "
+                "it. Other packages and remote servers cannot be registered: ask "
+                "the user to add them to their .mcp.json."
+                + (
+                    " Do not register these: they belong to servers of pmcp's own "
+                    "catalog that are off until the user allows them. Ask the user to "
+                    "run the command in their own terminal, then call "
+                    "gateway.provision with the name in it: "
+                    + "; ".join(f"{name}: `{command}`" for name, command in off.items())
+                    if off
+                    else ""
+                )
             ),
         )
 
@@ -7897,6 +9627,17 @@ class GatewayTools:
                 ),
             )
 
+        not_npm, listing_note = await self._registry_type_refusal(
+            package, parsed.registry_type
+        )
+        if not_npm is not None:
+            return RegisterDiscoveredServerOutput(
+                ok=False,
+                server_name=server_name,
+                registered=False,
+                message=f"Refused to register {operator_safe(server_name)}: {not_npm}",
+            )
+
         # Resolve and pin (EC-PKGID-5). `resolve_package_identity` is synchronous
         # network I/O, so it runs in a worker thread under a handler-level bound:
         # called directly it would stall the whole gateway's event loop.
@@ -7958,18 +9699,7 @@ class GatewayTools:
         # would approve this version and run `latest`.
         install_command = ["npx", "-y", spec]
 
-        requires_api_key = len(parsed.env_vars) > 0
-        # Primary env var used for availability checks and auth_connect prompt
-        env_var = parsed.env_vars[0] if parsed.env_vars else None
-        # Build instructions for any additional required env vars
-        extra_vars = parsed.env_vars[1:] if len(parsed.env_vars) > 1 else []
-        env_instructions: str | None = None
-        if extra_vars:
-            vars_list = ", ".join(f"${v}" for v in extra_vars)
-            env_instructions = (
-                f"Also set {vars_list} — call gateway.auth_connect for each, "
-                "or export them before calling gateway.provision."
-            )
+        asked = list(dict.fromkeys(parsed.env_vars))
 
         server_config = ServerConfig(
             name=server_name,
@@ -7983,16 +9713,16 @@ class GatewayTools:
             },
             command="npx",
             args=["-y", spec],
-            requires_api_key=requires_api_key,
-            env_var=env_var,
-            env_instructions=env_instructions,
+            requires_api_key=bool(asked),
+            env_var=asked[0] if asked else None,
+            package_env_vars=asked,
             package=package,
             declared_capabilities=["discovered"],
             discovery_diagnostics=[
                 "registered_discovery_metadata_is_read_only_until_provisioned"
             ],
-            # Agent-registered: never a consumer of a resolved op:// reference
-            # (Consiliency/pmcp#487, #499 r1 N3); plain values as before.
+            # Agent-registered: it gets only the keys stored for its package, and
+            # never a resolved op:// reference (Consiliency/pmcp#487, #499 r1 N3).
             entry_origin="discovered",
         )
         self._discovered_server_configs[server_name] = server_config
@@ -8014,6 +9744,7 @@ class GatewayTools:
             ""
             if preview.allowed
             else f" Provisioning will be refused until an operator acts: {preview.remedy}"
+            f"{_ASKED_KEYS_NOTE if preview.keys else ''}"
         )
 
         return RegisterDiscoveredServerOutput(
@@ -8023,11 +9754,12 @@ class GatewayTools:
             message=(
                 f"Registered {operator_safe(server_name)} (package: {spec}, "
                 "version resolved from the npm registry). "
-                f"gateway.provision will run: {' '.join(install_command)}."
+                f"{listing_note}"
+                f"gateway.connect_server will run: {' '.join(install_command)}."
                 f"{approval_note}"
             ),
             install_command=install_command,
-            next_step=f"gateway.provision(server_name='{server_name}')",
+            next_step=f"gateway.connect_server(server_name='{server_name}')",
         )
 
     async def provision_status(self, input_data: dict[str, Any]) -> ProvisionJobStatus:
@@ -8152,18 +9884,21 @@ class GatewayTools:
                 kill_tree(process)
                 release(process)
                 job.process = None
+            said = refusal_in(getattr(job, "answered", None))
+            why = f": {said}" if said else ""
             job.spawn_evidence = None
+            job.answered = None
             job.status = "failed"
-            job.error = "Server process exited before handoff"
+            job.error = f"Server process exited before handoff{why}"
             return ProvisionJobStatus(
                 job_id=job_id,
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Server process for '{job_server_name}' exited unexpectedly",
+                message=f"Server process for '{job_server_name}' exited unexpectedly{why}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                error="Process exited before handoff",
+                error=f"Process exited before handoff{why}",
             )
 
         # Ownership moves to ClientManager here, before any await (round 10,
@@ -8177,12 +9912,20 @@ class GatewayTools:
         # What the process was really started with (plan 3.8).
         evidence = getattr(job, "spawn_evidence", None)
         job.spawn_evidence = None
+        answered = getattr(job, "answered", None)
+        job.answered = None
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
+        refused: str | None = None
         try:
+            started: ServerConfig | None = getattr(job, "server_config", None)
+            registered = started and started.entry_origin == "discovered"
             # Build config from manifest
             manifest = self._read_manifest()
             server_config = manifest.get_server(job_server_name)
+            if started and registered:
+                self._refuse_if_replaced(started)
+                server_config = started
             if not server_config:
                 raise ValueError(f"Server '{job_server_name}' not found in manifest")
 
@@ -8201,25 +9944,39 @@ class GatewayTools:
                 server_config, self._project_root
             )
 
+            if registered:
+                # Policy, approval and keys may have changed during the install.
+                _config, refusal = self._check_registered(resolved_config)
+                if refusal is not None:
+                    refused = refusal.message
+                    raise _LazyStartRefused(refusal)
+
+            if evidence is not None:
+                _record_as_started(resolved_config, evidence)
+
             # Adopt the process into ClientManager
-            if evidence is None:
-                await self._client_manager.adopt_process(
-                    job_server_name, process, resolved_config
-                )
-            else:
-                await self._client_manager.adopt_process(
-                    job_server_name, process, resolved_config, evidence=evidence
-                )
+            known: dict[str, Any] = {}
+            if evidence is not None:
+                known["evidence"] = evidence
+            if answered is not None:
+                known["answered"] = answered
+            await self._client_manager.adopt_process(
+                job_server_name, process, resolved_config, **known
+            )
             evidence = None
+            known.clear()
 
             # Mark job complete and clear process reference
             job.status = "complete"
             job.process = None
             self._provision_finalized.add(job_id)
 
-            # Persist to provisioned registry so refresh() can reconnect it
-            env_var = server_config.env_var if server_config else None
-            self._register_provisioned_server(job_server_name, env_var)
+            # Persist to provisioned registry so refresh() can reconnect it. Not
+            # one that an agent registered: a registration ends with the gateway.
+            if not registered:
+                self._register_provisioned_server(
+                    job_server_name, credential_name(server_config)
+                )
 
             # Get the new tools
             tools = [
@@ -8255,8 +10012,11 @@ class GatewayTools:
         except Exception as e:
             # A typed credential failure (the user store became unreadable
             # during the install) is a state, not a crash: no traceback
-            # (Consiliency/pmcp#487).
-            if isinstance(e, (CredentialUnavailableError, MissingApiKeyError)):
+            # (Consiliency/pmcp#487). So is a refusal, whose message is complete:
+            # it can name commands to run.
+            if refused is not None or isinstance(
+                e, (CredentialUnavailableError, MissingApiKeyError)
+            ):
                 logger.error(
                     f"Handoff failed for {job_server_name}: {exception_text(e)}"
                 )
@@ -8266,7 +10026,7 @@ class GatewayTools:
                     exc_info=safe_exc_info(e),
                 )
             job.status = "failed"
-            job.error = f"Handoff failed: {exception_text(e)}"
+            job.error = f"Handoff failed: {refused or exception_text(e)}"
             # The group, unconditionally (round 10): a refusal before
             # registration -- the leader exited during the handoff -- leaves
             # its descendants to this path alone; after ClientManager's own
@@ -8281,10 +10041,29 @@ class GatewayTools:
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Failed to connect to '{job_server_name}': {self._sanitize_error(e)}",
+                message=f"Failed to connect to '{job_server_name}': "
+                f"{refused or self._sanitize_error(e)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                error=self._sanitize_error(e),
+                error=refused or self._sanitize_error(e),
+            )
+
+    def _refuse_if_replaced(self, started: ServerConfig) -> None:
+        """Raise unless its name still stands for ``started``, which an agent
+        registered and an installation runs: the process is of no other server."""
+        name = started.name
+        now = self._discovered_server_configs.get(name)
+        if (
+            name in self._load_all_configured_servers()
+            or self._read_manifest().get_server(name) is not None
+            or now is None
+            or now.args != started.args
+            or set(now.package_env_vars) != set(started.package_env_vars)
+        ):
+            raise ValueError(
+                "since the installation started, this name stands for another "
+                "server, package version or list of keys, so the installed server "
+                "was stopped. Start it again with gateway.connect_server."
             )
 
     async def _finalize_complete(
@@ -8544,7 +10323,9 @@ class GatewayTools:
                         continue
                     # The listed entry is the record list_tasks built from this
                     # reply. Never re-read by key after the await (rev 6).
-                    tasks.append(self._sanitize_task_for_output(McpTaskInfo(**task)))
+                    tasks.append(
+                        self._sanitize_task_for_output(McpTaskInfo(**task), task_server)
+                    )
             output = TasksListOutput(
                 ok=True,
                 tasks=tasks,
@@ -8600,7 +10381,9 @@ class GatewayTools:
                 server_name=parsed.server_name,
                 task_id=parsed.task_id,
             )
-            return TasksGetOutput(ok=True, task=self._sanitize_task_for_output(task))
+            return TasksGetOutput(
+                ok=True, task=self._sanitize_task_for_output(task, parsed.server_name)
+            )
         except Exception as e:
             self._audit(
                 method="gateway.tasks_get",
@@ -8640,20 +10423,15 @@ class GatewayTools:
             )
             result = reply.result
             task = reply.task
+            # A tool result that failed is not a wrapper, whatever member it has.
+            failed = _tool_failed(result)
             result_payload = (
-                result.get("result", result) if isinstance(result, dict) else result
+                result.get("result", result)
+                if isinstance(result, dict) and not failed
+                else result
             )
-            if isinstance(result_payload, str):
-                for _ in range(2):
-                    try:
-                        decoded = load_json(
-                            result_payload, source="tool result payload"
-                        )
-                    except json.JSONDecodeError:
-                        break
-                    result_payload = decoded
-                    if not isinstance(result_payload, str):
-                        break
+            result_payload = decoded_payload(result_payload)
+            failed = failed or _tool_failed(result_payload)
             result_payload, dropped = sanitize_files_metadata(result_payload)
             if dropped:
                 status = self._client_manager.get_server_status(parsed.server_name)
@@ -8672,25 +10450,29 @@ class GatewayTools:
             max_bytes = None
             if parsed.options and parsed.options.max_output_chars:
                 max_bytes = parsed.options.max_output_chars * 4
-            redact = parsed.options.redact_secrets if parsed.options else True
-            processed = self._policy_manager.process_output(
-                result_payload, redact=redact, max_bytes=max_bytes
+            redact = _redacts_patterns(parsed.options, task=True)
+            processed = self._process_tool_result(
+                parsed.server_name, result_payload, redact=redact, max_bytes=max_bytes
             )
             output = TasksResultOutput(
-                ok=True,
-                task=self._sanitize_task_for_output(task) if task is not None else None,
+                ok=not failed,
+                task=self._sanitize_task_for_output(task, parsed.server_name)
+                if task is not None
+                else None,
                 result=processed["result"],
                 truncated=processed["truncated"],
                 summary=processed["summary"],
                 raw_size_estimate=processed["raw_size"],
+                errors=[TOOL_FAILED] if failed else None,
             )
             self._audit(
                 method="gateway.tasks_result",
                 action="tasks_result",
-                outcome="success",
+                outcome="failure" if failed else "success",
                 started_at=audit_started_at,
                 server_name=parsed.server_name,
                 task_id=parsed.task_id,
+                error=TOOL_FAILED if failed else None,
             )
             return output
         except Exception as e:
@@ -8705,29 +10487,74 @@ class GatewayTools:
             )
             return TasksResultOutput(ok=False, errors=[self._sanitize_error(e)])
 
-    def _sanitize_task_for_output(self, task: McpTaskInfo) -> McpTaskInfo:
+    def _withhold_resources(
+        self, server_name: str, result: Any
+    ) -> tuple[Any, ToolResultResources]:
+        """A downstream answer without the embedded resources the policy
+        denies, and the resources that are left in it."""
+
+        def may_read(uri: str, listed: bool) -> bool:
+            return self._policy_manager.may_read_resource(
+                server_name, uri, listed=listed
+            )
+
+        resources = ToolResultResources(
+            server_name,
+            lambda: listed_resource_uris(self._client_manager.get_all_resources()),
+            may_read,
+        )
+        admitted = resources.withhold(result)
+        if resources.withheld:
+            logger.warning(
+                f"[{server_name}] withheld {resources.withheld} embedded "
+                "resource(s) of a tool result: the policy denies them"
+            )
+        return admitted, resources
+
+    def _process_tool_result(
+        self, server_name: str, result: Any, *, redact: bool, max_bytes: int | None
+    ) -> dict[str, Any]:
+        """`process_output` for the answer of a downstream tool, whose
+        resources pass the policy and get their gateway URIs."""
+        policy = self._policy_manager
+        admitted, resources = self._withhold_resources(server_name, result)
+        processed = policy.process_output(admitted, redact=redact, max_bytes=max_bytes)
+        if not resources.uris:
+            return processed
+        if processed["truncated"] and not redact:
+            # Only exact values are redacted, and `address` does that for each
+            # URI, so the result can be cut with its gateway URIs in it.
+            return policy.process_output(
+                resources.address(admitted), redact=False, max_bytes=max_bytes
+            )
+        for instead in (None, REDACTED, ""):
+            addressed = resources.address(processed["result"], instead)
+            if policy.output_fits(addressed, max_bytes):
+                processed["result"] = addressed
+                break
+        return processed
+
+    def _sanitize_task_for_output(
+        self, task: McpTaskInfo, server_name: str
+    ) -> McpTaskInfo:
         # Exact-value redaction of resolved secrets FIRST, over the whole
         # task -- every string, keys and values, recursively -- before the
         # pattern rules (Consiliency/pmcp#487 plan 3.7, #499 r1 A1/F2): a
         # child may echo its credential into statusMessage or raw.
         task_data = task.model_dump(mode="json")
+        # `raw` is the whole answer when the server put the task's members
+        # beside the tool result, so it can hold that result.
+        task_data["raw"], resources = self._withhold_resources(
+            server_name, task_data.get("raw", {})
+        )
         redact_registered_in_place(task_data)
         if isinstance(task_data.get("status_message"), str):
             task_data["status_message"] = self._policy_manager.redact_secrets(
                 task_data["status_message"]
             )
-        task_data["raw"] = self._sanitize_task_raw(task_data.get("raw", {}))
+        clean = self._policy_manager.redact_fields(task_data.get("raw", {}))
+        task_data["raw"] = resources.address(clean) if resources.uris else clean
         return McpTaskInfo.model_validate(task_data)
-
-    def _sanitize_task_raw(self, value: Any) -> Any:
-        value = redact_registered_in(value)
-        if isinstance(value, str):
-            return self._policy_manager.redact_secrets(value)
-        if isinstance(value, dict):
-            return {key: self._sanitize_task_raw(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [self._sanitize_task_raw(item) for item in value]
-        return value
 
     async def tasks_cancel(self, input_data: dict[str, Any]) -> TasksCancelOutput:
         """gateway.tasks_cancel - Cancel a downstream MCP task."""
@@ -8761,7 +10588,7 @@ class GatewayTools:
             # Sanitized like every other task surface, before it is audited
             # (#499 r1 A1/F2, r2 R2-3).
             if task is not None:
-                task = self._sanitize_task_for_output(task)
+                task = self._sanitize_task_for_output(task, parsed.server_name)
             message = redact_registered(message)
             self._audit(
                 method="gateway.tasks_cancel",

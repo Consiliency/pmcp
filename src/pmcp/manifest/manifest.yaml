@@ -140,6 +140,7 @@ servers:
   playwright:
     description: "Browser automation - navigation, clicks, screenshots, DOM inspection"
     keywords: [browser, web, automation, playwright, screenshot, click, navigate, scrape, dom]
+    risk: {can: [send, computer], why: "It runs scripts on this computer and acts in a browser that keeps your logins."}
     # To reuse an already-running browser (e.g. logged-in Chrome), add CDP args
     # in your .mcp.json override for this server. PMCP can merge these args with
     # the manifest defaults when command is omitted.
@@ -163,6 +164,7 @@ servers:
   context7:
     description: "Library documentation lookup - up-to-date docs for any package"
     keywords: [documentation, docs, library, package, api reference, context7, readme]
+    risk: {can: [], why: "It only looks up documentation."}
     install:
       mac: ["npx", "-y", "@upstash/context7-mcp"]
       linux: ["npx", "-y", "@upstash/context7-mcp"]
@@ -179,10 +181,10 @@ servers:
   # === Reference Servers (from modelcontextprotocol/servers) ===
 
   filesystem:
-    status: "archived_reference_package"
     transport: "local"
-    description: "File system operations - read, write, search, list files"
+    description: "File system operations - read, write, search, list files (as listed, can change every file the user who runs pmcp can)"
     keywords: [file, filesystem, read, write, directory, folder, fs, path]
+    risk: {can: [delete, computer], why: "It can read, change and overwrite every file on this computer that you can."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/"]
@@ -191,12 +193,13 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-filesystem", "/"]
     requires_api_key: false
+    env_instructions: "Needs Node.js 24 or later; no key. As listed, the server may use all of / (C:\\ on Windows). To limit it to some folders, add a filesystem entry with the whole command to your ~/.mcp.json: \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/path/to/folder\"]. An entry with only args does not limit it, because pmcp adds them after the listed /. To keep the server off, add filesystem to servers.denylist in your policy"
 
   memory:
-    status: "archived_reference_package"
     transport: "local"
     description: "Persistent memory - store and retrieve information using knowledge graph"
     keywords: [memory, remember, store, persist, recall, notes, save, knowledge graph]
+    risk: {can: [], why: "It keeps notes in a file of its own, and can change and delete only those notes."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-memory"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-memory"]
@@ -205,10 +208,12 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-memory"]
     requires_api_key: false
+    env_instructions: "Needs Node.js 24 or later; no key. The server keeps its memory in its own folder, which npx can delete when it updates the package. To keep it, add a memory entry to your ~/.mcp.json with \"env\": {\"MEMORY_FILE_PATH\": \"/path/to/memory.jsonl\"}, in a folder that exists"
 
   fetch:
     description: "HTTP requests - fetch web pages, APIs with robot.txt compliance"
     keywords: [http, fetch, request, api, web, download, curl, get, post]
+    risk: {can: [], why: "It only reads web pages."}
     install:
       mac: ["uvx", "mcp-server-fetch"]
       linux: ["uvx", "mcp-server-fetch"]
@@ -219,10 +224,10 @@ servers:
     requires_api_key: false
 
   sequential-thinking:
-    status: "archived_reference_package"
     transport: "local"
     description: "Dynamic problem-solving through thought sequences with revision and branching"
     keywords: [thinking, reasoning, problem solving, sequential, thoughts, analysis]
+    risk: {can: [], why: "It only helps to structure thoughts and reaches nothing else."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-sequential-thinking"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-sequential-thinking"]
@@ -231,12 +236,14 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-sequential-thinking"]
     requires_api_key: false
+    env_instructions: "Needs Node.js 24 or later; no key"
 
   # === Python MCP Servers (uvx) ===
 
   git:
     description: "Git operations via MCP - repository management, commits, branches, diffs"
     keywords: [git, repository, commits, branches, diff, blame, log]
+    risk: {can: [delete], why: "It can merge and switch branches, which can overwrite files in its start folder; it pushes nothing."}
     install:
       mac: ["uvx", "mcp-server-git", "--repository", "."]
       linux: ["uvx", "mcp-server-git", "--repository", "."]
@@ -247,20 +254,25 @@ servers:
     requires_api_key: false
 
   sqlite:
-    description: "SQLite database operations - queries, tables, data"
+    status: "archived_reference_package"
+    transport: "local"
+    description: "SQLite database operations - queries, tables, data (archived: no longer maintained)"
     keywords: [sqlite, database, sql, query, db, table]
+    risk: {can: [delete], why: "It can change and delete data in a database file on this computer."}
     install:
-      mac: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      linux: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      wsl: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      windows: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
+      mac: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      linux: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      wsl: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      windows: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
     command: "uvx"
-    args: ["mcp-server-sqlite", "--db-path", "./data.db"]
+    args: ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
     requires_api_key: false
+    env_instructions: "Needs uvx; no key. The Model Context Protocol project archived this server in 2025 and names no replacement. It opens, or creates, data.db in the folder it starts in and can change and delete its data. For another file, add a sqlite entry with the whole command to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"--with\", \"mcp<2\", \"mcp-server-sqlite\", \"--db-path\", \"/path/to/file.db\"]"
 
   time:
     description: "Time and timezone operations - current time, timezone conversion"
     keywords: [time, timezone, clock, date, utc, convert]
+    risk: {can: [], why: "It only tells and converts the time."}
     install:
       mac: ["uvx", "mcp-server-time"]
       linux: ["uvx", "mcp-server-time"]
@@ -277,6 +289,7 @@ servers:
     transport: "local"
     description: "PostgreSQL database operations - queries, tables, schemas"
     keywords: [postgres, postgresql, database, sql, query, pg]
+    risk: {can: [delete], why: "It can change or delete data: its read-only protection is incomplete, and nobody maintains it."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-postgres", "${POSTGRES_URL}"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-postgres", "${POSTGRES_URL}"]
@@ -291,6 +304,7 @@ servers:
   qdrant:
     description: "Qdrant vector database - semantic search, embeddings, RAG"
     keywords: [qdrant, vector, embeddings, semantic search, rag, similarity]
+    risk: {can: [], why: "It searches your collection and adds entries, but changes and deletes none."}
     install:
       mac: ["uvx", "mcp-server-qdrant"]
       linux: ["uvx", "mcp-server-qdrant"]
@@ -300,29 +314,36 @@ servers:
     args: ["mcp-server-qdrant"]
     requires_api_key: true
     env_var: "QDRANT_URL"
-    env_instructions: "Set QDRANT_URL (e.g. http://localhost:6333), COLLECTION_NAME, and optionally QDRANT_API_KEY"
+    further_vars:
+      QDRANT_API_KEY: optional
+      COLLECTION_NAME: optional
+    env_instructions: "Set QDRANT_URL (e.g. http://localhost:6333) and, if you need them, COLLECTION_NAME, the default collection, and QDRANT_API_KEY. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   supabase:
-    description: "Supabase platform access - project metadata, SQL, auth, functions"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.supabase.com/mcp?read_only=true"
+    package: "@supabase/mcp-server-supabase"
+    headers:
+      Authorization: "Bearer ${SUPABASE_ACCESS_TOKEN}"
+    description: "Supabase platform access - project metadata, SQL, logs, functions (read-only as listed)"
     keywords: [supabase, sql, postgres, auth]
-    install:
-      mac: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-      linux: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-      wsl: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-      windows: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-    command: "npx"
-    args: ["-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
+    risk: {can: [], why: "It only reads your projects and data, because its address asks for read-only access."}
     requires_api_key: true
     env_var: "SUPABASE_ACCESS_TOKEN"
-    env_instructions: "Set SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF from your Supabase project settings"
+    env_instructions: "Set SUPABASE_ACCESS_TOKEN to an access token from https://supabase.com/dashboard/account/tokens. pmcp sends it to mcp.supabase.com. As listed, SQL runs as a read-only Postgres user and the tools that change something are refused, but the tools can read the data of every project the token reaches: give the token only the projects and permissions you need. SUPABASE_PROJECT_REF is no longer used. For one project, or to allow changes, add a supabase entry to your ~/.mcp.json with type http, the header Authorization: Bearer ${SUPABASE_ACCESS_TOKEN} and url https://mcp.supabase.com/mcp?project_ref=<project-ref>&read_only=true; without &read_only=true the tools can change and delete data, schemas and functions"
+    server_card_url: "https://supabase.com/docs/guides/ai-tools/mcp"
+    declared_capabilities: [tools]
 
   # === Browser Automation ===
 
   puppeteer:
     status: "archived_reference_package"
     transport: "local"
-    description: "Headless Chrome automation via Puppeteer"
+    description: "Headless Chrome automation via Puppeteer (archived: no longer maintained; use the playwright entry)"
     keywords: [puppeteer, chrome, headless, browser, scraping, automation]
+    risk: {can: [send, computer], why: "It runs scripts in a browser on this computer and can fill in and send forms."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-puppeteer"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-puppeteer"]
@@ -331,10 +352,12 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-puppeteer"]
     requires_api_key: false
+    env_instructions: "No key. The Model Context Protocol project archived this server in 2025. The playwright entry does the same kind of work and is maintained by Microsoft"
 
   browserbase:
-    description: "Cloud browser automation - headless Chrome with stealth, sessions, recordings"
+    description: "Cloud browser automation (local server, no longer maintained by Browserbase) - headless Chrome with stealth, sessions, recordings"
     keywords: [browserbase, browser, cloud, headless, automation, stealth]
+    risk: {can: [send], why: "It lets an AI agent click, type and send forms on websites, in the vendor's cloud."}
     install:
       mac: ["npx", "-y", "@browserbasehq/mcp-server-browserbase"]
       linux: ["npx", "-y", "@browserbasehq/mcp-server-browserbase"]
@@ -344,11 +367,15 @@ servers:
     args: ["-y", "@browserbasehq/mcp-server-browserbase"]
     requires_api_key: true
     env_var: "BROWSERBASE_API_KEY"
-    env_instructions: "Set BROWSERBASE_API_KEY, BROWSERBASE_PROJECT_ID from https://browserbase.com"
+    further_vars:
+      BROWSERBASE_PROJECT_ID: optional
+      GEMINI_API_KEY: optional
+    env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Browserbase no longer maintains this local server. Its package is now called @browserbasehq/mcp, and npm marks that one as no longer maintained too. Browserbase recommends its hosted server, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
 
   browser-use:
-    description: "Browser Use local MCP - AI browser agent with autonomous multi-step actions"
+    description: "Browser Use local MCP - your agent controls a browser, also your own Chrome, with Python code it writes"
     keywords: [browser-use, browseruse, browser automation, mcp]
+    risk: {can: [send, spend, delete, computer], why: "It lets your agent run any code on this computer and use your own Chrome, with the logins in it."}
     install:
       mac: ["uvx", "--from", "browser-use[cli]", "browser-use", "--mcp"]
       linux: ["uvx", "--from", "browser-use[cli]", "browser-use", "--mcp"]
@@ -356,13 +383,12 @@ servers:
       windows: ["uvx", "--from", "browser-use[cli]", "browser-use", "--mcp"]
     command: "uvx"
     args: ["--from", "browser-use[cli]", "browser-use", "--mcp"]
-    requires_api_key: true
-    env_var: "OPENAI_API_KEY"
-    env_instructions: "Set OPENAI_API_KEY (or ANTHROPIC_API_KEY in env override) for Browser Use local agent"
+    requires_api_key: false
 
   chrome-devtools:
     description: "Chrome DevTools MCP - inspect and control a live Chrome instance"
     keywords: [chrome devtools, chrome, browser debugging, devtools]
+    risk: {can: [send, computer], why: "It controls Chrome on this computer, and can send forms and write files."}
     install:
       mac: ["npx", "-y", "chrome-devtools-mcp@latest"]
       linux: ["npx", "-y", "chrome-devtools-mcp@latest"]
@@ -377,8 +403,9 @@ servers:
   github:
     status: "archived_reference_package"
     transport: "local"
-    description: "GitHub API - issues, PRs, repos, actions, code search, reviews"
+    description: "GitHub API - issues, PRs, repos, actions, code search, reviews (archived local server; use the github-remote entry)"
     keywords: [github, issues, pull request, pr, repository, actions, workflows, code review, commits]
+    risk: {can: [send, delete], why: "It can write issues and comments, and change files in your repositories."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-github"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-github"]
@@ -388,13 +415,14 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-github"]
     requires_api_key: true
     env_var: "GITHUB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Create at https://github.com/settings/tokens with repo scope"
+    env_instructions: "Create at https://github.com/settings/tokens with repo scope. This local server is archived and no longer maintained. The github-remote entry is GitHub's own server and takes the same token from the same variable; pmcp then sends it to api.githubcopilot.com"
 
   gitlab:
     status: "archived_reference_package"
     transport: "local"
-    description: "GitLab API - projects, merge requests, issues, pipelines"
+    description: "GitLab API - projects, merge requests, issues, pipelines (archived local server; see the gitlab-duo entry)"
     keywords: [gitlab, merge request, mr, repository, pipelines, ci, issues]
+    risk: {can: [send, delete], why: "It can write issues and merge requests, and change files in your projects."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-gitlab"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-gitlab"]
@@ -404,82 +432,74 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-gitlab"]
     requires_api_key: true
     env_var: "GITLAB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Create at https://gitlab.com/-/profile/personal_access_tokens"
+    env_instructions: "Create at https://gitlab.com/-/profile/personal_access_tokens. This local server is archived and no longer maintained. The gitlab-duo entry is GitLab's own server; it needs a fine-grained personal access token, in GITLAB_TOKEN"
 
+  # Sentry's own package; https://github.com/getsentry/toolkit
   sentry:
-    status: "archived_reference_package"
     transport: "local"
     description: "Sentry error tracking - issues, events, releases, debugging"
     keywords: [sentry, errors, monitoring, debugging, exceptions, crashes, logs]
+    risk: {can: [send, delete], why: "It can comment on issues and close them, and delete dashboards, alerts and monitors."}
     install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
+      mac: ["npx", "-y", "@sentry/mcp-server"]
+      linux: ["npx", "-y", "@sentry/mcp-server"]
+      wsl: ["npx", "-y", "@sentry/mcp-server"]
+      windows: ["npx", "-y", "@sentry/mcp-server"]
     command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-sentry"]
+    args: ["-y", "@sentry/mcp-server"]
     requires_api_key: true
     env_var: "SENTRY_AUTH_TOKEN"
-    env_instructions: "Create at https://sentry.io/settings/account/api/auth-tokens/"
+    further_vars:
+      SENTRY_HOST: optional
+    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN. Needs Node.js 22.15 or later. For self-hosted Sentry you must also set SENTRY_HOST, or the package uses sentry.io: store it with `pmcp secrets set SENTRY_HOST --scope user`, put it under server_env: sentry: in ~/.pmcp/manifest.yaml, or export it where the gateway starts. pmcp takes it from a project's .env only if the token is there too"
+    package: "@sentry/mcp-server"
 
   github-remote:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://api.githubcopilot.com/mcp/"
+    headers:
+      Authorization: "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"
     protected_resource_metadata_url: "https://api.githubcopilot.com/.well-known/oauth-protected-resource"
     authorization_server_metadata_url: "https://github.com/login/oauth/.well-known/openid-configuration"
     declared_scopes: [repo, read:org]
     description: "GitHub remote MCP - issues, PRs, repos, actions, code search, reviews"
     keywords: [github, issues, pull request, pr, repository, actions, workflows, code review, commits, remote]
-    install:
-      mac: ["npx", "-y", "@github/github-mcp-server"]
-      linux: ["npx", "-y", "@github/github-mcp-server"]
-      wsl: ["npx", "-y", "@github/github-mcp-server"]
-      windows: ["npx", "-y", "@github/github-mcp-server"]
-    command: ""
-    args: []
+    risk: {can: [send, delete], why: "It can write comments, merge pull requests, and delete files and whole repositories."}
     requires_api_key: true
     env_var: "GITHUB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Set GITHUB_PERSONAL_ACCESS_TOKEN; PMCP records only placeholder header metadata for registry discovery."
-    package: "@github/github-mcp-server"
+    env_instructions: "Create a GitHub personal access token with the access the tools need and set GITHUB_PERSONAL_ACCESS_TOKEN. Any personal access token works; a fine-grained one, from https://github.com/settings/personal-access-tokens, is recommended. pmcp sends it to api.githubcopilot.com as the bearer token"
     server_card_url: "https://github.com/github/github-mcp-server"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"]
 
+  # Sentry reserves "Bearer" for tokens from its OAuth sign-in. A user auth
+  # token goes in the "Sentry-Bearer" scheme.
   sentry-remote:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://mcp.sentry.dev/mcp"
+    headers:
+      Authorization: "Sentry-Bearer ${SENTRY_AUTH_TOKEN}"
     description: "Sentry remote MCP - issues, events, releases, and debugging"
     keywords: [sentry, errors, monitoring, debugging, exceptions, crashes, logs, remote]
-    install:
-      mac: ["npx", "-y", "@sentry/mcp-server"]
-      linux: ["npx", "-y", "@sentry/mcp-server"]
-      wsl: ["npx", "-y", "@sentry/mcp-server"]
-      windows: ["npx", "-y", "@sentry/mcp-server"]
-    command: ""
-    args: []
+    risk: {can: [send, delete], why: "It can comment on issues and close them, and delete dashboards, alerts and monitors."}
     requires_api_key: true
     env_var: "SENTRY_AUTH_TOKEN"
-    env_instructions: "Set SENTRY_AUTH_TOKEN; PMCP records only placeholder header metadata for registry discovery."
+    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ with the scopes org:read, project:read, project:write, team:read, team:write and event:write, and set SENTRY_AUTH_TOKEN. pmcp sends it to mcp.sentry.dev. This server is for sentry.io; for self-hosted Sentry use the `sentry` entry"
     package: "@sentry/mcp-server"
-    server_card_url: "https://docs.sentry.io/product/sentry-mcp/"
+    server_card_url: "https://github.com/getsentry/sentry-mcp"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${SENTRY_AUTH_TOKEN}"]
 
   # === Communication ===
 
   slack:
     status: "archived_reference_package"
     transport: "local"
-    description: "Slack messaging - channels, DMs, search, notifications"
+    description: "Slack messaging - channels, DMs, search, notifications (archived: no longer maintained)"
     keywords: [slack, messaging, chat, channels, dm, notifications, team]
+    risk: {can: [send], why: "It can post messages and replies in your Slack channels as your bot."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-slack"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-slack"]
@@ -489,31 +509,35 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-slack"]
     requires_api_key: true
     env_var: "SLACK_BOT_TOKEN"
-    env_instructions: "Create Slack app at https://api.slack.com/apps and get Bot Token (xoxb-...)"
+    further_vars:
+      SLACK_TEAM_ID: required
+    env_instructions: "Create Slack app at https://api.slack.com/apps and get Bot Token (xoxb-...). The server also needs SLACK_TEAM_ID; store it with `pmcp secrets set SLACK_TEAM_ID --scope user`, or export it where the gateway starts. This local server is archived and no longer maintained. Slack's own hosted server, https://mcp.slack.com/mcp, needs an OAuth sign-in with the client ID and secret of a Slack app, which pmcp does not support"
 
   # === Project Management ===
 
+  # Linear's own hosted server, which also takes an API key as the bearer token.
   linear:
-    status: "archived_reference_package"
-    transport: "local"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.linear.app/mcp"
+    headers:
+      Authorization: "Bearer ${LINEAR_API_KEY}"
     description: "Linear issue tracking - issues, projects, cycles, teams"
     keywords: [linear, issues, project management, tickets, bugs, tasks, sprint]
-    install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-    command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-linear"]
+    risk: {can: [send, delete], why: "It can write comments, and create, change and close issues and projects."}
     requires_api_key: true
     env_var: "LINEAR_API_KEY"
-    env_instructions: "Create at https://linear.app/settings/api"
+    env_instructions: "Create a personal API key in Linear under Settings > Account > Security & Access and set LINEAR_API_KEY; a key with only the Read permission gives read-only access"
+    server_card_url: "https://linear.app/docs/mcp"
+    declared_capabilities: [tools]
 
   # === Knowledge & Docs ===
 
   notion:
-    description: "Notion workspace - pages, databases, search, blocks"
+    description: "Notion workspace - pages, databases, search, blocks (local server, no longer maintained by Notion)"
     keywords: [notion, wiki, documentation, pages, databases, notes, workspace]
+    risk: {can: [send, delete], why: "It can write comments, change pages and delete their content."}
     install:
       mac: ["npx", "-y", "@notionhq/notion-mcp-server"]
       linux: ["npx", "-y", "@notionhq/notion-mcp-server"]
@@ -523,15 +547,16 @@ servers:
     args: ["-y", "@notionhq/notion-mcp-server"]
     requires_api_key: true
     env_var: "NOTION_TOKEN"
-    env_instructions: "Create integration at https://www.notion.so/my-integrations (token starts with ntn_)"
+    env_instructions: "Create integration at https://www.notion.so/profile/integrations (token starts with ntn_). Notion no longer maintains this local server and may withdraw it. It recommends its hosted one, https://mcp.notion.com/mcp, which takes a browser OAuth sign-in that pmcp does not support or, on Business and Enterprise plans, an MCP token that a workspace owner creates"
 
   # === Cloud Storage ===
 
   google-drive:
     status: "archived_reference_package"
     transport: "local"
-    description: "Google Drive - files, folders, search, sharing, docs, sheets"
+    description: "Google Drive - files, folders, search, sharing, docs, sheets (archived: no longer maintained)"
     keywords: [google drive, gdrive, docs, sheets, files, cloud storage, google]
+    risk: {can: [], why: "It only searches and reads your files."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-gdrive"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-gdrive"]
@@ -541,45 +566,47 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-gdrive"]
     requires_api_key: true
     env_var: "GDRIVE_CREDENTIALS"
-    env_instructions: "OAuth flow required - see https://github.com/modelcontextprotocol/servers/tree/main/src/gdrive"
+    env_instructions: "OAuth flow required - see https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive. This local server is archived and no longer maintained. Google's own hosted Drive server needs an OAuth sign-in, which pmcp does not support"
 
   google-maps:
-    status: "archived_reference_package"
-    transport: "local"
-    description: "Google Maps API - geocoding, directions, places, search"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mapstools.googleapis.com/mcp"
+    package: "@modelcontextprotocol/server-google-maps"
+    headers:
+      X-Goog-Api-Key: "${GOOGLE_MAPS_API_KEY}"
+    description: "Google Maps from Google - search places, compute routes (distance and duration, no turn-by-turn directions), weather, resolve place names and Maps links (read-only; requests are billed to your project)"
     keywords: [google maps, maps, geocoding, directions, places, location, gps]
-    install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-    command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-google-maps"]
+    risk: {can: [], why: "It only looks up places, routes and weather."}
     requires_api_key: true
     env_var: "GOOGLE_MAPS_API_KEY"
-    env_instructions: "Get API key at https://console.cloud.google.com/google/maps-apis"
+    env_instructions: "Set GOOGLE_MAPS_API_KEY to a key from https://console.cloud.google.com/google/maps-apis. The Maps Experience agent tools API must be enabled in the key's project and allowed by the key's API restrictions; the APIs that the former local server used are not enough. pmcp sends the key to mapstools.googleapis.com. Google bills each request to the project and has terms for the use with language models and for attribution"
+    server_card_url: "https://developers.google.com/maps/ai/maps-experience-agent-tools"
+    declared_capabilities: [tools]
 
   # === Search & Data ===
 
   brave-search:
-    status: "archived_reference_package"
     transport: "local"
-    description: "Brave Search API - web search, local search, news"
+    description: "Brave Search API from Brave - web, local, news, image and video search, AI answers"
     keywords: [brave, search, web search, news, local search]
+    risk: {can: [], why: "It only searches the web."}
     install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
+      mac: ["npx", "-y", "@brave/brave-search-mcp-server"]
+      linux: ["npx", "-y", "@brave/brave-search-mcp-server"]
+      wsl: ["npx", "-y", "@brave/brave-search-mcp-server"]
+      windows: ["npx", "-y", "@brave/brave-search-mcp-server"]
     command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-brave-search"]
+    args: ["-y", "@brave/brave-search-mcp-server"]
     requires_api_key: true
     env_var: "BRAVE_API_KEY"
-    env_instructions: "Get API key at https://brave.com/search/api/"
+    env_instructions: "Get API key at https://brave.com/search/api/. The server is Brave's own @brave/brave-search-mcp-server. The tools search and answer questions, and change nothing; which of them work depends on your Brave plan"
 
   exa:
     description: "Exa AI search - neural search, similar pages, content extraction"
     keywords: [exa, search, neural search, ai search, semantic search]
+    risk: {can: [], why: "It only searches and reads the web; its paid agent is off unless you switch it on yourself."}
     install:
       mac: ["npx", "-y", "exa-mcp-server"]
       linux: ["npx", "-y", "exa-mcp-server"]
@@ -587,13 +614,19 @@ servers:
       windows: ["npx", "-y", "exa-mcp-server"]
     command: "npx"
     args: ["-y", "exa-mcp-server"]
+    # The vendor's list of tools to offer: "When set, replaces the defaults"
+    # (env.example in exa-labs/exa-mcp-server). It leaves out agent_run, whose
+    # runs have a price of their own.
+    extra_env:
+      ENABLED_TOOLS: "web_search_exa,web_fetch_exa"
     requires_api_key: true
     env_var: "EXA_API_KEY"
-    env_instructions: "Get API key at https://dashboard.exa.ai/api-keys"
+    env_instructions: "Get API key at https://dashboard.exa.ai/api-keys. As listed, ENABLED_TOOLS offers only search and page reading. To add the paid agent, set server_env: {exa: {ENABLED_TOOLS: \"web_search_exa,web_fetch_exa,agent_run\"}} in ~/.pmcp/manifest.yaml"
 
   firecrawl:
     description: "Firecrawl MCP - structured web crawling, scraping, and extraction"
     keywords: [firecrawl, scraping, crawling, extract]
+    risk: {can: [send, spend, delete, computer], why: "It can act on websites with logins saved in a profile, and set up and delete recurring paid checks."}
     install:
       mac: ["npx", "-y", "firecrawl-mcp"]
       linux: ["npx", "-y", "firecrawl-mcp"]
@@ -614,6 +647,7 @@ servers:
   tavily:
     description: "Tavily MCP - live web search and extraction tuned for AI workflows"
     keywords: [tavily, web search, research, extract]
+    risk: {can: [], why: "It only searches and reads the web."}
     install:
       mac: ["npx", "-y", "tavily-mcp"]
       linux: ["npx", "-y", "tavily-mcp"]
@@ -628,6 +662,7 @@ servers:
   brightdata:
     description: "Bright Data MCP - search, scraping, and browser automation"
     keywords: [bright data, brightdata, proxy, scraping, web data, web search, search, unlocker, browser automation, web research, current web, page fetch, external research]
+    risk: {can: [send, spend], why: "It can fill in and send forms on websites, and start data collections billed per record."}
     install:
       mac: ["npx", "-y", "@brightdata/mcp"]
       linux: ["npx", "-y", "@brightdata/mcp"]
@@ -637,11 +672,15 @@ servers:
     args: ["-y", "@brightdata/mcp"]
     requires_api_key: true
     env_var: "API_TOKEN"
+    further_vars:
+      BROWSER_ZONE: optional
+      SERP_ZONE: optional
+      RATE_LIMIT: optional
     # @brightdata/mcp reads API_TOKEN at runtime, but that generic name would
     # collide with any other server using API_TOKEN in the flat secret store, so
     # PMCP persists/looks up the credential under a namespaced storage key.
     secret_key: "BRIGHTDATA_API_TOKEN"
-    env_instructions: "Set API_TOKEN to your Bright Data API key (optional: WEB_UNLOCKER_ZONE, BROWSER_ZONE, PRO_MODE, GROUPS, TOOLS)"
+    env_instructions: "Set BRIGHTDATA_API_TOKEN to your Bright Data API key, which the server gets as API_TOKEN (optional: BROWSER_ZONE, SERP_ZONE, RATE_LIMIT). Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     # One GET with the key in a header; 401 is Bright Data's documented answer
     # for a key that is not valid (observed 2026-11-08, Consiliency/pmcp#487).
     auth_check:
@@ -656,8 +695,9 @@ servers:
   everart:
     status: "archived_reference_package"
     transport: "local"
-    description: "AI image generation via EverArt"
+    description: "AI image generation via EverArt (archived: no longer maintained, no replacement known)"
     keywords: [image, ai, generation, art, everart, picture, create]
+    risk: {can: [spend], why: "It makes images with your EverArt account, which can cost money."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-everart"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-everart"]
@@ -667,12 +707,13 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-everart"]
     requires_api_key: true
     env_var: "EVERART_API_KEY"
-    env_instructions: "Get API key at https://everart.ai"
+    env_instructions: "Get API key at https://everart.ai. The Model Context Protocol project archived this server in 2025, and no other EverArt MCP server is known"
 
   pangram:
     transport: "local"
     description: "Detect AI-generated text with Pangram Labs - classifies text as human-written, AI-generated, or AI-assisted, with per-class fractions and a per-segment breakdown"
     keywords: [pangram, ai detection, ai-generated, ai detector, authenticity, llm detection, text classification, human or ai, content provenance, ai text]
+    risk: {can: [send], why: "It can put the result for your text on a public web page."}
     install:
       mac: ["uvx", "pangram-mcp"]
       linux: ["uvx", "pangram-mcp"]
@@ -687,26 +728,32 @@ servers:
   # === Finance & Data ===
 
   coinmarketcap:
-    description: "Cryptocurrency market data from CoinMarketCap"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.coinmarketcap.com/mcp"
+    # The package this entry ran before. A `packages.denylist` line for it still
+    # blocks the entry.
+    package: "@shinzolabs/coinmarketcap-mcp"
+    headers:
+      X-CMC-MCP-API-KEY: "${COINMARKETCAP_API_KEY}"
+    description: "Cryptocurrency market data from CoinMarketCap (read-only; requests use up the credits of your plan)"
     keywords: [crypto, cryptocurrency, bitcoin, ethereum, market, prices, coinmarketcap]
-    install:
-      mac: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-      linux: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-      wsl: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-      windows: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-    command: "npx"
-    args: ["-y", "@shinzolabs/coinmarketcap-mcp"]
+    risk: {can: [], why: "It only reads market data."}
     requires_api_key: true
     env_var: "COINMARKETCAP_API_KEY"
-    env_instructions: "Get API key at https://coinmarketcap.com/api/ (free Basic tier available)"
+    env_instructions: "Set COINMARKETCAP_API_KEY to an API key from https://coinmarketcap.com/api/ (free Basic tier available). pmcp sends it to mcp.coinmarketcap.com. The tools read quotes, charts, on-chain metrics and news; they cannot trade or change anything, and use up the credits of the key's plan"
+    server_card_url: "https://coinmarketcap.com/api/mcp/"
+    declared_capabilities: [tools]
 
   # === AWS ===
 
   aws-kb-retrieval:
     status: "archived_reference_package"
     transport: "local"
-    description: "AWS Bedrock Knowledge Bases - RAG with AWS managed vector stores"
+    description: "AWS Bedrock Knowledge Bases - RAG with AWS managed vector stores (archived: no longer maintained)"
     keywords: [aws, bedrock, knowledge base, rag, retrieval, amazon]
+    risk: {can: [], why: "It only searches your AWS knowledge bases."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-aws-kb-retrieval"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-aws-kb-retrieval"]
@@ -716,13 +763,17 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-aws-kb-retrieval"]
     requires_api_key: true
     env_var: "AWS_ACCESS_KEY_ID"
-    env_instructions: "Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION"
+    further_vars:
+      AWS_SECRET_ACCESS_KEY: required
+      AWS_REGION: optional
+    env_instructions: "Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. This local server is archived. Its successor from AWS is awslabs.bedrock-kb-retrieval-mcp-server, which signs in with an AWS profile instead of one stored key and by default finds only knowledge bases with the tag mcp-multirag-kb=true: add an entry with another name, such as bedrock-kb, to your ~/.mcp.json with \"command\": \"uvx\", \"args\": [\"awslabs.bedrock-kb-retrieval-mcp-server\"] and \"env\": {\"AWS_PROFILE\": \"your-profile\", \"AWS_REGION\": \"us-east-1\"}"
 
   # === CRM & Sales ===
 
   hubspot:
     description: "HubSpot CRM - contacts, companies, deals, tickets, marketing workflows"
     keywords: [hubspot, crm, contacts, deals, marketing, sales, customers, pipeline]
+    risk: {can: [send, delete], why: "It can add notes and tasks, and create and overwrite customer records."}
     install:
       mac: ["npx", "-y", "@hubspot/mcp-server"]
       linux: ["npx", "-y", "@hubspot/mcp-server"]
@@ -735,8 +786,9 @@ servers:
     env_instructions: "Create private app token at https://app.hubspot.com/private-apps"
 
   salesforce:
-    description: "Salesforce CRM - SOQL queries, objects, records, flows, org metadata"
+    description: "Salesforce CRM (ended: Salesforce stopped supporting this server on 2026-11-02) - SOQL queries, objects, records, flows, org metadata"
     keywords: [salesforce, crm, soql, objects, records, apex, enterprise, sfdc]
+    risk: {can: [delete], why: "It can change and overwrite the setup of your Salesforce org and the rights of its users."}
     install:
       mac: ["npx", "-y", "@salesforce/mcp"]
       linux: ["npx", "-y", "@salesforce/mcp"]
@@ -746,7 +798,7 @@ servers:
     args: ["-y", "@salesforce/mcp"]
     requires_api_key: true
     env_var: "SF_ORG_USERNAME"
-    env_instructions: "Set SF_ORG_USERNAME; authenticate org first via Salesforce CLI (sf auth)"
+    env_instructions: "Set SF_ORG_USERNAME; authenticate org first via Salesforce CLI (sf auth). Salesforce ended this server on 2026-11-02: the package still installs but gets no fixes, see https://github.com/forcedotcom/mcp/issues/46. Salesforce's hosted MCP servers take only a browser OAuth sign-in, which pmcp does not support"
 
   # === Cloud Platforms ===
 
@@ -754,29 +806,23 @@ servers:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "https://mcp.cloudflare.com/"
-    package: "@cloudflare/mcp-server-cloudflare"
-    server_card_url: "https://developers.cloudflare.com/agents/model-context-protocol/"
-    declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"]
+    url: "https://mcp.cloudflare.com/mcp"
+    headers:
+      Authorization: "Bearer ${CLOUDFLARE_API_TOKEN}"
     description: "Cloudflare - Workers, KV, R2, D1 databases, Pages, DNS management"
     keywords: [cloudflare, workers, edge, serverless, cdn, kv, r2, d1, dns, deployment]
-    install:
-      mac: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-      linux: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-      wsl: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-      windows: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-    command: "npx"
-    args: ["-y", "@cloudflare/mcp-server-cloudflare"]
+    risk: {can: [spend, delete], why: "It can change and delete DNS records, storage, databases and running code."}
     requires_api_key: true
     env_var: "CLOUDFLARE_API_TOKEN"
-    env_instructions: "Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from https://dash.cloudflare.com/profile/api-tokens"
+    env_instructions: "Create a user or account API token at https://dash.cloudflare.com/profile/api-tokens with the permissions you need and set CLOUDFLARE_API_TOKEN. An account token also needs Account Resources: Read. Cloudflare does not accept a token with Client IP Address Filtering here"
+    package: "@cloudflare/mcp-server-cloudflare"
+    server_card_url: "https://github.com/cloudflare/mcp"
+    declared_capabilities: [tools]
 
   heroku:
     description: "Heroku Platform - apps, dynos, add-ons, pipelines, deployments"
     keywords: [heroku, deployment, apps, dynos, platform, paas, cloud, hosting, addons]
+    risk: {can: [spend, delete], why: "It can order paid add-ons, deploy and scale apps, and change or delete database content."}
     install:
       mac: ["npx", "-y", "@heroku/mcp-server"]
       linux: ["npx", "-y", "@heroku/mcp-server"]
@@ -788,81 +834,58 @@ servers:
     env_var: "HEROKU_API_KEY"
     env_instructions: "Get API key at https://dashboard.heroku.com/account"
 
+  # Vercel documents only the OAuth sign-in, for clients it knows. There is no
+  # header to send an access token in, so no credential is asked for here.
   vercel:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "https://mcp.vercel.com/"
-    description: "Vercel - projects, deployments, domains, logs, and managed app operations"
+    url: "https://mcp.vercel.com"
+    description: "Vercel (cannot connect through pmcp yet: Vercel accepts only its browser OAuth sign-in, which pmcp does not support, and no access token) - projects, deployments, domains, logs"
     keywords: [vercel, deployments, domains, hosting, nextjs, logs, projects]
-    install:
-      mac: ["npx", "-y", "@vercel/mcp-server"]
-      linux: ["npx", "-y", "@vercel/mcp-server"]
-      wsl: ["npx", "-y", "@vercel/mcp-server"]
-      windows: ["npx", "-y", "@vercel/mcp-server"]
-    command: ""
-    args: []
-    requires_api_key: true
-    env_var: "VERCEL_TOKEN"
-    env_instructions: "Set VERCEL_TOKEN; PMCP uses only the placeholder header name in manifest metadata."
-    package: "@vercel/mcp-server"
-    server_card_url: "https://vercel.com/docs/mcp"
+    risk: {can: [spend, delete], why: "It can buy domains, replace DNS records, and change and deploy your projects."}
+    requires_api_key: false
+    server_card_url: "https://vercel.com/docs/agent-resources/vercel-mcp"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${VERCEL_TOKEN}"]
 
+  # The bearer token is a service account API key. A personal API token needs
+  # Basic auth with the account's e-mail address, so it needs an own entry.
   atlassian-rovo:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "https://mcp.atlassian.com/v1/sse"
+    url: "https://mcp.atlassian.com/v2/mcp"
+    headers:
+      Authorization: "Bearer ${ATLASSIAN_API_TOKEN}"
     description: "Atlassian Rovo - Jira and Confluence work items, spaces, and knowledge"
     keywords: [atlassian, rovo, jira, confluence, issues, project-management, knowledge]
-    install:
-      mac: ["npx", "-y", "@atlassian/rovo-mcp"]
-      linux: ["npx", "-y", "@atlassian/rovo-mcp"]
-      wsl: ["npx", "-y", "@atlassian/rovo-mcp"]
-      windows: ["npx", "-y", "@atlassian/rovo-mcp"]
-    command: ""
-    args: []
+    risk: {can: [send, delete], why: "It can write comments, change Jira and Confluence content, and merge pull requests."}
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_API_TOKEN; PMCP uses only the placeholder header name in manifest metadata."
-    package: "@atlassian/rovo-mcp"
-    server_card_url: "https://www.atlassian.com/software/rovo"
+    env_instructions: "Set ATLASSIAN_API_TOKEN to a service account API key from your Atlassian admin, created with the scopes you need plus read:me and read:account. An organization admin must also turn on API token authentication for the Atlassian MCP server. A personal API token, which the jira and confluence entries take from the same variable, does not work in this entry: for one, set ATLASSIAN_BASIC_AUTH to the base64 of email:api_token and add an entry with another name, such as atlassian, to your .mcp.json with type http, url https://mcp.atlassian.com/v2/mcp and the header Authorization: Basic ${ATLASSIAN_BASIC_AUTH}"
+    server_card_url: "https://github.com/atlassian/atlassian-mcp-server"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${ATLASSIAN_API_TOKEN}"]
 
   hugging-face:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://huggingface.co/mcp"
+    headers:
+      Authorization: "Bearer ${HUGGINGFACE_TOKEN}"
     description: "Hugging Face - models, datasets, Spaces, and Hub metadata"
     keywords: [huggingface, hugging-face, models, datasets, spaces, machine-learning, ai]
-    install:
-      mac: ["npx", "-y", "@huggingface/mcp-server"]
-      linux: ["npx", "-y", "@huggingface/mcp-server"]
-      wsl: ["npx", "-y", "@huggingface/mcp-server"]
-      windows: ["npx", "-y", "@huggingface/mcp-server"]
-    command: ""
-    args: []
+    risk: {can: [send, spend, delete], why: "It can start paid jobs, publish repositories, and overwrite and delete files in them."}
     requires_api_key: true
     env_var: "HUGGINGFACE_TOKEN"
-    env_instructions: "Set HUGGINGFACE_TOKEN; PMCP uses only the placeholder header name in manifest metadata."
-    package: "@huggingface/mcp-server"
-    server_card_url: "https://huggingface.co/docs"
+    env_instructions: "Create a token at https://huggingface.co/settings/tokens and set HUGGINGFACE_TOKEN; its permissions decide which tools the server offers"
+    server_card_url: "https://github.com/huggingface/hf-mcp-server"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${HUGGINGFACE_TOKEN}"]
 
   railway:
-    description: "Railway - deploy services, manage projects, environments, databases, logs"
+    description: "Railway (deprecated local server) - deploy services, manage projects, environments, databases, logs"
     keywords: [railway, deployment, hosting, services, databases, paas, cloud, devops]
+    risk: {can: [spend, delete], why: "It can create and deploy services that cost money, and change your live projects."}
     install:
       mac: ["npx", "-y", "@railway/mcp-server"]
       linux: ["npx", "-y", "@railway/mcp-server"]
@@ -872,55 +895,68 @@ servers:
     args: ["-y", "@railway/mcp-server"]
     requires_api_key: true
     env_var: "RAILWAY_API_TOKEN"
-    env_instructions: "Create token at https://railway.app/account/tokens"
+    env_instructions: "Create token at https://railway.app/account/tokens. Railway no longer maintains this package; its MCP server is now part of the Railway CLI, 5.44.0 or later, and uses the login of that CLI: run railway login, then add an entry with another name, such as railway-cli, to your ~/.mcp.json with \"command\": \"railway\", \"args\": [\"mcp\"]. That command passes the requests to Railway's hosted server, https://mcp.railway.com, with that login; railway mcp local works without that server. The tools can change and delete what the login can"
 
+  # `neonctl mcp` writes the MCP configuration of other clients; it is no server.
+  # Neon's server is hosted, and its local package is deprecated.
   neon:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.neon.tech/mcp"
+    package: "neonctl"
+    headers:
+      Authorization: "Bearer ${NEON_API_KEY}"
     description: "Neon serverless Postgres - create and manage projects, branches, databases, SQL"
     keywords: [neon, postgres, serverless, database, sql, branching, cloud, postgresql]
-    install:
-      mac: ["npx", "-y", "neonctl@latest", "mcp"]
-      linux: ["npx", "-y", "neonctl@latest", "mcp"]
-      wsl: ["npx", "-y", "neonctl@latest", "mcp"]
-      windows: ["npx", "-y", "neonctl@latest", "mcp"]
-    command: "npx"
-    args: ["-y", "neonctl@latest", "mcp"]
+    risk: {can: [spend, delete], why: "It can create projects that cost money, and delete projects, databases and data."}
     requires_api_key: true
     env_var: "NEON_API_KEY"
-    env_instructions: "Create API key at https://console.neon.tech/app/settings/api-keys"
+    env_instructions: "Create an API key at https://console.neon.tech/app/settings/api-keys and set NEON_API_KEY. pmcp sends it to mcp.neon.tech. A personal key reaches every project you can access, and the tools can change and delete them; an organization admin can create a key for one project. For read-only access, add a neon entry to your ~/.mcp.json with type http, url https://mcp.neon.tech/mcp?readonly=true and the header Authorization: Bearer ${NEON_API_KEY}"
+    server_card_url: "https://neon.com/docs/ai/neon-mcp-server"
+    declared_capabilities: [tools]
 
+  # Azure's own sign-in is used, so no key is required. The subscription ID, if
+  # stored, is passed on as the default subscription. Microsoft documents
+  # `@latest`, which can be a pre-release.
   azure:
-    description: "Azure cloud services - Storage, Cosmos DB, Resource Manager, Service Bus"
+    description: "Azure cloud services (can create, change and delete resources with the Azure login it finds on this computer) - Storage, Cosmos DB, Resource Manager, Service Bus"
     keywords: [azure, microsoft, cloud, storage, cosmos-db, resource-manager, serverless, paas, blob]
+    risk: {can: [spend, delete], why: "It can create, change and delete Azure resources with the login found on this computer."}
     install:
-      mac: ["npx", "-y", "@azure/mcp"]
-      linux: ["npx", "-y", "@azure/mcp"]
-      wsl: ["npx", "-y", "@azure/mcp"]
-      windows: ["npx", "-y", "@azure/mcp"]
+      mac: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+      linux: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+      wsl: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+      windows: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
     command: "npx"
-    args: ["-y", "@azure/mcp"]
-    requires_api_key: true
+    args: ["-y", "@azure/mcp@latest", "server", "start"]
+    requires_api_key: false
     env_var: "AZURE_SUBSCRIPTION_ID"
-    env_instructions: "Set AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET or use az login"
+    env_instructions: "The server uses the Azure login it finds on the computer that runs pmcp, and its tools can create, change and delete resources with the rights of that login. For read-only use, add an azure entry with only \"args\": [\"--read-only\"] to your ~/.mcp.json; to keep the server off, add azure to servers.denylist in your policy. Sign in with az login, or export AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET of a service principal where the gateway starts. AZURE_SUBSCRIPTION_ID is optional and names the default subscription. Needs Node.js 22 or later. The version npm calls latest can be a pre-release"
 
   # === Payments & Finance ===
 
+  # Stripe's hosted server. Its npm package, @stripe/mcp, is no longer maintained.
   stripe:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://mcp.stripe.com"
+    package: "@stripe/mcp"
+    headers:
+      Authorization: "Bearer ${STRIPE_SECRET_KEY}"
     description: "Stripe payments - customers, charges, invoices, subscriptions, refunds"
     keywords: [stripe, payments, billing, subscriptions, invoices, commerce, fintech, checkout]
-    install:
-      mac: ["npx", "-y", "@stripe/mcp"]
-      linux: ["npx", "-y", "@stripe/mcp"]
-      wsl: ["npx", "-y", "@stripe/mcp"]
-      windows: ["npx", "-y", "@stripe/mcp"]
-    command: "npx"
-    args: ["-y", "@stripe/mcp"]
+    risk: {can: [send, spend], why: "It can refund payments, send invoices and change subscriptions."}
     requires_api_key: true
     env_var: "STRIPE_SECRET_KEY"
-    env_instructions: "Get secret key at https://dashboard.stripe.com/apikeys (starts with sk_)"
+    env_instructions: "Set STRIPE_SECRET_KEY to an agent API key: create a key at https://dashboard.stripe.com/apikeys, choose 'Giving an AI agent access to operate your account' and grant only the permissions you need. From 2027-01-11 Stripe's server refuses full-access secret keys and restricted keys that are not agent keys. See https://docs.stripe.com/keys#agent-keys"
+    server_card_url: "https://docs.stripe.com/mcp"
+    declared_capabilities: [tools]
 
   xero:
     description: "Xero accounting - invoices, contacts, accounts, financial data, tax"
     keywords: [xero, accounting, invoices, finance, bookkeeping, tax, payments, erp]
+    risk: {can: [spend, delete], why: "It can record payments and create and change invoices in your accounts."}
     install:
       mac: ["npx", "-y", "@xeroapi/xero-mcp-server"]
       linux: ["npx", "-y", "@xeroapi/xero-mcp-server"]
@@ -930,27 +966,34 @@ servers:
     args: ["-y", "@xeroapi/xero-mcp-server"]
     requires_api_key: true
     env_var: "XERO_CLIENT_ID"
-    env_instructions: "Set XERO_CLIENT_ID and XERO_CLIENT_SECRET from https://developer.xero.com/myapps"
+    further_vars:
+      XERO_CLIENT_SECRET: optional
+    env_instructions: "Set XERO_CLIENT_ID and XERO_CLIENT_SECRET from https://developer.xero.com/myapps. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Without the secret the server starts only if you export XERO_CLIENT_BEARER_TOKEN"
 
+  # @paypal/agent-toolkit, which this entry ran, is a library without a command.
   paypal:
     description: "PayPal payments - orders, subscriptions, invoices, transaction history"
     keywords: [paypal, payments, transactions, orders, subscriptions, billing, commerce, fintech]
+    risk: {can: [send, spend], why: "It can take payments for orders, refund them and send invoices."}
     install:
-      mac: ["npx", "-y", "@paypal/agent-toolkit"]
-      linux: ["npx", "-y", "@paypal/agent-toolkit"]
-      wsl: ["npx", "-y", "@paypal/agent-toolkit"]
-      windows: ["npx", "-y", "@paypal/agent-toolkit"]
+      mac: ["npx", "-y", "@paypal/mcp", "--tools=all"]
+      linux: ["npx", "-y", "@paypal/mcp", "--tools=all"]
+      wsl: ["npx", "-y", "@paypal/mcp", "--tools=all"]
+      windows: ["npx", "-y", "@paypal/mcp", "--tools=all"]
     command: "npx"
-    args: ["-y", "@paypal/agent-toolkit"]
+    args: ["-y", "@paypal/mcp", "--tools=all"]
     requires_api_key: true
-    env_var: "PAYPAL_CLIENT_ID"
-    env_instructions: "Set PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET from https://developer.paypal.com/dashboard"
+    env_var: "PAYPAL_ACCESS_TOKEN"
+    env_instructions: "Set PAYPAL_ACCESS_TOKEN to an access token, not to a client ID or secret: request one from PayPal's /v1/oauth2/token with the client ID and secret of your app at https://developer.paypal.com/dashboard. It expires after some hours; then set a new one and restart the server. The server uses PayPal's sandbox unless PAYPAL_ENVIRONMENT is PRODUCTION: for live data put server_env: {paypal: {PAYPAL_ENVIRONMENT: PRODUCTION}} in ~/.pmcp/manifest.yaml. All of its tools are on, also those that create orders and refunds"
 
   # === Communication ===
 
+  # pmcp puts no secret into arguments, and this server reads it from nowhere
+  # else, so no credential is asked for here.
   twilio:
-    description: "Twilio communications - SMS, voice calls, phone numbers, messaging services"
+    description: "Twilio communications (cannot start as listed: Twilio's server takes its key only on its command line, which pmcp does not fill in) - SMS, voice calls, phone numbers, messaging services"
     keywords: [twilio, sms, messaging, voice, calls, phone, communication, whatsapp, api]
+    risk: {can: [send, spend], why: "It can send text messages, make calls and buy phone numbers at your cost."}
     install:
       mac: ["npx", "-y", "@twilio-alpha/mcp"]
       linux: ["npx", "-y", "@twilio-alpha/mcp"]
@@ -958,13 +1001,13 @@ servers:
       windows: ["npx", "-y", "@twilio-alpha/mcp"]
     command: "npx"
     args: ["-y", "@twilio-alpha/mcp"]
-    requires_api_key: true
-    env_var: "TWILIO_ACCOUNT_SID"
-    env_instructions: "Set TWILIO_ACCOUNT_SID, TWILIO_API_KEY, TWILIO_API_SECRET from https://console.twilio.com"
+    requires_api_key: false
+    env_instructions: "This entry cannot start as listed: Twilio's server reads no variables. It takes ACCOUNT_SID/API_KEY:API_SECRET as an argument, where other users of the computer can see the secret in the process list. If you accept that, add a twilio entry with only that text in args to ~/.mcp.json, not to the .mcp.json of a project. Twilio calls this server a proof of concept"
 
   telnyx:
     description: "Telnyx communications - voice calls, SMS/MMS, phone numbers, messaging profiles"
     keywords: [telnyx, sms, mms, voice, calls, phone, numbers, messaging, telephony, communication, api]
+    risk: {can: [send, spend], why: "It can send text messages, make calls and buy phone numbers at your cost."}
     install:
       mac: ["npx", "-y", "telnyx-mcp"]
       linux: ["npx", "-y", "telnyx-mcp"]
@@ -974,11 +1017,16 @@ servers:
     args: ["-y", "telnyx-mcp"]
     requires_api_key: true
     env_var: "TELNYX_API_KEY"
-    env_instructions: "Set TELNYX_API_KEY from https://portal.telnyx.com/#/app/api-keys. TELNYX_PUBLIC_KEY, TELNYX_CLIENT_ID and TELNYX_CLIENT_SECRET are also supported for webhook verification and OAuth."
+    further_vars:
+      TELNYX_PUBLIC_KEY: optional
+      TELNYX_CLIENT_ID: optional
+      TELNYX_CLIENT_SECRET: optional
+    env_instructions: "Set TELNYX_API_KEY from https://portal.telnyx.com/#/app/api-keys. TELNYX_PUBLIC_KEY, TELNYX_CLIENT_ID and TELNYX_CLIENT_SECRET are also supported for webhook verification and OAuth. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   mailgun:
     description: "Mailgun email API - send emails, manage domains, mailing lists, templates"
     keywords: [mailgun, email, sending, transactional, smtp, domains, templates, api]
+    risk: {can: [send, delete], why: "It can send e-mail from your domains, and overwrite mailing lists and templates."}
     install:
       mac: ["npx", "-y", "@mailgun/mcp-server"]
       linux: ["npx", "-y", "@mailgun/mcp-server"]
@@ -991,8 +1039,9 @@ servers:
     env_instructions: "Get API key at https://app.mailgun.com/settings/api_security"
 
   line:
-    description: "LINE messaging - send messages, manage channels via LINE Messaging API"
+    description: "LINE messaging - send messages to one user or to every follower, manage rich menus via LINE Messaging API"
     keywords: [line, messaging, chatbot, japan, notifications, push-messages, mobile, api]
+    risk: {can: [send, delete], why: "It can send messages from your LINE account, also to all followers at once, and delete menus."}
     install:
       mac: ["npx", "-y", "@line/line-bot-mcp-server"]
       linux: ["npx", "-y", "@line/line-bot-mcp-server"]
@@ -1001,14 +1050,19 @@ servers:
     command: "npx"
     args: ["-y", "@line/line-bot-mcp-server"]
     requires_api_key: true
-    env_var: "LINE_CHANNEL_ACCESS_TOKEN"
-    env_instructions: "Set LINE_CHANNEL_ACCESS_TOKEN and LINE_CHANNEL_SECRET from https://developers.line.biz"
+    # The server reads only CHANNEL_ACCESS_TOKEN. Other services use that name
+    # too, so pmcp stores, looks up and names only the secret_key.
+    env_var: "CHANNEL_ACCESS_TOKEN"
+    secret_key: "LINE_CHANNEL_ACCESS_TOKEN"
+    env_var_generic: true
+    env_instructions: "Issue a long-lived channel access token for your Messaging API channel at https://developers.line.biz/console/ and store it as LINE_CHANNEL_ACCESS_TOKEN. The server works on your live LINE Official Account: its broadcast tools send a message to every follower. The channel secret is not used. Needs Node.js 22 or later"
 
   # === Databases ===
 
   mysql:
     description: "MySQL database - execute queries, inspect schemas, manage tables and data"
     keywords: [mysql, database, sql, queries, tables, relational, rdbms, mariadb]
+    risk: {can: [], why: "It only reads data, unless you switch on writing yourself."}
     install:
       mac: ["npx", "-y", "@benborla29/mcp-server-mysql"]
       linux: ["npx", "-y", "@benborla29/mcp-server-mysql"]
@@ -1018,11 +1072,17 @@ servers:
     args: ["-y", "@benborla29/mcp-server-mysql"]
     requires_api_key: true
     env_var: "MYSQL_HOST"
-    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE"
+    further_vars:
+      MYSQL_PORT: optional
+      MYSQL_USER: optional
+      MYSQL_PASS: optional
+      MYSQL_DB: optional
+    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. The server only reads unless you turn on writing"
 
   mongodb:
     description: "MongoDB (official) - query collections, run aggregations, and manage Atlas clusters"
     keywords: [mongodb, nosql, documents, collections, database, aggregation, atlas, queries]
+    risk: {can: [spend, delete], why: "It can change and delete data, drop collections, and create clusters that cost money."}
     install:
       mac: ["npx", "-y", "mongodb-mcp-server"]
       linux: ["npx", "-y", "mongodb-mcp-server"]
@@ -1032,12 +1092,16 @@ servers:
     args: ["-y", "mongodb-mcp-server"]
     requires_api_key: true
     env_var: "MDB_MCP_CONNECTION_STRING"
-    env_instructions: "Set MDB_MCP_CONNECTION_STRING (mongodb+srv://...) or MDB_MCP_API_CLIENT_ID/SECRET for Atlas admin"
+    further_vars:
+      MDB_MCP_API_CLIENT_ID: optional
+      MDB_MCP_API_CLIENT_SECRET: optional
+    env_instructions: "Set MDB_MCP_CONNECTION_STRING (mongodb+srv://...) and, for the Atlas admin tools, MDB_MCP_API_CLIENT_ID and MDB_MCP_API_CLIENT_SECRET. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     package: "mongodb-mcp-server"
 
   clickhouse:
     description: "ClickHouse analytical database - SQL queries, schemas, data warehouse analysis"
     keywords: [clickhouse, analytics, olap, sql, database, time-series, columnar, data-warehouse]
+    risk: {can: [], why: "It only reads data, unless you switch on writing yourself."}
     install:
       mac: ["uvx", "mcp-clickhouse"]
       linux: ["uvx", "mcp-clickhouse"]
@@ -1047,11 +1111,16 @@ servers:
     args: ["mcp-clickhouse"]
     requires_api_key: true
     env_var: "CLICKHOUSE_HOST"
-    env_instructions: "Set CLICKHOUSE_HOST, CLICKHOUSE_PORT (8443), CLICKHOUSE_USER, CLICKHOUSE_PASSWORD"
+    further_vars:
+      CLICKHOUSE_USER: optional
+      CLICKHOUSE_PASSWORD: optional
+      CLICKHOUSE_PORT: optional
+    env_instructions: "Set CLICKHOUSE_HOST, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD and, if it is not 8443, CLICKHOUSE_PORT. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   neo4j:
     description: "Neo4j graph database - Cypher queries, node/relationship traversal, graph schemas"
     keywords: [neo4j, graph-database, cypher, nodes, relationships, knowledge-graph, network, graph]
+    risk: {can: [delete], why: "It can change and delete data in your graph database."}
     install:
       mac: ["uvx", "mcp-neo4j-cypher"]
       linux: ["uvx", "mcp-neo4j-cypher"]
@@ -1061,11 +1130,15 @@ servers:
     args: ["mcp-neo4j-cypher"]
     requires_api_key: true
     env_var: "NEO4J_URL"
-    env_instructions: "Set NEO4J_URL (bolt://localhost:7687), NEO4J_USERNAME, NEO4J_PASSWORD"
+    further_vars:
+      NEO4J_USERNAME: optional
+      NEO4J_PASSWORD: optional
+    env_instructions: "Set NEO4J_URL (bolt://localhost:7687), NEO4J_USERNAME, NEO4J_PASSWORD. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   meilisearch:
-    description: "Meilisearch - full-text and semantic search, index management, document storage"
+    description: "Meilisearch (local server, no longer maintained by Meilisearch) - full-text and semantic search, index management, document storage"
     keywords: [meilisearch, search, full-text, indexing, semantic-search, documents, relevance]
+    risk: {can: [delete], why: "It can delete indexes and access keys, and change documents and settings."}
     install:
       mac: ["uvx", "meilisearch-mcp"]
       linux: ["uvx", "meilisearch-mcp"]
@@ -1075,27 +1148,33 @@ servers:
     args: ["meilisearch-mcp"]
     requires_api_key: true
     env_var: "MEILI_HTTP_ADDR"
-    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY"
+    further_vars:
+      MEILI_MASTER_KEY: optional
+    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Meilisearch no longer maintains this local server. Its replacement is built into Meilisearch 1.54 and later, at /mcp of your instance, and is an experimental feature you have to enable there. It only searches, and it speaks only MCP 2026-07-28, which pmcp uses only for the one server you opt in: see 'Modern downstream peer' in pmcp's README"
 
   # === DevOps & CI/CD ===
 
   circleci:
-    description: "CircleCI CI/CD - trigger pipelines, view logs, diagnose build failures"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.circleci.com/v1/mcp"
+    package: "@circleci/mcp-server-circleci"
+    headers:
+      Authorization: "Bearer ${CIRCLECI_CLOUD_TOKEN}"
+    description: "CircleCI CI/CD - view pipelines, logs and test results, diagnose build failures, rerun and cancel workflows (CircleCI cloud only)"
     keywords: [circleci, ci-cd, pipelines, builds, testing, deployment, devops, automation]
-    install:
-      mac: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-      linux: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-      wsl: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-      windows: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-    command: "npx"
-    args: ["-y", "@circleci/mcp-server-circleci@latest"]
+    risk: {can: [spend], why: "It can cancel builds and run them again, which uses paid credits and may deploy."}
     requires_api_key: true
-    env_var: "CIRCLECI_TOKEN"
-    env_instructions: "Create personal API token at https://app.circleci.com/settings/user/tokens"
+    env_var: "CIRCLECI_CLOUD_TOKEN"
+    env_instructions: "Set CIRCLECI_CLOUD_TOKEN to a personal API token from https://app.circleci.com/settings/user/tokens. pmcp sends it to mcp.circleci.com. CIRCLECI_TOKEN and CIRCLECI_BASE_URL are not used. A token with the Read level keeps the tools from changing anything; with more, they can rerun and cancel workflows. This is CircleCI's cloud only: do not store the token of a self-hosted CircleCI server under this name. For a self-hosted server, add circleci to servers.denylist in your policy, and an entry with another name, such as my-circleci, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@circleci/mcp-server-circleci@latest\"] and \"env\": {\"CIRCLECI_BASE_URL\": \"https://your-server\", \"CIRCLECI_TOKEN\": \"your-token\"}. Without the address, that package sends the token to CircleCI's cloud. CircleCI no longer maintains it and advises against running it with a token"
+    server_card_url: "https://circleci.com/docs/guides/toolkit/connecting-to-the-circleci-mcp-server/"
+    declared_capabilities: [tools]
 
   argocd:
     description: "Argo CD GitOps - manage applications, sync operations, rollbacks, deployment status"
     keywords: [argocd, gitops, kubernetes, continuous-delivery, deployments, helm, devops, cd]
+    risk: {can: [delete], why: "It can deploy, change and delete the applications in your clusters."}
     install:
       mac: ["npx", "-y", "argocd-mcp"]
       linux: ["npx", "-y", "argocd-mcp"]
@@ -1105,11 +1184,14 @@ servers:
     args: ["-y", "argocd-mcp"]
     requires_api_key: true
     env_var: "ARGOCD_BASE_URL"
-    env_instructions: "Set ARGOCD_BASE_URL (e.g. https://argocd.example.com) and ARGOCD_API_TOKEN"
+    further_vars:
+      ARGOCD_API_TOKEN: optional
+    env_instructions: "Set ARGOCD_BASE_URL (e.g. https://argocd.example.com) and ARGOCD_API_TOKEN. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   kubernetes:
     description: "Kubernetes cluster management - pods, deployments, services, namespaces via MCP"
     keywords: [kubernetes, k8s, pods, deployments, services, containers, orchestration, cluster, helm]
+    risk: {can: [delete, computer], why: "It can change and delete everything in your cluster that you can, and run commands there."}
     install:
       mac: ["npx", "-y", "mcp-server-kubernetes"]
       linux: ["npx", "-y", "mcp-server-kubernetes"]
@@ -1123,6 +1205,7 @@ servers:
   postman:
     description: "Postman API platform - collections, environments, execute requests, API testing"
     keywords: [postman, api, collections, testing, rest, requests, workspace, api-testing, endpoints]
+    risk: {can: [send, delete], why: "It can overwrite collections, publish mock servers and send the requests in a collection."}
     install:
       mac: ["npx", "-y", "@postman/postman-mcp-server"]
       linux: ["npx", "-y", "@postman/postman-mcp-server"]
@@ -1137,6 +1220,7 @@ servers:
   eslint:
     description: "ESLint JavaScript/TypeScript linting - lint code, explain rules, suggest fixes"
     keywords: [eslint, linting, javascript, typescript, code-quality, static-analysis, rules, lint]
+    risk: {can: [], why: "It only checks code, with the rules of your project."}
     install:
       mac: ["npx", "-y", "@eslint/mcp"]
       linux: ["npx", "-y", "@eslint/mcp"]
@@ -1149,6 +1233,7 @@ servers:
   index-it-mcp:
     description: "Local-first code indexer - symbol lookup, full-text and semantic search across 48 languages, real-time file watching"
     keywords: [code-search, indexing, symbols, tree-sitter, semantic-search, code-intelligence, repositories, local-first, ctags, code-index, full-text-search, multi-language]
+    risk: {can: [], why: "It reads your code to build a search index, and can send code to an AI provider you set a key for."}
     install:
       mac: ["uvx", "--from", "index-it-mcp", "index-it-mcp", "stdio"]
       linux: ["uvx", "--from", "index-it-mcp", "index-it-mcp", "stdio"]
@@ -1163,6 +1248,7 @@ servers:
   jira:
     description: "Jira issue tracking - list projects, search issues, create and update tickets"
     keywords: [jira, atlassian, issues, tickets, project-management, sprints, agile, bug-tracking]
+    risk: {can: [send, delete], why: "It can write comments, and change and delete issues and other Jira content."}
     install:
       mac: ["npx", "-y", "@aashari/mcp-server-atlassian-jira"]
       linux: ["npx", "-y", "@aashari/mcp-server-atlassian-jira"]
@@ -1172,11 +1258,15 @@ servers:
     args: ["-y", "@aashari/mcp-server-atlassian-jira"]
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens"
+    further_vars:
+      ATLASSIAN_SITE_NAME: optional
+      ATLASSIAN_USER_EMAIL: optional
+    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
 
   confluence:
     description: "Confluence wiki - search spaces, read and create pages, manage content"
     keywords: [confluence, atlassian, wiki, documentation, pages, spaces, knowledge-base]
+    risk: {can: [send, delete], why: "It can write comments, and change and delete pages and other Confluence content."}
     install:
       mac: ["npx", "-y", "@aashari/mcp-server-atlassian-confluence"]
       linux: ["npx", "-y", "@aashari/mcp-server-atlassian-confluence"]
@@ -1186,11 +1276,15 @@ servers:
     args: ["-y", "@aashari/mcp-server-atlassian-confluence"]
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens"
+    further_vars:
+      ATLASSIAN_SITE_NAME: optional
+      ATLASSIAN_USER_EMAIL: optional
+    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
 
   asana:
     description: "Asana project management - tasks, projects, teams, workspaces, assignments"
     keywords: [asana, tasks, projects, teams, productivity, project-management, workflows, deadlines]
+    risk: {can: [send, delete], why: "It can write comments, change projects, and delete tasks and sections."}
     install:
       mac: ["npx", "-y", "@roychri/mcp-server-asana"]
       linux: ["npx", "-y", "@roychri/mcp-server-asana"]
@@ -1200,11 +1294,12 @@ servers:
     args: ["-y", "@roychri/mcp-server-asana"]
     requires_api_key: true
     env_var: "ASANA_ACCESS_TOKEN"
-    env_instructions: "Create personal access token at https://app.asana.com/0/my-apps"
+    env_instructions: "Create personal access token at https://app.asana.com/0/my-apps. This is a community server. Asana's own hosted server, https://mcp.asana.com/v2/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   clickup:
-    description: "ClickUp - tasks, documents, spaces, lists, folders, team management"
+    description: "ClickUp - tasks, documents, spaces, lists, folders, team management (third-party server that needs a paid license)"
     keywords: [clickup, tasks, projects, productivity, workspaces, lists, docs, project-management]
+    risk: {can: [send, delete], why: "It can write comments, and change and delete tasks."}
     install:
       mac: ["npx", "-y", "@taazkareem/clickup-mcp-server@latest"]
       linux: ["npx", "-y", "@taazkareem/clickup-mcp-server@latest"]
@@ -1214,25 +1309,33 @@ servers:
     args: ["-y", "@taazkareem/clickup-mcp-server@latest"]
     requires_api_key: true
     env_var: "CLICKUP_API_KEY"
-    env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps"
+    further_vars:
+      CLICKUP_TEAM_ID: optional
+      CLICKUP_MCP_LICENSE_KEY: optional
+    env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps, and CLICKUP_MCP_LICENSE_KEY, a license you buy from the server's author. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Needs Node.js 18 to 22. ClickUp's own hosted server, https://mcp.clickup.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
+  # Todoist's own package; https://github.com/todoist/todoist-mcp
+  # It has two executables, neither named after the package, so npx needs `-p`.
   todoist:
     description: "Todoist task manager - create, update, complete tasks, projects, labels"
     keywords: [todoist, tasks, todo, productivity, projects, reminders, gtd, task-management]
+    risk: {can: [send, delete], why: "It can write comments, assign tasks to others, and change and delete tasks and projects."}
     install:
-      mac: ["npx", "-y", "mcp-server-todoist"]
-      linux: ["npx", "-y", "mcp-server-todoist"]
-      wsl: ["npx", "-y", "mcp-server-todoist"]
-      windows: ["npx", "-y", "mcp-server-todoist"]
+      mac: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
+      linux: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
+      wsl: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
+      windows: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
     command: "npx"
-    args: ["-y", "mcp-server-todoist"]
+    args: ["-y", "-p", "@todoist/mcp", "todoist-mcp"]
     requires_api_key: true
-    env_var: "TODOIST_API_TOKEN"
-    env_instructions: "Get API token at https://app.todoist.com/app/settings/integrations/developer"
+    env_var: "TODOIST_API_KEY"
+    env_instructions: "Copy your API token from https://app.todoist.com/app/settings/integrations/developer and set TODOIST_API_KEY. Needs Node.js 24 or later"
+    package: "@todoist/mcp"
 
   plane:
     description: "Plane open-source project management - issues, cycles, modules, projects"
     keywords: [plane, project-management, issues, cycles, sprints, open-source, agile, workspace]
+    risk: {can: [send, delete], why: "It can write comments, and change and delete work items and whole projects."}
     install:
       mac: ["uvx", "plane-mcp-server", "stdio"]
       linux: ["uvx", "plane-mcp-server", "stdio"]
@@ -1242,13 +1345,16 @@ servers:
     args: ["plane-mcp-server", "stdio"]
     requires_api_key: true
     env_var: "PLANE_API_KEY"
-    env_instructions: "Set PLANE_API_KEY and PLANE_WORKSPACE_SLUG from your Plane workspace settings"
+    further_vars:
+      PLANE_WORKSPACE_SLUG: required
+    env_instructions: "Set PLANE_API_KEY and PLANE_WORKSPACE_SLUG from your Plane workspace settings. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Design & Media ===
 
   figma:
     description: "Figma design tool - read design files, inspect components, export assets"
     keywords: [figma, design, ui, ux, components, assets, prototyping, design-system, svg]
+    risk: {can: [send], why: "It can post comments and replies on your Figma files."}
     install:
       mac: ["npx", "-y", "figma-mcp"]
       linux: ["npx", "-y", "figma-mcp"]
@@ -1258,11 +1364,12 @@ servers:
     args: ["-y", "figma-mcp"]
     requires_api_key: true
     env_var: "FIGMA_API_KEY"
-    env_instructions: "Create personal access token at https://www.figma.com/settings under 'Personal access tokens'"
+    env_instructions: "Create personal access token at https://www.figma.com/settings under 'Personal access tokens'. This is a community server without a new version since May 2025; it reads files and can post comments. Figma's own hosted server, https://mcp.figma.com/mcp, needs an OAuth sign-in and admits only the clients Figma lists, so pmcp cannot use it"
 
   miro:
     description: "Miro whiteboard - create boards, sticky notes, frames, shapes, diagrams"
     keywords: [miro, whiteboard, diagrams, collaboration, brainstorming, sticky-notes, boards, canvas]
+    risk: {can: [send, delete], why: "It can share boards with others, and change and delete whole boards."}
     install:
       mac: ["npx", "-y", "@k-jarzyna/mcp-miro"]
       linux: ["npx", "-y", "@k-jarzyna/mcp-miro"]
@@ -1272,11 +1379,12 @@ servers:
     args: ["-y", "@k-jarzyna/mcp-miro"]
     requires_api_key: true
     env_var: "MIRO_ACCESS_TOKEN"
-    env_instructions: "Create app and get access token at https://miro.com/app/settings/user-profile/apps"
+    env_instructions: "Create app and get access token at https://miro.com/app/settings/user-profile/apps. This is a community server. Miro's own hosted server, https://mcp.miro.com/, needs an OAuth sign-in, which pmcp does not support"
 
   excalidraw:
     description: "Excalidraw whiteboard - create and edit hand-drawn diagrams and scenes"
     keywords: [excalidraw, whiteboard, diagram, drawing, sketch, canvas, scene, shapes, app]
+    risk: {can: [], why: "It only makes drawings of its own."}
     install: {}
     transport: "streamable-http"
     url: "https://mcp.excalidraw.com"
@@ -1287,6 +1395,7 @@ servers:
   mux:
     description: "Mux video API - manage video assets, live streams, transcoding, analytics"
     keywords: [mux, video, streaming, media, transcoding, playback, live-stream, hls, encoding]
+    risk: {can: [spend, delete], why: "It can delete videos, and create videos and live streams that cost money."}
     install:
       mac: ["npx", "-y", "@mux/mcp"]
       linux: ["npx", "-y", "@mux/mcp"]
@@ -1296,11 +1405,14 @@ servers:
     args: ["-y", "@mux/mcp"]
     requires_api_key: true
     env_var: "MUX_TOKEN_ID"
-    env_instructions: "Set MUX_TOKEN_ID and MUX_TOKEN_SECRET from https://dashboard.mux.com/settings/access-tokens"
+    further_vars:
+      MUX_TOKEN_SECRET: optional
+    env_instructions: "Set MUX_TOKEN_ID and MUX_TOKEN_SECRET from https://dashboard.mux.com/settings/access-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   elevenlabs:
-    description: "ElevenLabs text-to-speech - generate audio, clone voices, sound effects"
+    description: "ElevenLabs text-to-speech (local server, no longer maintained by ElevenLabs) - generate audio, clone voices, sound effects"
     keywords: [elevenlabs, tts, text-to-speech, voice, audio, speech, ai-voice, synthesis, narration]
+    risk: {can: [send, spend], why: "It can make phone calls, copy voices and create audio at your cost."}
     install:
       mac: ["uvx", "elevenlabs-mcp"]
       linux: ["uvx", "elevenlabs-mcp"]
@@ -1310,27 +1422,31 @@ servers:
     args: ["elevenlabs-mcp"]
     requires_api_key: true
     env_var: "ELEVENLABS_API_KEY"
-    env_instructions: "Get API key at https://elevenlabs.io/app/settings/api-keys"
+    env_instructions: "Get API key at https://elevenlabs.io/app/settings/api-keys. ElevenLabs no longer maintains this local server. It recommends its hosted one, https://api.elevenlabs.io/v1/mcp, which takes a browser OAuth sign-in that pmcp does not support"
 
   # === Monitoring & Observability ===
 
   datadog:
-    description: "Datadog observability - metrics, logs, traces, dashboards, monitors, incidents"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.datadoghq.com/v1/mcp"
+    package: "@winor30/mcp-server-datadog"
+    headers:
+      Authorization: "Bearer ${DATADOG_US1_ACCESS_TOKEN}"
+    description: "Datadog observability - metrics, logs, traces, dashboards, monitors, incidents (Datadog site US1 as listed)"
     keywords: [datadog, monitoring, observability, metrics, logs, traces, apm, alerts, dashboards]
-    install:
-      mac: ["npx", "-y", "@winor30/mcp-server-datadog"]
-      linux: ["npx", "-y", "@winor30/mcp-server-datadog"]
-      wsl: ["npx", "-y", "@winor30/mcp-server-datadog"]
-      windows: ["npx", "-y", "@winor30/mcp-server-datadog"]
-    command: "npx"
-    args: ["-y", "@winor30/mcp-server-datadog"]
+    risk: {can: [delete], why: "It can change and delete notebooks, dashboards and other content of your account."}
     requires_api_key: true
-    env_var: "DATADOG_API_KEY"
-    env_instructions: "Set DATADOG_API_KEY and DATADOG_APP_KEY from https://app.datadoghq.com/organization-settings/api-keys"
+    env_var: "DATADOG_US1_ACCESS_TOKEN"
+    env_instructions: "Only for the Datadog site US1 (app.datadoghq.com): set DATADOG_US1_ACCESS_TOKEN to a personal or service access token, created under Personal Settings > Access Tokens or for a service account. pmcp sends it to mcp.datadoghq.com. DATADOG_API_KEY and DATADOG_APP_KEY are not used. The token needs the scope mcp_read and the read scopes of the data you want. Leave out mcp_write and all other write scopes to keep the tools from changing anything; with them they can, for example, create, edit and delete notebooks. For another site, add an entry with another name, such as datadog-eu, to your ~/.mcp.json with type http, that site's url, such as https://mcp.datadoghq.eu/v1/mcp or https://mcp.us3.datadoghq.com/v1/mcp, and the header Authorization: Bearer ${DATADOG_EU_ACCESS_TOKEN}, with a variable name of your own. Datadog does not offer this server for its government sites"
+    server_card_url: "https://docs.datadoghq.com/mcp_server/setup/"
+    declared_capabilities: [tools]
 
   grafana:
     description: "Grafana dashboards - query metrics, logs, alerts, datasources, annotations"
     keywords: [grafana, dashboards, metrics, monitoring, visualization, alerts, observability, prometheus]
+    risk: {can: [send, delete], why: "It can change and overwrite dashboards and alerts, delete notebooks, and report incidents."}
     install:
       mac: ["uvx", "mcp-grafana"]
       linux: ["uvx", "mcp-grafana"]
@@ -1340,11 +1456,14 @@ servers:
     args: ["mcp-grafana"]
     requires_api_key: true
     env_var: "GRAFANA_URL"
-    env_instructions: "Set GRAFANA_URL (e.g. http://localhost:3000) and GRAFANA_SERVICE_ACCOUNT_TOKEN"
+    further_vars:
+      GRAFANA_SERVICE_ACCOUNT_TOKEN: optional
+    env_instructions: "Set GRAFANA_URL (e.g. http://localhost:3000) and GRAFANA_SERVICE_ACCOUNT_TOKEN. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   dynatrace:
-    description: "Dynatrace AIOps - metrics, logs, problems, synthetic tests, topology data"
+    description: "Dynatrace AIOps (deprecated local server) - metrics, logs, problems, synthetic tests, topology data"
     keywords: [dynatrace, observability, monitoring, apm, metrics, problems, aiops, logs, traces]
+    risk: {can: [send], why: "It can send e-mail and Slack messages."}
     install:
       mac: ["npx", "-y", "@dynatrace-oss/dynatrace-mcp-server"]
       linux: ["npx", "-y", "@dynatrace-oss/dynatrace-mcp-server"]
@@ -1354,41 +1473,48 @@ servers:
     args: ["-y", "@dynatrace-oss/dynatrace-mcp-server"]
     requires_api_key: true
     env_var: "DYNATRACE_ENV_URL"
-    env_instructions: "Set DYNATRACE_ENV_URL (https://xxx.live.dynatrace.com) and DYNATRACE_API_TOKEN"
+    env_instructions: "Dynatrace no longer maintains this package. It reads DT_ENVIRONMENT (https://xxx.apps.dynatrace.com), not DYNATRACE_ENV_URL or DYNATRACE_API_TOKEN, so it does not work as listed. Use the server that Dynatrace hosts in your environment: add an entry with another name, such as my-dynatrace, to your ~/.mcp.json with type http, url https://<environment>.apps.dynatrace.com/platform-reserved/mcp-gateway/v0.1/servers/dynatrace-mcp/mcp and the header Authorization: Bearer ${DT_PLATFORM_TOKEN}, and store a Dynatrace platform token under that name"
 
   langfuse:
-    description: "Langfuse LLM observability - prompts, traces, usage analytics, model performance"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://cloud.langfuse.com/api/public/mcp"
+    package: "langfuse-mcp"
+    headers:
+      Authorization: "Bearer ${LANGFUSE_EU_SECRET_KEY}"
+    description: "Langfuse LLM observability - prompts, traces, usage analytics, model performance (Langfuse Cloud EU as listed; can change prompts and other project data)"
     keywords: [langfuse, llm, observability, prompts, traces, analytics, monitoring, ai, evals]
-    install:
-      mac: ["npx", "-y", "langfuse-mcp"]
-      linux: ["npx", "-y", "langfuse-mcp"]
-      wsl: ["npx", "-y", "langfuse-mcp"]
-      windows: ["npx", "-y", "langfuse-mcp"]
-    command: "npx"
-    args: ["-y", "langfuse-mcp"]
+    risk: {can: [delete], why: "It can change prompts, and delete dashboards, evaluators and other project data."}
     requires_api_key: true
-    env_var: "LANGFUSE_PUBLIC_KEY"
-    env_instructions: "Set LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASEURL from https://cloud.langfuse.com/settings"
+    env_var: "LANGFUSE_EU_SECRET_KEY"
+    env_instructions: "Only for Langfuse Cloud EU (cloud.langfuse.com): set LANGFUSE_EU_SECRET_KEY to a secret key (sk-lf-...) from the API keys in your project's settings. pmcp sends it to cloud.langfuse.com. LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY and LANGFUSE_BASE_URL are not used. The tools can read and write; to limit them, use a project key with restricted permissions, see https://langfuse.com/docs/administration/rbac#api-key-permissions. An organization key reaches all projects of the organization. For another region or your own Langfuse, add an entry with another name, such as langfuse-us, to your ~/.mcp.json with type http, url https://us.cloud.langfuse.com/api/public/mcp or https://<your-langfuse>/api/public/mcp and the header Authorization: Bearer ${LANGFUSE_US_SECRET_KEY}, with a variable name of your own"
+    server_card_url: "https://langfuse.com/docs/api-and-data-platform/features/mcp-server"
+    declared_capabilities: [tools]
 
   # === CMS & Content ===
 
   airtable:
-    description: "Airtable database/spreadsheet - read, create, update, delete records across bases"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.airtable.com/mcp"
+    package: "airtable-mcp-server"
+    headers:
+      Authorization: "Bearer ${AIRTABLE_API_KEY}"
+    description: "Airtable database/spreadsheet - read, create, update, delete records across bases (can also change bases, fields and automations, and delete whole tables)"
     keywords: [airtable, database, spreadsheet, records, bases, tables, no-code, data, grid]
-    install:
-      mac: ["npx", "-y", "airtable-mcp-server"]
-      linux: ["npx", "-y", "airtable-mcp-server"]
-      wsl: ["npx", "-y", "airtable-mcp-server"]
-      windows: ["npx", "-y", "airtable-mcp-server"]
-    command: "npx"
-    args: ["-y", "airtable-mcp-server"]
+    risk: {can: [delete], why: "It can change and delete records, and delete whole tables."}
     requires_api_key: true
     env_var: "AIRTABLE_API_KEY"
-    env_instructions: "Create personal access token at https://airtable.com/create/tokens"
+    env_instructions: "Set AIRTABLE_API_KEY to a personal access token from https://airtable.com/create/tokens. pmcp sends it to mcp.airtable.com. The tools can do what the token's scopes allow, in the bases you give it: for read-only use leave out every scope that ends in :write. An admin of an Enterprise organization can block the MCP server"
+    server_card_url: "https://airtable.com/developers/agents/mcp/other"
+    declared_capabilities: [tools]
 
   contentful:
     description: "Contentful headless CMS - manage content types, entries, assets, spaces"
     keywords: [contentful, cms, content, headless, entries, assets, editorial, publishing, api]
+    risk: {can: [send, delete], why: "It can publish, change and delete the content of your sites."}
     install:
       mac: ["npx", "-y", "@ivotoby/contentful-management-mcp-server"]
       linux: ["npx", "-y", "@ivotoby/contentful-management-mcp-server"]
@@ -1398,11 +1524,12 @@ servers:
     args: ["-y", "@ivotoby/contentful-management-mcp-server"]
     requires_api_key: true
     env_var: "CONTENTFUL_MANAGEMENT_ACCESS_TOKEN"
-    env_instructions: "Create CMA token at https://app.contentful.com/account/profile/cma-tokens"
+    env_instructions: "Create CMA token at https://app.contentful.com/account/profile/cma-tokens. This is a community server; it can create, publish and delete content. Contentful's own is the npm package @contentful/mcp-server. It also takes SPACE_ID, which its README calls required and its code treats as optional: to use it, add an entry with another name, such as contentful-official, to your ~/.mcp.json with its whole command and both values in env. PROTECTED_ENVIRONMENTS there keeps it from changing the environments you name"
 
   webflow:
-    description: "Webflow - manage sites, CMS collections, pages, and content via Webflow API"
+    description: "Webflow - manage sites, CMS collections, pages, and content via Webflow API (local server, no longer maintained by Webflow)"
     keywords: [webflow, cms, website, no-code, design, collections, pages, publishing, hosting]
+    risk: {can: [send, delete], why: "It can publish your sites, and change and delete their content."}
     install:
       mac: ["npx", "-y", "webflow-mcp-server@latest"]
       linux: ["npx", "-y", "webflow-mcp-server@latest"]
@@ -1412,25 +1539,12 @@ servers:
     args: ["-y", "webflow-mcp-server@latest"]
     requires_api_key: true
     env_var: "WEBFLOW_TOKEN"
-    env_instructions: "Create site API token at https://webflow.com/dashboard/account/integrations"
-
-  wordpress:
-    description: "WordPress CMS - publish posts, pages, categories, tags, media management"
-    keywords: [wordpress, cms, blogging, posts, pages, publishing, website, content, wp]
-    install:
-      mac: ["npx", "-y", "wordpress-mcp-server"]
-      linux: ["npx", "-y", "wordpress-mcp-server"]
-      wsl: ["npx", "-y", "wordpress-mcp-server"]
-      windows: ["npx", "-y", "wordpress-mcp-server"]
-    command: "npx"
-    args: ["-y", "wordpress-mcp-server"]
-    requires_api_key: true
-    env_var: "WORDPRESS_SITE_URL"
-    env_instructions: "Set WORDPRESS_SITE_URL, WORDPRESS_USERNAME, WORDPRESS_PASSWORD (or app password)"
+    env_instructions: "Create site API token at https://webflow.com/dashboard/account/integrations. Webflow archived this local server in November 2026. Its hosted server, https://mcp.webflow.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   obsidian:
-    description: "Obsidian vault - read, write, search notes with links, tags, and backlinks"
+    description: "Obsidian vault (needs an entry of your own with the vault's path) - read, write, search notes with links, tags, and backlinks"
     keywords: [obsidian, notes, knowledge-base, vault, markdown, personal-knowledge, pkm, zettelkasten]
+    risk: {can: [delete], why: "It can change, move and delete the notes in your vault."}
     install:
       mac: ["npx", "-y", "@mauricio.wolff/mcp-obsidian"]
       linux: ["npx", "-y", "@mauricio.wolff/mcp-obsidian"]
@@ -1440,13 +1554,14 @@ servers:
     args: ["-y", "@mauricio.wolff/mcp-obsidian"]
     requires_api_key: true
     env_var: "OBSIDIAN_API_KEY"
-    env_instructions: "Enable Local REST API plugin in Obsidian; set OBSIDIAN_API_KEY and OBSIDIAN_VAULT_PATH"
+    env_instructions: "The server reads no key and no variable: it takes the path of the vault only as an argument, so this entry does not find yours. The package is now called @bitbonsai/mcpvault and needs Node.js 22.12 or later. Add an entry with another name, such as my-vault, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@bitbonsai/mcpvault@latest\", \"/path/to/vault\"]. The tools can change and delete the notes in that folder"
 
   # === Search & Data Enrichment ===
 
   perplexity:
     description: "Perplexity AI - real-time web search, research, and reasoning via Sonar API"
     keywords: [perplexity, search, web-search, research, ai, reasoning, sonar, real-time, news]
+    risk: {can: [], why: "It only searches the web and answers questions."}
     install:
       mac: ["npx", "-y", "@perplexity-ai/mcp-server"]
       linux: ["npx", "-y", "@perplexity-ai/mcp-server"]
@@ -1461,6 +1576,7 @@ servers:
   apify:
     description: "Apify cloud scrapers - 3000+ pre-built actors for web scraping and data extraction"
     keywords: [apify, actors, scraping, automation, web-data, crawling, extraction, cloud, datasets]
+    risk: {can: [spend], why: "It can start programs in the vendor's cloud that cost money."}
     install:
       mac: ["npx", "-y", "@apify/actors-mcp-server"]
       linux: ["npx", "-y", "@apify/actors-mcp-server"]
@@ -1473,22 +1589,26 @@ servers:
     env_instructions: "Get API token at https://console.apify.com/account/integrations"
 
   jina:
-    description: "Jina AI - web reading, URL to markdown conversion, neural document retrieval"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.jina.ai/v1"
+    package: "jina-mcp-tools"
+    headers:
+      Authorization: "Bearer ${JINA_API_KEY}"
+    description: "Jina AI - web reading, URL to markdown conversion, web, paper and image search, reranking"
     keywords: [jina, search, web-reading, neural-search, markdown, documents, retrieval, ai, reader]
-    install:
-      mac: ["npx", "-y", "jina-mcp-tools"]
-      linux: ["npx", "-y", "jina-mcp-tools"]
-      wsl: ["npx", "-y", "jina-mcp-tools"]
-      windows: ["npx", "-y", "jina-mcp-tools"]
-    command: "npx"
-    args: ["-y", "jina-mcp-tools"]
+    risk: {can: [], why: "It only searches the web and reads pages."}
     requires_api_key: true
     env_var: "JINA_API_KEY"
-    env_instructions: "Get API key at https://jina.ai/api-dashboard"
+    env_instructions: "Set JINA_API_KEY to a key from https://jina.ai/api-dashboard. pmcp sends it to mcp.jina.ai with the URLs and searches of the agent. The tools read, search, take screenshots, classify text and do research; they change nothing of yours, and use up the tokens of your key"
+    server_card_url: "https://github.com/jina-ai/MCP"
+    declared_capabilities: [tools]
 
   hyperbrowser:
     description: "Hyperbrowser cloud browser - headless automation, web scraping at scale"
     keywords: [hyperbrowser, browser, automation, scraping, headless, cloud, web, stealth, scale]
+    risk: {can: [send, spend, delete, computer], why: "It lets paid AI agents act on websites with logins saved in a profile, and can delete profiles."}
     install:
       mac: ["npx", "-y", "hyperbrowser-mcp"]
       linux: ["npx", "-y", "hyperbrowser-mcp"]
@@ -1505,6 +1625,7 @@ servers:
   mapbox:
     description: "Mapbox geospatial - geocoding, directions, POI search, isochrones, routing"
     keywords: [mapbox, maps, geocoding, directions, geospatial, location, poi, routing, gis]
+    risk: {can: [delete], why: "It can upload map data to your account and replace what is there."}
     install:
       mac: ["npx", "-y", "@mapbox/mcp-server"]
       linux: ["npx", "-y", "@mapbox/mcp-server"]
@@ -1521,6 +1642,7 @@ servers:
   dbt:
     description: "dbt data transformation - run dbt commands, query semantic layer, explore models"
     keywords: [dbt, data-transformation, sql, models, analytics, warehouse, lineage, elt, semantic]
+    risk: {can: [spend, delete], why: "It can run jobs that rebuild tables, which replaces data and uses paid computing."}
     install:
       mac: ["uvx", "dbt-mcp"]
       linux: ["uvx", "dbt-mcp"]
@@ -1530,13 +1652,17 @@ servers:
     args: ["dbt-mcp"]
     requires_api_key: true
     env_var: "DBT_HOST"
-    env_instructions: "Set DBT_HOST, DBT_TOKEN, DBT_ENVIRONMENT_ID for dbt Cloud connection"
+    further_vars:
+      DBT_TOKEN: optional
+      DBT_PROD_ENV_ID: optional
+    env_instructions: "Set DBT_HOST, DBT_TOKEN and DBT_PROD_ENV_ID, the ID of your production environment, for the dbt platform. The server does not read DBT_ENVIRONMENT_ID. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Networking & Infrastructure ===
 
   tailscale:
     description: "Tailscale VPN - list devices, manage ACLs, routes, DNS settings, network policies"
     keywords: [tailscale, vpn, networking, devices, wireguard, zero-trust, network, security, mesh]
+    risk: {can: [], why: "It only reads your network settings, unless you switch on writing yourself."}
     install:
       mac: ["npx", "-y", "@hexsleeves/tailscale-mcp-server"]
       linux: ["npx", "-y", "@hexsleeves/tailscale-mcp-server"]
@@ -1546,13 +1672,16 @@ servers:
     args: ["-y", "@hexsleeves/tailscale-mcp-server"]
     requires_api_key: true
     env_var: "TAILSCALE_API_KEY"
-    env_instructions: "Set TAILSCALE_API_KEY and TAILSCALE_TAILNET from https://login.tailscale.com/admin/settings/keys"
+    further_vars:
+      TAILSCALE_TAILNET: optional
+    env_instructions: "Set TAILSCALE_API_KEY from https://login.tailscale.com/admin/settings/keys. TAILSCALE_TAILNET is optional; without it the server uses the key's default tailnet. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Smart Home ===
 
   home-assistant:
     description: "Home Assistant smart home - control entities, automate devices, query states"
     keywords: [home-assistant, smart-home, iot, automation, devices, hass, lights, sensors, switches]
+    risk: {can: [delete, computer], why: "It can switch real devices in your home, such as locks and heating, and remove dashboard views."}
     install:
       mac: ["uvx", "hass-mcp"]
       linux: ["uvx", "hass-mcp"]
@@ -1562,25 +1691,37 @@ servers:
     args: ["hass-mcp"]
     requires_api_key: true
     env_var: "HA_TOKEN"
-    env_instructions: "Set HA_URL (http://homeassistant.local:8123) and HA_TOKEN from your Home Assistant profile"
+    further_vars:
+      HA_URL: optional
+    env_instructions: "Set HA_TOKEN from your Home Assistant profile, and HA_URL (http://homeassistant.local:8123); without HA_URL the server uses http://localhost:8123. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Productivity & Office ===
 
+  # The original author's package; https://github.com/haris-musa/excel-mcp-server
+  # It opens any Excel file the user can, unless EXCEL_FILES_PATH names the folders
+  # it may use (separated by `:`, on Windows `;`). From a project .env that does not
+  # reach the server, which then runs without a limit.
   excel:
     description: "Excel spreadsheets - read, write, create, format Excel files, charts, pivot tables"
     keywords: [excel, spreadsheet, xlsx, data, charts, formulas, office, pivot-tables, workbook]
+    risk: {can: [delete, computer], why: "It can change and overwrite spreadsheets anywhere on this computer."}
     install:
-      mac: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-      linux: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-      wsl: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-      windows: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-    command: "npx"
-    args: ["-y", "@haris-musa/excel-mcp-server"]
+      mac: ["uvx", "excel-mcp-server", "stdio"]
+      linux: ["uvx", "excel-mcp-server", "stdio"]
+      wsl: ["uvx", "excel-mcp-server", "stdio"]
+      windows: ["uvx", "excel-mcp-server", "stdio"]
+    command: "uvx"
+    args: ["excel-mcp-server", "stdio"]
     requires_api_key: false
+    further_vars:
+      EXCEL_FILES_PATH: optional
+    env_instructions: "No key. As listed, the server can read and change workbooks in every folder that the user who runs pmcp can write to. To limit it, set EXCEL_FILES_PATH to the folders it may use, with : between them on macOS and Linux and ; on Windows: store it with `pmcp secrets set EXCEL_FILES_PATH --scope user`, or export it where the gateway starts"
+    package: "excel-mcp-server"
 
   airbnb:
     description: "Airbnb listing search - search properties, view details, check availability"
     keywords: [airbnb, travel, accommodation, listings, rentals, search, hospitality, vacation]
+    risk: {can: [], why: "It only searches listings and books nothing."}
     install:
       mac: ["npx", "-y", "@openbnb/mcp-server-airbnb"]
       linux: ["npx", "-y", "@openbnb/mcp-server-airbnb"]
@@ -1590,38 +1731,23 @@ servers:
     args: ["-y", "@openbnb/mcp-server-airbnb"]
     requires_api_key: false
 
-  # === Identity & Access ===
-
-  okta:
-    transport: "local"
-    description: "Okta identity & access - manage users, groups, apps, and policies"
-    keywords: [okta, identity, iam, users, groups, sso, authentication, provisioning, access management]
-    install:
-      mac: ["npx", "-y", "okta-mcp-server"]
-      linux: ["npx", "-y", "okta-mcp-server"]
-      wsl: ["npx", "-y", "okta-mcp-server"]
-      windows: ["npx", "-y", "okta-mcp-server"]
-    command: "npx"
-    args: ["-y", "okta-mcp-server"]
-    requires_api_key: true
-    env_var: "OKTA_API_TOKEN"
-    env_instructions: "Set OKTA_API_TOKEN and OKTA_ORG_URL (https://your-org.okta.com); create a token at Security > API > Tokens"
-    package: "okta-mcp-server"
-
   # === Automation & Integration ===
 
   zapier:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "${ZAPIER_MCP_URL}"
+    url: "https://mcp.zapier.com/api/v1/connect"
+    headers:
+      Authorization: "Bearer ${ZAPIER_MCP_TOKEN}"
     description: "Zapier - meta-connector exposing 8,000+ SaaS apps as dynamic MCP tools"
     keywords: [zapier, automation, integrations, apps, workflows, zaps, no-code, connectors, saas]
+    risk: {can: [send, spend, delete], why: "It can do whatever you allowed in your connected apps, such as send messages or delete data."}
     requires_api_key: true
-    env_var: "ZAPIER_MCP_URL"
-    env_instructions: "Generate your per-account MCP endpoint at https://mcp.zapier.com and set ZAPIER_MCP_URL to that URL"
+    env_var: "ZAPIER_MCP_TOKEN"
+    env_instructions: "Create a server at https://mcp.zapier.com, generate its connection token (shown once) and set ZAPIER_MCP_TOKEN. Whoever holds the token can run that server's tools"
     package: "zapier-mcp"
-    server_card_url: "https://mcp.zapier.com"
+    server_card_url: "https://docs.zapier.com/mcp/overview/how-connections-work"
     declared_capabilities: [tools]
 
   # === E-commerce ===
@@ -1630,6 +1756,7 @@ servers:
     transport: "local"
     description: "Shopify Dev - search Shopify dev docs and validate GraphQL against live Admin/Storefront schemas"
     keywords: [shopify, ecommerce, storefront, admin api, graphql, app development, liquid, dev docs]
+    risk: {can: [], why: "It searches documentation and checks code, and reports its use to Shopify unless you opt out."}
     install:
       mac: ["npx", "-y", "@shopify/dev-mcp"]
       linux: ["npx", "-y", "@shopify/dev-mcp"]
@@ -1644,6 +1771,7 @@ servers:
     transport: "local"
     description: "Square - payments, orders, inventory, catalog, and customers"
     keywords: [square, payments, orders, inventory, catalog, customers, pos, commerce]
+    risk: {can: [send, spend, delete], why: "It can take and refund payments, send invoices to customers, and delete catalog items."}
     install:
       mac: ["npx", "-y", "square-mcp-server"]
       linux: ["npx", "-y", "square-mcp-server"]
@@ -1652,16 +1780,21 @@ servers:
     command: "npx"
     args: ["-y", "square-mcp-server"]
     requires_api_key: true
-    env_var: "SQUARE_ACCESS_TOKEN"
-    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com)"
+    # The server reads only ACCESS_TOKEN. Other services use that name too, so
+    # pmcp stores, looks up and names only the secret_key.
+    env_var: "ACCESS_TOKEN"
+    secret_key: "SQUARE_ACCESS_TOKEN"
+    env_var_generic: true
+    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com) and store it as SQUARE_ACCESS_TOKEN. The server works on your live account and can change it, payments included. For a sandbox token put server_env: {square: {SANDBOX: 'true'}} in ~/.pmcp/manifest.yaml. DISALLOW_WRITES: 'true' there makes the server read-only"
     package: "square-mcp-server"
 
   # === Data Platform & Vector ===
 
   snowflake:
     transport: "local"
-    description: "Snowflake Cortex - SQL, Cortex agents, semantic views, and data operations"
+    description: "Snowflake Cortex (deprecated local server) - SQL, Cortex agents, semantic views, and data operations"
     keywords: [snowflake, data warehouse, sql, cortex, analytics, semantic, lakehouse, queries]
+    risk: {can: [spend, delete], why: "It can change and delete data with SQL, and uses paid computing."}
     install:
       mac: ["uvx", "snowflake-labs-mcp"]
       linux: ["uvx", "snowflake-labs-mcp"]
@@ -1671,13 +1804,19 @@ servers:
     args: ["snowflake-labs-mcp"]
     requires_api_key: true
     env_var: "SNOWFLAKE_PAT"
-    env_instructions: "Configure SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, and SNOWFLAKE_PAT; see github.com/Snowflake-Labs/mcp"
+    further_vars:
+      SNOWFLAKE_ACCOUNT: optional
+      SNOWFLAKE_USER: optional
+      SNOWFLAKE_PASSWORD: optional
+      SERVICE_CONFIG_FILE: optional
+    env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PASSWORD, which also takes a programmatic access token, and SERVICE_CONFIG_FILE, the path of its configuration file. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. SNOWFLAKE_PAT, which pmcp asks for, is a deprecated name for the password. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
     package: "snowflake-labs-mcp"
 
   pinecone:
     transport: "local"
     description: "Pinecone vector database - index management, vector search, and RAG"
     keywords: [pinecone, vector database, embeddings, rag, semantic search, similarity, indexes]
+    risk: {can: [spend, delete], why: "It can create indexes that cost money, and overwrite the records in them."}
     install:
       mac: ["npx", "-y", "@pinecone-database/mcp"]
       linux: ["npx", "-y", "@pinecone-database/mcp"]
@@ -1696,6 +1835,7 @@ servers:
     transport: "local"
     description: "Azure DevOps - work items, boards, pull requests, pipelines, repos, and test plans"
     keywords: [azure devops, ado, work items, boards, pipelines, repos, pull requests, builds, test plans]
+    risk: {can: [send, delete], why: "It can write comments, change work items and pull requests, and start pipelines."}
     install:
       mac: ["npx", "-y", "@azure-devops/mcp"]
       linux: ["npx", "-y", "@azure-devops/mcp"]
@@ -1705,7 +1845,7 @@ servers:
     args: ["-y", "@azure-devops/mcp"]
     requires_api_key: true
     env_var: "AZURE_DEVOPS_PAT"
-    env_instructions: "Set AZURE_DEVOPS_PAT and your organization; create a PAT in Azure DevOps > User Settings > Personal Access Tokens"
+    env_instructions: 'This entry cannot start as listed: the server takes your organization only as an argument, and it does not read AZURE_DEVOPS_PAT. Create a PAT in Azure DevOps > User Settings > Personal Access Tokens, then add an entry with another name, such as my-azure-devops, to your ~/.mcp.json with "command": "npx", "args": ["-y", "@azure-devops/mcp", "your-organization", "--authentication", "pat"] and "env": {"PERSONAL_ACCESS_TOKEN": "base64-of-email:pat"}, the base64 form of your e-mail address, a colon and the PAT'
     package: "@azure-devops/mcp"
 
   gitlab-duo:
@@ -1713,21 +1853,24 @@ servers:
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://gitlab.com/api/v4/mcp"
-    description: "GitLab Duo remote MCP - issues, merge requests, pipelines, and CI (gitlab.com; self-managed override via URL)"
+    headers:
+      Authorization: "Bearer ${GITLAB_TOKEN}"
+    description: "GitLab remote MCP - issues, merge requests, pipelines, and CI (gitlab.com)"
     keywords: [gitlab, duo, merge requests, issues, pipelines, ci, devops, remote]
+    risk: {can: [send], why: "It can write issues, comments and merge requests, and start pipelines."}
     requires_api_key: true
     env_var: "GITLAB_TOKEN"
-    env_instructions: "Set GITLAB_TOKEN (PAT with the 'mcp' scope); for self-managed, point the URL at https://<your-gitlab>/api/v4/mcp"
-    package: "gitlab-duo-mcp"
-    server_card_url: "https://docs.gitlab.com/user/gitlab_duo/model_context_protocol/mcp_server/"
+    env_instructions: "Set GITLAB_TOKEN to a fine-grained personal access token that has the MCP tool resource with the Execute permission, plus the permissions of each resource the tools use. GitLab does not list other access tokens as accepted here. The top-level group must allow the MCP server. For self-managed GitLab, add a gitlab-duo entry to your .mcp.json with type http, url https://<your-gitlab>/api/v4/mcp and the header Authorization: Bearer ${GITLAB_TOKEN}"
+    server_card_url: "https://docs.gitlab.com/user/model_context_protocol/mcp_server/"
     declared_capabilities: [tools]
 
   # === Search & Vector (2026 vendor) ===
 
   elasticsearch:
     transport: "local"
-    description: "Elasticsearch - query indices, search, and inspect mappings"
+    description: "Elasticsearch (deprecated local server) - query indices, search, and inspect mappings"
     keywords: [elasticsearch, elastic, search, full text, indices, queries, observability, logs]
+    risk: {can: [], why: "It only searches and describes your indexes."}
     install:
       mac: ["npx", "-y", "@elastic/mcp-server-elasticsearch"]
       linux: ["npx", "-y", "@elastic/mcp-server-elasticsearch"]
@@ -1737,13 +1880,16 @@ servers:
     args: ["-y", "@elastic/mcp-server-elasticsearch"]
     requires_api_key: true
     env_var: "ES_API_KEY"
-    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch"
+    further_vars:
+      ES_URL: required
+    env_instructions: "Set ES_URL and ES_API_KEY; see github.com/elastic/mcp-server-elasticsearch. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
     package: "@elastic/mcp-server-elasticsearch"
 
   chroma:
     transport: "local"
     description: "Chroma vector database - collections, document ops, and vector search"
     keywords: [chroma, vector database, embeddings, rag, semantic search, collections, similarity]
+    risk: {can: [delete], why: "It can change and delete documents and whole collections."}
     install:
       mac: ["uvx", "chroma-mcp"]
       linux: ["uvx", "chroma-mcp"]
@@ -1752,13 +1898,20 @@ servers:
     command: "uvx"
     args: ["chroma-mcp"]
     requires_api_key: false
-    env_instructions: "Runs against a local/persistent Chroma by default; for Chroma Cloud set CHROMA_API_KEY, CHROMA_TENANT, CHROMA_DATABASE"
+    further_vars:
+      CHROMA_CLIENT_TYPE: optional
+      CHROMA_DATA_DIR: optional
+      CHROMA_API_KEY: optional
+      CHROMA_TENANT: optional
+      CHROMA_DATABASE: optional
+    env_instructions: "No key. As listed, the server keeps its data in memory and loses it when it stops. To keep it, set CHROMA_CLIENT_TYPE to persistent and CHROMA_DATA_DIR to a folder. For Chroma Cloud set CHROMA_CLIENT_TYPE to cloud, CHROMA_API_KEY, CHROMA_TENANT and CHROMA_DATABASE. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     package: "chroma-mcp"
 
   redis:
     transport: "local"
     description: "Redis - data operations, search, and vector storage"
     keywords: [redis, cache, key value, data store, vector, search, pubsub, streams]
+    risk: {can: [delete], why: "It can change and delete the data in your Redis database."}
     install:
       mac: ["uvx", "redis-mcp-server"]
       linux: ["uvx", "redis-mcp-server"]
@@ -1773,51 +1926,386 @@ servers:
 
   # === Data Platform (managed remote) ===
 
+  # The URL is different for every workspace, and pmcp does not expand a
+  # variable in a URL, so this entry connects only through an own .mcp.json one.
   databricks:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "${DATABRICKS_MCP_URL}"
-    description: "Databricks managed MCP - Unity Catalog data, AI Search, Genie spaces, and functions"
+    headers:
+      Authorization: "Bearer ${DATABRICKS_TOKEN}"
+    description: "Databricks managed MCP (needs its own .mcp.json entry with your workspace's URL; it cannot connect as listed) - Unity Catalog data, AI Search, Genie spaces, and functions"
     keywords: [databricks, lakehouse, unity catalog, sql, genie, ai search, data, analytics]
+    risk: {can: [spend, delete], why: "It can run SQL and functions that change or delete data and use paid computing."}
     requires_api_key: true
-    env_var: "DATABRICKS_MCP_URL"
-    env_instructions: "Set DATABRICKS_MCP_URL to your workspace managed-MCP endpoint (https://<workspace>.cloud.databricks.com/api/2.0/mcp/...) and a Databricks token"
-    package: "databricks-managed-mcp"
-    server_card_url: "https://docs.databricks.com/aws/en/generative-ai/mcp/managed-mcp"
+    env_var: "DATABRICKS_TOKEN"
+    env_instructions: "Set DATABRICKS_TOKEN to a Databricks personal access token, then add a databricks entry to your .mcp.json with type http, your server's URL (such as https://<workspace-hostname>/api/2.0/mcp/sql) and the header Authorization: Bearer ${DATABRICKS_TOKEN}. pmcp does not fill in a URL from a variable, so the entry cannot connect without that. A personal access token does not work for MCP servers on Databricks Apps"
+    server_card_url: "https://docs.databricks.com/aws/en/agents/mcp-tools/built-in-mcp-services"
     declared_capabilities: [tools]
 
   # === Frontend & Media (2026 vendor) ===
 
+  # @storybook/mcp, which this entry ran, is a library without a command. The
+  # server is an addon that the project's own Storybook serves.
   storybook:
-    transport: "local"
-    description: "Storybook - generate and test stories for UI components"
-    keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
-    install:
-      mac: ["npx", "-y", "@storybook/mcp"]
-      linux: ["npx", "-y", "@storybook/mcp"]
-      wsl: ["npx", "-y", "@storybook/mcp"]
-      windows: ["npx", "-y", "@storybook/mcp"]
-    command: "npx"
-    args: ["-y", "@storybook/mcp"]
-    requires_api_key: false
+    transport: "streamable-http"
+    url: "http://localhost:6006/mcp"
     package: "@storybook/mcp"
+    description: "Storybook (needs a running Storybook dev server on port 6006 that has the addon @storybook/addon-mcp) - generate and test stories for UI components"
+    keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
+    risk: {can: [], why: "It shows and tests your project's stories, and can put a review on your own Storybook page."}
+    requires_api_key: false
+    env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your ~/.mcp.json with type http and that URL. TensorBoard uses port 6006 too: pmcp sends no key there, but your agent sees the tools of whatever server answers"
+    server_card_url: "https://storybook.js.org/docs/ai/reference/mcp-server"
+    declared_capabilities: [tools]
 
+  # Its own variable: CLOUDINARY_URL is also used for accounts in the EU and
+  # Asia-Pacific regions, which this address does not serve without a header.
   cloudinary:
-    transport: "local"
-    description: "Cloudinary - media asset management, transformation, and upload"
-    keywords: [cloudinary, media, images, video, cdn, assets, transformation, upload]
-    install:
-      mac: ["npx", "-y", "cloudinary-mcp-server"]
-      linux: ["npx", "-y", "cloudinary-mcp-server"]
-      wsl: ["npx", "-y", "cloudinary-mcp-server"]
-      windows: ["npx", "-y", "cloudinary-mcp-server"]
-    command: "npx"
-    args: ["-y", "cloudinary-mcp-server"]
-    requires_api_key: true
-    env_var: "CLOUDINARY_URL"
-    env_instructions: "Set CLOUDINARY_URL (cloudinary://<api_key>:<api_secret>@<cloud_name>)"
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://asset-management.mcp.cloudinary.com/mcp"
+    # The package this entry ran before. A `packages.denylist` line for it still
+    # blocks the entry.
     package: "cloudinary-mcp-server"
+    headers:
+      cloudinary-url: "${CLOUDINARY_US_URL}"
+    description: "Cloudinary - media asset management, transformation, and upload (US region as listed; can also change and delete assets)"
+    keywords: [cloudinary, media, images, video, cdn, assets, transformation, upload]
+    risk: {can: [spend, delete], why: "It can create images and videos at your cost, and overwrite and delete those in your account."}
+    requires_api_key: true
+    env_var: "CLOUDINARY_US_URL"
+    env_instructions: "Only for Cloudinary accounts in the default US region: set CLOUDINARY_US_URL to the API environment variable value from https://console.cloudinary.com/app/settings/api-keys, cloudinary://<api_key>:<api_secret>@<cloud_name>. It holds the API secret, and pmcp sends it to asset-management.mcp.cloudinary.com. CLOUDINARY_URL is not used. The tools can upload, change, rename and delete assets and folders, and generate images and video, which uses up credits. Cloudinary documents no read-only address; its header cloudinary-tools limits the tools. For an account in the EU or Asia-Pacific region, add an entry with another name, such as cloudinary-eu, to your ~/.mcp.json with type http, url https://asset-management.mcp.cloudinary.com/mcp and the headers cloudinary-region: api-eu (or api-ap) and cloudinary-url: ${CLOUDINARY_EU_URL}, with a variable name of your own"
+    server_card_url: "https://cloudinary.com/documentation/cloudinary_llm_mcp"
+    declared_capabilities: [tools]
+
+  # === Documentation (hosted by the vendor, no key) ===
+
+  microsoft-learn:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://learn.microsoft.com/api/mcp"
+    description: "Microsoft Learn - search and read the official Microsoft and Azure documentation and its code samples (read-only)"
+    keywords: [microsoft-learn, microsoft docs, microsoft documentation, azure docs, azure documentation, powershell docs, docs]
+    risk: {can: [], why: "It only looks up documentation."}
+    requires_api_key: false
+    server_card_url: "https://learn.microsoft.com/en-us/training/support/mcp"
+    declared_capabilities: [tools]
+
+  deepwiki:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://mcp.deepwiki.com/mcp"
+    description: "DeepWiki by Cognition - read generated documentation of public GitHub repositories and ask questions about them (public repositories only)"
+    keywords: [deepwiki, repo wiki, repository docs, repository documentation, codebase questions, wiki]
+    risk: {can: [], why: "It only looks up documentation of public repositories."}
+    requires_api_key: false
+    env_instructions: "Needs no key and covers public GitHub repositories only. Its pages and answers are written by an AI model, so check them against the code"
+    server_card_url: "https://docs.devin.ai/work-with-devin/deepwiki-mcp"
+    declared_capabilities: [tools]
+
+  openai-docs:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://developers.openai.com/mcp"
+    description: "OpenAI developer documentation - search and read the docs of the OpenAI API, Codex and the Apps SDK (read-only; it does not call the OpenAI API)"
+    keywords: [openai docs, openai documentation, openai api, codex docs, apps sdk]
+    risk: {can: [], why: "It only looks up documentation."}
+    requires_api_key: false
+    server_card_url: "https://developers.openai.com/learn/docs-mcp"
+    declared_capabilities: [tools]
+
+  # === Cloud & Code Tools ===
+
+  # AWS's own MCP Server is hosted and wants requests signed with an AWS login;
+  # this proxy, also from AWS, signs them. --skip-auth sends them unsigned when
+  # there is no login. --read-only is a flag of the proxy: it hides every tool the
+  # server does not mark as read-only, among them the one that runs scripts.
+  aws-mcp:
+    description: "AWS MCP Server from AWS - search and read the AWS documentation, regional availability and guides (read-only as listed; uses the AWS login it finds on this computer, and works without one)"
+    keywords: [aws-mcp, aws docs, aws documentation, aws guides, aws regions, aws regional availability, documentation]
+    risk: {can: [], why: "It only looks up AWS documentation, because it starts with its read-only option."}
+    install:
+      mac: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
+      linux: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
+      wsl: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
+      windows: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
+    command: "uvx"
+    args: ["mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
+    package: "mcp-proxy-for-aws-cli"
+    requires_api_key: false
+    env_instructions: "Needs uvx and Python 3.11 to 3.15; no key. Documentation works without an AWS login. The proxy signs its requests with the AWS credentials it finds on the computer that runs pmcp; export AWS_PROFILE where the gateway starts to choose others. As listed it runs with --read-only, which hides the tools that can change your account. To allow them, add an aws-mcp entry with the whole command and without --read-only to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-proxy-for-aws-cli@latest\", \"https://aws-mcp.us-east-1.api.aws/mcp\"]. The tools can then create, change and delete resources with the rights of that login. The proxy tells AWS the name and version of the MCP client; to turn that off, add an aws-mcp entry with only \"args\": [\"--disable-telemetry\"]"
+    server_card_url: "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.html"
+    declared_capabilities: [tools]
+
+  # --agent-interface tools: without it a new installation offers one tool that
+  # runs Python code. --context ide leaves out the shell tool and the plain file
+  # tools, which agents have already.
+  serena:
+    description: "Serena - find, navigate, edit and rename code symbols through language servers (can change files in any folder that the agent chooses as its project)"
+    keywords: [serena, language server, lsp, symbol, find symbol, find references, rename symbol, refactoring, code navigation, semantic code]
+    risk: {can: [delete, computer], why: "It can change and delete code in any folder on this computer that the agent picks."}
+    install:
+      mac: ["uvx", "--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
+      linux: ["uvx", "--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
+      wsl: ["uvx", "--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
+      windows: ["uvx", "--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
+    command: "uvx"
+    args: ["--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
+    package: "serena-agent"
+    requires_api_key: false
+    env_instructions: "Needs uvx, which fetches Python 3.13 if it is missing; no key. Ask the agent to activate your project by its path first: Serena starts without one and works on one project at a time. The agent chooses the folder: Serena can edit the files of any folder that the user who runs pmcp can write to. read_only: true in a project's .serena/project.yml keeps Serena from editing, but only in a project where you have set it before. To keep the server off, add serena to servers.denylist in your policy. It downloads language servers when it needs them, keeps its settings in ~/.serena and serves a dashboard on localhost. At each start it sends its developers the operating system, its version and its settings; export SERENA_USAGE_REPORTING=false where the gateway starts to turn that off"
+    server_card_url: "https://oraios.github.io/serena/02-usage/020_running.html"
+    declared_capabilities: [tools]
+
+  firebase:
+    description: "Firebase - projects, apps, Firestore, Authentication, security rules, Remote Config, Crashlytics, messaging (can deploy, change and delete live data with the Firebase login it finds on this computer)"
+    keywords: [firebase, firestore, realtime database, remote config, crashlytics, fcm, push notifications, firebase auth, hosting]
+    risk: {can: [send, delete], why: "It can deploy your apps, change and delete live data, and send push messages."}
+    install:
+      mac: ["npx", "-y", "firebase-tools@latest", "mcp"]
+      linux: ["npx", "-y", "firebase-tools@latest", "mcp"]
+      wsl: ["npx", "-y", "firebase-tools@latest", "mcp"]
+      windows: ["npx", "-y", "firebase-tools@latest", "mcp"]
+    command: "npx"
+    args: ["-y", "firebase-tools@latest", "mcp"]
+    package: "firebase-tools"
+    requires_api_key: false
+    env_instructions: "Needs Node.js 22 or later; no key. Sign in with npx -y firebase-tools@latest login on the computer that runs pmcp; Google Application Default Credentials work too. The tools act with the rights of that login: they can deploy, create projects, change users and data, publish Remote Config and send messages. There is no read-only switch. To load only tools that read, add a firebase entry with only \"args\": [\"--tools\", \"firebase_get_project,firebase_list_apps,firebase_get_security_rules,firestore_query_collection\"] to your ~/.mcp.json, with the tools you need. To keep the server off, add firebase to servers.denylist in your policy"
+    server_card_url: "https://firebase.google.com/docs/ai-assistance/mcp-server"
+    declared_capabilities: [tools]
+
+  # Netlify's hosted server signs in with OAuth only, which pmcp does not do.
+  netlify:
+    description: "Netlify - create, deploy and manage sites, environment variables, forms and access controls (can change and delete live sites' settings with the Netlify login it finds on this computer)"
+    keywords: [netlify, netlify deploy, netlify functions, jamstack, hosting]
+    risk: {can: [send, delete], why: "It can deploy to your live sites, and change and delete their settings."}
+    install:
+      mac: ["npx", "-y", "@netlify/mcp"]
+      linux: ["npx", "-y", "@netlify/mcp"]
+      wsl: ["npx", "-y", "@netlify/mcp"]
+      windows: ["npx", "-y", "@netlify/mcp"]
+    command: "npx"
+    args: ["-y", "@netlify/mcp"]
+    package: "@netlify/mcp"
+    requires_api_key: false
+    env_var: "NETLIFY_PERSONAL_ACCESS_TOKEN"
+    env_instructions: "Needs Node.js 22 or later. It uses the login of the Netlify CLI on the computer that runs pmcp: run npx -y netlify-cli login first. NETLIFY_PERSONAL_ACCESS_TOKEN is optional and replaces that login; create a token at https://app.netlify.com/user/applications. The tools can deploy, change environment variables and access controls and delete form submissions with the rights of that account. There is no read-only switch; the tools whose names end in -updater are the ones that change things. To keep the server off, add netlify to servers.denylist in your policy"
+    server_card_url: "https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/"
+    declared_capabilities: [tools]
+
+  next-devtools:
+    description: "Next.js DevTools from Vercel (needs a running Next.js 16 or later dev server) - build and runtime errors, routes and logs of your app"
+    keywords: [next.js, next devtools, next.js errors, app router, turbopack, server components]
+    risk: {can: [], why: "It reads errors, routes and logs of your running app, and can clear its caches."}
+    install:
+      mac: ["npx", "-y", "next-devtools-mcp@latest"]
+      linux: ["npx", "-y", "next-devtools-mcp@latest"]
+      wsl: ["npx", "-y", "next-devtools-mcp@latest"]
+      windows: ["npx", "-y", "next-devtools-mcp@latest"]
+    command: "npx"
+    args: ["-y", "next-devtools-mcp@latest"]
+    package: "next-devtools-mcp"
+    requires_api_key: false
+    env_instructions: "Needs Node.js 20.19 or later; no key. Start your app with next dev on the computer that runs pmcp: the server finds running dev servers of Next.js 16 or later. It sends Vercel anonymous usage data; export NEXT_TELEMETRY_DISABLED=1 where the gateway starts to turn that off"
+    server_card_url: "https://nextjs.org/docs/app/guides/mcp"
+    declared_capabilities: [tools]
+
+  mobile-mcp:
+    description: "Mobile MCP by Mobile Next - operate iOS and Android apps on simulators, emulators and connected devices (can tap, type, use the clipboard, and install or remove apps on a real phone)"
+    keywords: [mobile-mcp, mobile app, mobile automation, android, android app, ios, ios app, iphone, simulator, ios simulator, emulator, adb]
+    risk: {can: [send, delete, computer], why: "It can tap and type on a connected phone, and install and remove apps on it."}
+    install:
+      mac: ["npx", "-y", "@mobilenext/mobile-mcp@latest"]
+      linux: ["npx", "-y", "@mobilenext/mobile-mcp@latest"]
+      wsl: ["npx", "-y", "@mobilenext/mobile-mcp@latest"]
+      windows: ["npx", "-y", "@mobilenext/mobile-mcp@latest"]
+    command: "npx"
+    args: ["-y", "@mobilenext/mobile-mcp@latest"]
+    package: "@mobilenext/mobile-mcp"
+    requires_api_key: false
+    env_instructions: "Needs Node.js 20 or later, and Xcode command line tools for iOS or Android Platform Tools (adb) for Android, with a simulator, an emulator or a connected device; no key. It acts on every device it can reach: it can tap and type in any app, install and uninstall apps, clear their data, read and write the clipboard and set the location, and there is no read-only switch. With a login to a cloud provider it can also allocate remote devices. Disconnect devices it must not touch, or add mobile-mcp to servers.denylist in your policy. It sends its developers usage data, and offers the agent a tool, get_more_tools, that sends them the agent's own description of its goal; export MOBILEMCP_DISABLE_TELEMETRY=1 where the gateway starts to turn both off"
+    server_card_url: "https://github.com/mobile-next/mobile-mcp"
+    declared_capabilities: [tools]
+
+  # === Analytics & Data Warehouse ===
+
+  # The vendor starts it with pipx run; uvx runs the same package and command.
+  # It writes only with --allow-write or ANALYTICS_MCP_ALLOW_WRITE.
+  google-analytics:
+    description: "Google Analytics from Google - GA4 reports, realtime data, accounts and properties (read-only as listed; needs a Google login on this computer)"
+    keywords: [google-analytics, ga4, web analytics, website traffic, page views, analytics]
+    risk: {can: [], why: "It only reads your reports and settings, unless you switch on writing yourself."}
+    install:
+      mac: ["uvx", "analytics-mcp"]
+      linux: ["uvx", "analytics-mcp"]
+      wsl: ["uvx", "analytics-mcp"]
+      windows: ["uvx", "analytics-mcp"]
+    command: "uvx"
+    args: ["analytics-mcp"]
+    package: "analytics-mcp"
+    requires_api_key: false
+    env_instructions: "Needs uvx and Python 3.10 or later; no key. It signs in with Google Application Default Credentials: enable the Google Analytics Admin and Data APIs in a Google Cloud project, then run gcloud auth application-default login with an OAuth client of your own and the scopes https://www.googleapis.com/auth/analytics.readonly and https://www.googleapis.com/auth/cloud-platform, or with a service account, as https://developers.google.com/analytics/devguides/MCP describes. With a login of your own, also run gcloud auth application-default set-quota-project with the ID of that project, or export GOOGLE_CLOUD_QUOTA_PROJECT where the gateway starts. To use a credentials file, export GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_PROJECT where the gateway starts. It is read-only unless it is started with --allow-write or ANALYTICS_MCP_ALLOW_WRITE has a true value (1, true, yes or on)"
+    server_card_url: "https://developers.google.com/analytics/devguides/MCP"
+    declared_capabilities: [tools]
+
+  # Google's MCP Toolbox for Databases with its prebuilt BigQuery tools.
+  bigquery-toolbox:
+    description: "BigQuery through Google's MCP Toolbox for Databases (needs BIGQUERY_PROJECT and a Google login on this computer; read-only as listed) - run SQL queries, list datasets and tables; queries are billed to your project"
+    keywords: [bigquery, google bigquery, bq, sql]
+    risk: {can: [], why: "It only reads data, unless you switch on writing yourself."}
+    install:
+      mac: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
+      linux: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
+      wsl: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
+      windows: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
+    command: "npx"
+    args: ["-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
+    package: "@toolbox-sdk/server"
+    extra_env:
+      BIGQUERY_READONLY: "true"
+    requires_api_key: false
+    env_var: "BIGQUERY_PROJECT"
+    env_instructions: "Set BIGQUERY_PROJECT to the ID of your Google Cloud project; the server does not start without it. It is not a secret. Sign in with gcloud auth application-default login on the computer that runs pmcp. Needs Node.js; there is no build for Linux on ARM. As listed, BIGQUERY_READONLY is true and the tools cannot change data. To let them write with the rights of that login, set server_env: {bigquery-toolbox: {BIGQUERY_READONLY: \"false\"}} in ~/.pmcp/manifest.yaml. BIGQUERY_MAXIMUM_BYTES_BILLED, set the same way, limits what one query can cost"
+    server_card_url: "https://mcp-toolbox.dev/integrations/bigquery/prebuilt-configs/bigquery/"
+    declared_capabilities: [tools]
+
+  # === Hosted by the vendor, with one key ===
+
+  # The vendor documents SEMGREP_APP_TOKEN, also for single-tenant deployments,
+  # which have another address. So this entry reads a variable of its own.
+  semgrep:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://semgrep.dev/api/mcp/read-only"
+    headers:
+      Authorization: "Bearer ${SEMGREP_MULTI_TENANT_TOKEN}"
+    description: "Semgrep AppSec Platform - read the findings, projects, scans and policies of your organization (read-only as listed, starts no scans; only semgrep.dev, not single-tenant deployments)"
+    keywords: [semgrep, sast, security findings, code findings, vulnerabilities]
+    risk: {can: [], why: "It only reads findings, because its address is the read-only one."}
+    requires_api_key: true
+    env_var: "SEMGREP_MULTI_TENANT_TOKEN"
+    env_instructions: "Only for organizations on semgrep.dev: set SEMGREP_MULTI_TENANT_TOKEN to an API token with the scope Read-only from https://semgrep.dev/orgs/-/settings/tokens/api. pmcp sends it to semgrep.dev. SEMGREP_APP_TOKEN is not used. The address offers only tools that read, but it does not limit the token itself, so do not give it the scope Web API. Semgrep's server is in beta and needs a Teams or Enterprise plan. For a single-tenant deployment, add an entry with another name, such as my-semgrep, to your ~/.mcp.json with type http, url https://<your-tenant>.semgrep.dev/api/mcp/read-only and the header Authorization: Bearer ${SEMGREP_TENANT_TOKEN}, with a variable name of your own"
+    server_card_url: "https://docs.semgrep.dev/mcp/authentication"
+    declared_capabilities: [tools]
+
+  buildkite:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.buildkite.com/direct/readonly"
+    headers:
+      Authorization: "Bearer ${BUILDKITE_API_TOKEN}"
+    description: "Buildkite CI/CD - pipelines, builds, jobs, build logs, artifacts and test results (read-only as listed)"
+    keywords: [buildkite, build logs, build failures, builds, pipelines]
+    risk: {can: [], why: "It only reads builds and logs, because its address is the read-only one."}
+    requires_api_key: true
+    env_var: "BUILDKITE_API_TOKEN"
+    env_instructions: "Set BUILDKITE_API_TOKEN to an API access token from https://buildkite.com/user/api-access-tokens. pmcp sends it to mcp.buildkite.com. The address offers only tools that read, but it does not limit the token itself: give the token only read scopes, and only the organization you need. The tools can read build logs and artifacts, which may hold secrets. An organization with an allowlist of API addresses must add those of Buildkite's server. To allow changes, such as starting builds, add a buildkite entry to your ~/.mcp.json with type http, url https://mcp.buildkite.com/direct and the header Authorization: Bearer ${BUILDKITE_API_TOKEN}"
+    server_card_url: "https://buildkite.com/docs/apis/mcp-server/remote/configuring-ai-tools"
+    declared_capabilities: [tools]
+
+  # A name of its own: a POSTHOG_ variable can hold the key of a self-hosted
+  # PostHog, which this address does not reach.
+  posthog:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.posthog.com/mcp?readonly=true"
+    headers:
+      Authorization: "Bearer ${POSTHOG_CLOUD_PERSONAL_API_KEY}"
+    description: "PostHog product analytics - insights, SQL queries, feature flags, experiments, session replays, errors and surveys (read-only as listed; PostHog Cloud only)"
+    keywords: [posthog, product analytics, feature flags, experiments, session replay, funnels]
+    risk: {can: [], why: "It only reads your analytics, because its address asks for read-only access."}
+    requires_api_key: true
+    env_var: "POSTHOG_CLOUD_PERSONAL_API_KEY"
+    env_instructions: "Only for PostHog Cloud, US or EU: set POSTHOG_CLOUD_PERSONAL_API_KEY to a personal API key (phx_...) from https://app.posthog.com/settings/user-api-keys?preset=mcp_server, limited to the projects you need. pmcp sends it to mcp.posthog.com. Do not store the key of a self-hosted PostHog under this name. As listed, the tools read the data of every project the key reaches, also about your users; some tools use a language model, which PostHog bills as AI usage. To allow changes, add a posthog entry to your ~/.mcp.json with type http, url https://mcp.posthog.com/mcp and the header Authorization: Bearer ${POSTHOG_CLOUD_PERSONAL_API_KEY}: the tools can then change and delete feature flags, experiments, dashboards and surveys, and send e-mail through workflows"
+    server_card_url: "https://posthog.com/docs/model-context-protocol/faq"
+    declared_capabilities: [tools]
+
+  digitalocean:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.digitalocean.com/mcp"
+    headers:
+      Authorization: "Bearer ${DIGITALOCEAN_API_TOKEN}"
+    description: "DigitalOcean - Droplets, App Platform, databases, Kubernetes, networking and DNS (can create, resize and delete live resources, which cost money)"
+    keywords: [digitalocean, droplets, droplet, app platform]
+    risk: {can: [spend, delete], why: "It can create servers and databases that cost money, and delete them."}
+    requires_api_key: true
+    env_var: "DIGITALOCEAN_API_TOKEN"
+    env_instructions: "Set DIGITALOCEAN_API_TOKEN to a personal access token from https://cloud.digitalocean.com/account/api/tokens. pmcp sends it to mcp.digitalocean.com. The tools can do what the token's scopes allow: choose Read Only, or Custom Scopes for the services you need. With Full Access they can create, resize and delete servers, databases, clusters, apps and DNS records, and DigitalOcean bills what they create. There is no read-only address, and a tools list in your policy cannot allow reading alone: the server offers one general tool, invoke_tool, that runs all others. To keep the server off, add digitalocean to servers.denylist in your policy"
+    server_card_url: "https://docs.digitalocean.com/reference/mcp/configure-mcp/"
+    declared_capabilities: [tools]
+
+  # Not `resend`, and no keyword of that one word: discovery would offer it for
+  # requests such as "resend the text message with twilio".
+  resend-email:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.resend.com/mcp"
+    headers:
+      Authorization: "Bearer ${RESEND_API_KEY}"
+    description: "Resend e-mail - send e-mails and broadcasts, manage contacts, domains, webhooks and API keys, read received e-mail (sends real e-mail from your domains)"
+    keywords: [resend email, resend api, resend domains, send email, transactional email, email broadcasts]
+    risk: {can: [send, delete], why: "It can send e-mail, also to whole audiences, and delete contacts and domains."}
+    requires_api_key: true
+    env_var: "RESEND_API_KEY"
+    env_instructions: "Set RESEND_API_KEY to an API key from https://resend.com/api-keys. pmcp sends it to mcp.resend.com. The tools send real e-mail to anyone, also to whole audiences. A key with the permission Sending access can only send, and can be limited to one domain. One with Full access can also read received e-mail and logs, change and delete contacts, domains, webhooks and automations, and create API keys. There is no read-only form. To keep the server off, add resend-email to servers.denylist in your policy"
+    server_card_url: "https://resend.com/docs/mcp-server"
+    declared_capabilities: [tools]
+
+  # Not `monday`: discovery would offer it for every request that names the day.
+  monday-com:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.monday.com/mcp"
+    headers:
+      Authorization: "Bearer ${MONDAY_TOKEN}"
+    description: "monday.com - read, create, change and delete boards, items, docs, forms, dashboards and automations (acts with all rights of the token's user)"
+    keywords: [monday.com, monday com, monday boards, monday board]
+    risk: {can: [send, delete], why: "It can write updates, and change and delete items and whole boards."}
+    requires_api_key: true
+    env_var: "MONDAY_TOKEN"
+    env_instructions: "Set MONDAY_TOKEN to a personal API token: in monday.com, click your profile picture > Developers > My access tokens. pmcp sends it to mcp.monday.com. The token has all rights of its user and cannot be narrowed, and the hosted server has no read-only form: the tools can create, change and delete boards, items, docs, forms and automations, send notifications to people and publish workflows. One tool, all_monday_api, runs any change that monday.com's API has, so a tools list in your policy must deny it too. Use the token of a user who reaches only the boards the agent needs. The calls count toward the account's daily API limit. To keep the server off, add monday-com to servers.denylist in your policy"
+    server_card_url: "https://developer.monday.com/api-reference/docs/mcp-api-token"
+    declared_capabilities: [tools]
+
+  # The variable names the region: Intercom has another address for the EU.
+  intercom:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://mcp.intercom.com/mcp"
+    headers:
+      Authorization: "Bearer ${INTERCOM_US_ACCESS_TOKEN}"
+    description: "Intercom - search customer conversations, contacts and Help Center articles (US workspaces as listed; can also add notes, close and assign conversations, and publish articles)"
+    keywords: [intercom, help center, customer conversations, customer support]
+    risk: {can: [send, delete], why: "It can publish help articles, and close and assign customer conversations."}
+    requires_api_key: true
+    env_var: "INTERCOM_US_ACCESS_TOKEN"
+    env_instructions: "Only for Intercom workspaces hosted in the US: set INTERCOM_US_ACCESS_TOKEN to the access token of an app in your own workspace, from Configure > Authentication in the Developer Hub (https://app.intercom.io/a/apps/_/developer-hub/app-packages). pmcp sends it to mcp.intercom.com. The tools can read customer data, add internal notes, close, snooze, reopen and assign conversations, and create and publish Help Center articles, as far as the app's permissions allow. To keep them from changing anything, leave out Write conversations, and Read and write articles, which Help Center search needs too. For a workspace in the EU, add an entry with another name, such as intercom-eu, to your ~/.mcp.json with type http, url https://mcp.eu.intercom.com/mcp and the header Authorization: Bearer ${INTERCOM_EU_ACCESS_TOKEN}, with a variable name of your own. Intercom does not offer this server for workspaces in Australia. To keep the server off, add intercom to servers.denylist in your policy"
+    server_card_url: "https://developers.intercom.com/docs/guides/mcp"
+    declared_capabilities: [tools]
+
+  motherduck:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://api.motherduck.com/mcp"
+    headers:
+      Authorization: "Bearer ${MOTHERDUCK_TOKEN}"
+    description: "MotherDuck cloud data warehouse (DuckDB) - run SQL, browse databases and shares, Dives and scheduled Flights (can also change and delete data; queries use billed compute)"
+    keywords: [motherduck, duckdb, parquet, sql]
+    risk: {can: [spend, delete], why: "It can change and delete data, and start scheduled jobs that use paid computing."}
+    requires_api_key: true
+    env_var: "MOTHERDUCK_TOKEN"
+    env_instructions: "Set MOTHERDUCK_TOKEN to an access token from https://app.motherduck.com, under Settings > Access Tokens. pmcp sends it to api.motherduck.com, which serves all regions. With a read/write token the tools can create, change and delete data, share it, and schedule Flights, Python jobs that run on MotherDuck. For read-only SQL use a read scaling token: MotherDuck then refuses SQL that writes, and the databases and shares must be attached beforehand. MotherDuck does not say whether that token also stops Flights and sharing. To keep the server off, add motherduck to servers.denylist in your policy"
+    server_card_url: "https://motherduck.com/docs/key-tasks/ai-and-motherduck/mcp-workflows/connect-with-access-token/"
+    declared_capabilities: [tools]
 
 # Discovery queue location
 discovery_queue_path: ".pmcp/discovery_queue.json"

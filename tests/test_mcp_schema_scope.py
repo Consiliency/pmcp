@@ -76,7 +76,8 @@ def test_invoke_description_matches_required_key_check() -> None:
     assert tool.description == (
         "Invoke a downstream tool. PMCP checks required argument keys; "
         "it does not fully validate downstream argument or output schemas. "
-        "Output is truncated when too large."
+        "Output is truncated when too large. ok is false when the call or "
+        "the tool itself failed; a tool's own error is then in result."
     )
 
 

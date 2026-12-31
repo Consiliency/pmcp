@@ -45,6 +45,7 @@ from pmcp.client.manager import ClientManager
 from pmcp.config.loader import load_configs, manifest_server_to_config
 from pmcp.manifest import installer
 from pmcp.manifest.loader import ServerConfig, load_manifest
+from pmcp.package_keys import storage_name
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
@@ -356,6 +357,8 @@ def _discovered(**change: Any) -> ServerConfig:
         command="npx",
         args=["-y", "disc@1.0.0"],
         env_var="DISC_TOKEN",
+        package="disc",
+        package_env_vars=["DISC_TOKEN"],
         entry_origin="discovered",
         **change,
     )
@@ -364,7 +367,7 @@ def _discovered(**change: Any) -> ServerConfig:
 def test_a_discovered_server_auth_check_is_refused(
     host: Host,
 ) -> None:
-    host.write_store("DISC_TOKEN=discovered-value-1\n")
+    host.write_store(f"{storage_name('disc', 'DISC_TOKEN')}=discovered-value-1\n")
     _start(host)
     server = _discovered(auth_check=replace(CHECK, env_var="DISC_TOKEN"))
     with pytest.raises(AuthCheckRefusedError) as raised:
@@ -1254,6 +1257,7 @@ def test_a_disconnect_after_a_failed_handshake_cancels_its_check(
 
 
 @posix
+@pytest.mark.allow_servers("brightdata")
 def test_the_whole_path_is_value_free(
     host: Host,
     npx: Npx,
@@ -1601,6 +1605,7 @@ def test_a_disconnect_reports_no_rejection() -> None:
     assert out.auth_state == "none"
 
 
+@pytest.mark.allow_servers("brightdata")
 def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(
     host: Host,
     monkeypatch: pytest.MonkeyPatch,
@@ -1634,12 +1639,14 @@ def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(
 
 @pytest.mark.parametrize(
     "error",
-    [ConnectionError("offline"), RuntimeError("boom"), TimeoutError()],
+    [ConnectionError("offline"), RuntimeError("boom"), TimeoutError(), None],
+    ids=["offline", "raises", "timeout", "tool-error"],
 )
 @pytest.mark.parametrize("rejected", [True, False])
 def test_a_failed_invoke_reports_the_rejection(
-    error: Exception, rejected: bool
+    error: Exception | None, rejected: bool
 ) -> None:
+    from pmcp.client.manager import TaskReply
     from pmcp.types import RiskHint, ToolInfo
 
     manager = RejectingManager()
@@ -1656,6 +1663,8 @@ def test_a_failed_invoke_reports_the_rejection(
     )
 
     async def failing(*_a: Any, **_k: Any) -> Any:
+        if error is None:
+            return TaskReply({"content": [], "isError": True}, None)
         raise error
 
     manager.call_tool_with_task = failing  # type: ignore[method-assign]
@@ -1667,8 +1676,13 @@ def test_a_failed_invoke_reports_the_rejection(
     tools._ensure_server_for_tool = connected  # type: ignore[method-assign]
     out = _run(tools.invoke({"tool_id": "svc::t", "arguments": {}}))
     assert not out.ok
-    assert out.auth_state == ("credential_rejected" if rejected else "none")
-    assert ("restart_server" in (out.next_step or "")) is rejected
+    # An answer of the tool itself says nothing about the key: "file not found"
+    # must not ask the user to replace it.
+    reported = rejected and error is not None
+    assert out.auth_state == ("credential_rejected" if reported else "none")
+    assert ("restart_server" in (out.next_step or "")) is reported
+    event = tools._audit_events[-1]
+    assert event.auth_event == ("credential_rejected" if reported else None)
 
 
 def test_config_status_lists_the_typed_refusal(

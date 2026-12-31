@@ -29,6 +29,7 @@ from pmcp import cli
 from pmcp.client.manager import ClientManager, ManagedClient
 from pmcp.config.loader import load_configs, load_modern_peer_config
 from pmcp.config.modern import MODERN_BASE_REVISION, ModernPeerConfig
+from pmcp.manifest.installer import JobManager
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import (
     MODERN_CHANGE_NOT_APPLIED,
@@ -114,6 +115,8 @@ class _Env:
         self.operator.parent.mkdir()
         self.write({})
         monkeypatch.setenv("PMCP_CONFIG", str(self.operator))
+        # No install that an earlier test of this process left behind.
+        monkeypatch.setattr(JobManager, "_instance", None)
         self.manager = ClientManager()
         self.recorder = _Recorder()
         # V0: only the consumer is replaced.

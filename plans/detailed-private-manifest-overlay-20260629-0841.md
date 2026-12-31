@@ -1,5 +1,8 @@
 # Detailed plan: private/custom MCP manifest overlay
 
+> **Status (2026-12-26):** shipped in 1.18.0 (Consiliency/pmcp#86). Unticked
+> boxes below were never updated.
+
 > **Plan Mode was NOT active when this was produced.** Planning artifact only — no implementation has begun.
 
 ## Task

@@ -1,5 +1,8 @@
 # Detailed plan: stop the project `.env` reaching downstream servers
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#237). Unticked boxes below
+> were never updated.
+
 > **Revision 3 (2026-09-06).** Revs 1 and 2.1 boarded DISAGREE. Six defects
 > across them, all one class: **both revisions tried to re-derive what
 > `load_dotenv` had done — which keys it introduced, how it interpolated, how

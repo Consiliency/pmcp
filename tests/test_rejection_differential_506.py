@@ -30,7 +30,25 @@ on purpose since, each derived from its cause rather than recorded again:
 * a server whose command cannot be started (``npx`` or ``uvx`` is missing) says
   that it failed at the spawn, its auth state is ``unknown``, its status is
   ``error`` on every path, and ``next_step`` names the command
-  (Consiliency/pmcp#302).
+  (Consiliency/pmcp#302);
+* the ``credential_unavailable`` hint in the diagnostics gives the two retry
+  tools their full names (Consiliency/pmcp#635);
+* the instructions of ``brightdata`` name only variables its package still reads
+  (Consiliency/pmcp#648);
+* a refusal carries no ``feedback_hint``: a missing or unavailable credential, a
+  policy denial, an unknown tool. It stays where a server could not be started,
+  also on the answer that its tool is not found. The instructions of
+  ``brightdata`` say how to store its variables. The answer of
+  ``gateway.provision`` to a missing key names the variable in its message;
+* ``browser-use`` has no second key and no second way to sign in any more: the
+  code no longer treats a server of that name differently.
+
+The servers no scenario drives come from ``rejection_differential_catalog.json``,
+the names and credential variables pmcp shipped at ``bb4d121`` and which of them
+were remote, not from today's catalog: ``config_status`` and ``gateway.health``
+have a row for each, so an entry added, removed or given another variable would
+change every digest here. The driven ones are today's shipped entries, but
+``browser-use`` keeps the key that it needed at ``bb4d121``.
 
 Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is
@@ -50,9 +68,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
+from pmcp import credential_state
 from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
+from pmcp.manifest import loader as manifest_loader
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import ServerStatus, ServerStatusEnum
@@ -64,9 +85,24 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - `host` is a fixture
     host,
 )
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="posix spawns")
 
 GOLDEN = Path(__file__).parent / "fixtures" / "rejection_differential_bb4d121.json"
+CATALOG = GOLDEN.with_name("rejection_differential_catalog.json")
+#: The shipped entries the scenarios drive.
+DRIVEN = ("brightdata", "browser-use", "firecrawl", "memory")
+#: ``browser-use`` stands for a server with one plain key, which it had then.
+BROWSER_USE_THEN = {
+    "requires_api_key": True,
+    "env_var": "OPENAI_API_KEY",
+    "env_instructions": "Set OPENAI_API_KEY (or ANTHROPIC_API_KEY in env override) for "
+    "Browser Use local agent",
+}
+
+#: What is compared is each answer once the server may start.
+pytestmark = [
+    pytest.mark.skipif(os.name != "posix", reason="posix spawns"),
+    pytest.mark.allow_servers(*DRIVEN),
+]
 WRITE = os.environ.get("PMCP_REJECTION_GOLDEN")
 KEY = "plain-brightdata-key-0001"
 KEY2 = "plain-brightdata-key-0002"
@@ -150,6 +186,22 @@ class Run:
         diagnostics = health.pop("gateway_diagnostics")
         diagnostics["auth_state_semantics"].pop("credential_rejected", None)
         diagnostics.pop("npm_identity", None)  # the host's npm, not pmcp's
+        # Its general text also covers a config entry that has to be edited now
+        # (tests/test_configured_hosted_names.py); this was main's.
+        unavailable = diagnostics["auth_state_semantics"]["credential_unavailable"]
+        assert "command_required" in unavailable["meaning"]
+        unavailable["meaning"] = (
+            "PMCP could not determine the server's credential (for example its user "
+            "store exists but cannot be read), so it refuses to start the server "
+            "rather than start it without the credential or with a fallback value."
+        )
+        _, retry = unavailable["primary_next_action"].split(", then ")
+        assert retry == "retry gateway.connect_server or gateway.restart_server."
+        unavailable["primary_next_action"] = (
+            "Fix the condition named by credential_reason (for store_unreadable: "
+            "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
+            "connect_server or restart_server."
+        )
         health.pop("audit_events", None)
         status = self.dump(await self.tools.config_status())
         events = [self.dump(e) for e in list(self.tools._audit_events)[self.seen :]]
@@ -316,7 +368,6 @@ SCENARIOS: dict[str, Callable[..., Any]] = {
         for kind, store in (
             ("none", MISSING),
             ("openai", "OPENAI_API_KEY=openai-value-0001\n"),
-            ("anthropic", "ANTHROPIC_API_KEY=anthropic-value-0001\n"),
         )
     },
     **{
@@ -371,6 +422,36 @@ SCENARIOS: dict[str, Callable[..., Any]] = {
 }
 
 
+@pytest.fixture(autouse=True)
+def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A shipped manifest of the driven entries and the pinned other names."""
+    document = yaml.safe_load(manifest_loader._SHIPPED_MANIFEST_PATH.read_text())
+    servers = {name: document["servers"][name] for name in DRIVEN}
+    servers["browser-use"].update(BROWSER_USE_THEN)
+    runs: dict[str, dict[str, Any]] = {
+        "local": {"command": "npx", "args": ["-y", "pinned"]},
+        "remote": {
+            "transport": "streamable-http",
+            "url": "https://pinned.example.invalid/mcp",
+        },
+    }
+    for kind, names in json.loads(CATALOG.read_text()).items():
+        for name, env_var in names.items():
+            servers[name] = {
+                "description": name,
+                "keywords": [name],
+                "requires_api_key": env_var is not None,
+                "env_var": env_var,
+                **runs[kind],
+            }
+    path = tmp_path / "shipped-manifest.yaml"
+    path.write_text(yaml.safe_dump({**document, "servers": servers}))
+    monkeypatch.setattr(manifest_loader, "_SHIPPED_MANIFEST_PATH", path)
+    yield
+    # It was read from this file; the next test on this worker has the real one.
+    manifest_loader._shipped_manifest_entries.cache_clear()
+
+
 @pytest.fixture
 def npx(host: Host, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = host.home.parent / "npxbin"
@@ -384,6 +465,11 @@ def npx(host: Host, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     # This differential pins default behavior; the opt-in floor has its own
     # live/cached/provisioning matrix in test_mcp_annotation_trust.py.
     monkeypatch.delenv("PMCP_STRICT_TOOL_HINTS", raising=False)
+    # Added since: a next step for a reference in a remote header. It has its
+    # own test in test_migrate_op_487.py.
+    monkeypatch.delitem(
+        credential_state._NEXT_STEPS, credential_state.REMOTE_REFERENCE_UNSUPPORTED
+    )
     monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
     yield directory
 

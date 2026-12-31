@@ -2157,7 +2157,6 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("admit_modern_invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.error"): _LOOKUP,
     ("invoke", "InvokeOutput.task"): _DERIVED,
-    ("invoke", "process_output.redact"): _DERIVED,
     ("provision", "ProvisionOutput.server"): _LOOKUP,
     ("update_server", "UpdateServerOutput.server"): _LOOKUP,
     ("provision_status", "ProvisionJobStatus.job_id"): _LOOKUP,
@@ -2165,6 +2164,7 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
         "accepted; the refusals are of the package and env vars, described (rev 12)"
     ),
     ("register_discovered_server", "ServerConfig.env_var"): _ACCEPTED,
+    ("register_discovered_server", "ServerConfig.package_env_vars"): _ACCEPTED,
     ("register_discovered_server", "ServerConfig.name"): _ACCEPTED,
     ("register_discovered_server", "ServerConfig.package"): _ACCEPTED,
     # Consiliency/pmcp#342 split `request_capability` into its tiers
@@ -2189,7 +2189,9 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("tasks_result", "GatewayAuditEvent.server_name"): _LOOKUP,
     ("tasks_result", "ResultGuardObservation.server_name"): _LOOKUP,
     ("tasks_result", "GatewayAuditEvent.task_id"): _LOOKUP,
-    ("tasks_result", "process_output.redact"): _DERIVED,
+    # The server name selects the policy and the catalog entries; it is not in
+    # the task.
+    ("tasks_result", "TasksResultOutput.task"): _DERIVED,
     ("tasks_cancel", "GatewayAuditEvent.server_name"): _LOOKUP,
     ("tasks_cancel", "GatewayAuditEvent.task_id"): _LOOKUP,
 }
@@ -2265,7 +2267,11 @@ def _copied_inputs() -> set[tuple[str, str]]:
 
     found: set[tuple[str, str]] = set()
     for fn in _gateway_tools_class().body:
-        if not isinstance(fn, ast.AsyncFunctionDef) or fn.name.startswith("_"):
+        if not isinstance(fn, ast.AsyncFunctionDef):
+            continue
+        # The body of `update_server`, which only cleans its answer.
+        tool = "update_server" if fn.name == "_update_server" else fn.name
+        if tool.startswith("_"):
             continue
         bound: dict[str, str] = {}
         for node in ast.walk(fn):
@@ -2301,7 +2307,7 @@ def _copied_inputs() -> set[tuple[str, str]]:
                 ):
                     continue
                 if reads(value, bound):
-                    found.add((fn.name, f"{label}.{keyword.arg}"))
+                    found.add((tool, f"{label}.{keyword.arg}"))
     return found
 
 
