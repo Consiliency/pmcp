@@ -221,11 +221,7 @@ class TestListenStreamCap:
                             message = await asyncio.wait_for(
                                 _next_data_frame(response_b.aiter_lines()), timeout=3.0
                             )
-                        except (asyncio.TimeoutError, TimeoutError, AssertionError):
-                            # asyncio.TimeoutError is listed explicitly: on the
-                            # 3.10 floor it is NOT the builtin, so catching the
-                            # builtin alone lets a slow ack escape the retry
-                            # (Consiliency/pmcp#269).
+                        except (TimeoutError, AssertionError):
                             message = None
                     last = message
                     return (

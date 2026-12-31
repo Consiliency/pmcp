@@ -1,12 +1,9 @@
-"""A bounded wait that never loses its caller's cancellation (Consiliency/pmcp#324).
+"""A bounded wait that never holds up its caller's cancellation (Consiliency/pmcp#324).
 
-`asyncio.wait_for` on Python 3.10 and 3.11 ends its ``except CancelledError``
-with ``if fut.done(): return fut.result()``: when the awaited work finishes in
-the same loop turn as a cancel of the *caller* lands, the cancel is swallowed
-and the result returned as if nothing happened (and on 3.11 the task's
-``cancelling()`` count is left raised, so a later ``asyncio.timeout()``
-reports a cancellation instead of a timeout). A teardown that "finished" that
-way lets its caller carry on -- `restart_server` spawns a replacement,
+`asyncio.wait_for` awaits a coroutine in the caller's own task: a cancel of
+the caller is delivered inside the work, and the caller then waits, without a
+bound, until the work has unwound. Work that suppresses the cancel swallows
+it, and the caller carries on -- `restart_server` spawns a replacement,
 `refresh` reconnects, the update probe returns its result -- after it was
 cancelled.
 
@@ -44,7 +41,7 @@ async def bounded_wait(aw: Awaitable[_T], timeout: float | None) -> _T:
       caller's ``CancelledError`` propagates, even when the work had already
       finished in the same turn.
 
-    ``timeout=0`` differs from `wait_for` (which on 3.10/3.11 raises before
+    ``timeout=0`` differs from `wait_for` (which raises before
     the work runs): `asyncio.wait` lets the work take one step first. No
     caller passes 0.
     """
@@ -65,7 +62,7 @@ async def bounded_wait(aw: Awaitable[_T], timeout: float | None) -> _T:
         await asyncio.wait({task})
     except asyncio.CancelledError:
         # Cancelled while the timed-out work unwinds: leave it, but retrieve
-        # its outcome when it ends (claude round 6, N1: else 3.11+ logs
+        # its outcome when it ends (claude round 6, N1: else asyncio logs
         # "Task exception was never retrieved").
         task.add_done_callback(_retrieve)
         raise

@@ -13,7 +13,6 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -1371,4 +1370,3 @@ def test_the_helper_ships_beside_the_python_module() -> None:
     """The resolver is dead without its `.js`, and a wheel is what ships."""
     assert HELPER.is_file()
     assert HELPER.name == "_npm_resolve.js"
-    assert sys.version_info >= (3, 10)

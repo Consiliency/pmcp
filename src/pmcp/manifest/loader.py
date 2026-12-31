@@ -2579,9 +2579,8 @@ def _serialize(value: Any) -> bytes | None:
     """``pickle.dumps(value)``, or None when it cannot be serialized.
 
     A result that loads fine must never fail because of the cache: a deeply
-    aliased overlay (500 chained YAML anchors, 11 KB) parses with SafeLoader
-    but exceeds pickle's recursion limit on Python 3.10/3.11. Such a result is
-    returned uncached. The log line names only the exception class.
+    nested one exceeds pickle's recursion limit. Such a result is returned
+    uncached. The log line names only the exception class.
     """
     try:
         return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)

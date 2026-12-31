@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import builtins
 import os
 from pathlib import Path
 import signal
@@ -557,8 +556,7 @@ async def test_one_caller_cancel_is_delivered_exactly_once() -> None:
         except asyncio.CancelledError:
             current = asyncio.current_task()
             assert current is not None
-            if sys.version_info >= (3, 11):
-                seen["cancelling"] = current.cancelling()
+            seen["cancelling"] = current.cancelling()
             await asyncio.sleep(0)  # a second, queued cancel would land here
             return "caught once"
         return "not cancelled"
@@ -573,8 +571,7 @@ async def test_one_caller_cancel_is_delivered_exactly_once() -> None:
             await _drain(mgr, gate)
 
     assert (kind, value) == ("returned", "caught once")
-    if sys.version_info >= (3, 11):
-        assert seen["cancelling"] == 2  # both requests counted, one delivered
+    assert seen["cancelling"] == 2  # both requests counted, one delivered
 
 
 async def test_a_failing_terminate_still_drops_the_stale_client() -> None:
@@ -809,7 +806,6 @@ async def test_a_cancel_scope_gets_its_cancel_without_waiting_on_the_teardown() 
     assert record == ["killed"]
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.timeout is 3.11+")
 async def test_a_timeout_scope_around_the_teardown_still_reports_timeout() -> None:
     mgr = ClientManager()
     gate, record = _Gate(), []
@@ -838,7 +834,6 @@ async def test_a_timeout_scope_around_the_teardown_still_reports_timeout() -> No
     assert record == ["killed"] and "srv" not in mgr._clients
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="TaskGroup is 3.11+")
 async def test_a_taskgroup_sibling_failure_kills_the_tree() -> None:
     mgr = ClientManager()
     gate, record = _Gate(), []
@@ -860,8 +855,7 @@ async def test_a_taskgroup_sibling_failure_kills_the_tree() -> None:
         finally:
             await _drain(mgr, gate)
 
-    group_type = getattr(builtins, "BaseExceptionGroup")  # 3.11+ only
-    assert kind == "raised" and isinstance(detail, group_type)
+    assert kind == "raised" and isinstance(detail, BaseExceptionGroup)
     assert [type(e) for e in detail.exceptions] == [ValueError]
     assert record == ["killed"] and "srv" not in mgr._clients
 
@@ -1121,8 +1115,7 @@ def _cancel_in_the_turn_it_finishes(
     """Wrap the coroutine method ``obj.<attr>`` so that, as the real one
     returns, the cancel of ``victim[0]`` is scheduled with `call_soon`: it
     then lands in the same loop turn as the awaited work completes, before
-    the waiter resumes -- the window in which `asyncio.wait_for` on 3.10 and
-    3.11 returns the result instead of raising (grok round 5)."""
+    the waiter resumes (grok round 5)."""
     real = getattr(obj, attr)
 
     async def finishing_then_cancelled(*args: Any, **kwargs: Any) -> Any:
@@ -1135,55 +1128,77 @@ def _cancel_in_the_turn_it_finishes(
 
 async def test_bounded_wait_keeps_a_cancel_that_lands_as_the_work_finishes() -> None:
     """The helper itself: the work completes and the caller is cancelled in
-    the same turn. `bounded_wait` raises the caller's `CancelledError` on
-    every version; on 3.11+ the task's `cancelling()` is 1 when it is caught
-    (delivered once) and an `uncancel()` -- what any scope does -- leaves a
-    later `asyncio.timeout()` working. The stdlib `wait_for` is measured
-    alongside as the control (it swallows on 3.10/3.11)."""
+    the same turn. `bounded_wait` raises the caller's `CancelledError`; the
+    task's `cancelling()` is 1 when it is caught (delivered once) and an
+    `uncancel()` -- what any scope does -- leaves a later `asyncio.timeout()`
+    working."""
 
     async def work() -> str:
         return "done"
 
-    async def caller(waiter: Any, victim: list[asyncio.Task[Any]]) -> str:
+    async def caller(victim: list[asyncio.Task[Any]]) -> str:
         holder = type("H", (), {})()
         holder.run = work
         _cancel_in_the_turn_it_finishes(holder, "run", victim)
         try:
-            await waiter(holder.run(), 5.0)
+            await manager_mod.bounded_wait(holder.run(), 5.0)
         except asyncio.CancelledError:
             task = asyncio.current_task()
             assert task is not None
-            if sys.version_info >= (3, 11):
-                assert task.cancelling() == 1
-                task.uncancel()
-                assert task.cancelling() == 0
-                try:
-                    async with asyncio.timeout(0.01):
-                        await asyncio.sleep(1)
-                except TimeoutError:
-                    return "cancelled; a later timeout still reports TimeoutError"
-                return "cancelled; a later timeout was poisoned"
-            return "cancelled"
+            assert task.cancelling() == 1
+            task.uncancel()
+            assert task.cancelling() == 0
+            try:
+                async with asyncio.timeout(0.01):
+                    await asyncio.sleep(1)
+            except TimeoutError:
+                return "cancelled; a later timeout still reports TimeoutError"
+            return "cancelled; a later timeout was poisoned"
         return "swallowed"
 
     victim: list[asyncio.Task[Any]] = []
-    task = asyncio.create_task(caller(manager_mod.bounded_wait, victim))
+    task = asyncio.create_task(caller(victim))
     victim.append(task)
     outcome = await asyncio.wait_for(task, _HANG_GUARD_S)
-    if sys.version_info >= (3, 11):
-        assert outcome == "cancelled; a later timeout still reports TimeoutError"
-    else:
-        assert outcome == "cancelled"
+    assert outcome == "cancelled; a later timeout still reports TimeoutError"
 
-    control: list[asyncio.Task[Any]] = []
-    ctask = asyncio.create_task(caller(asyncio.wait_for, control))
-    control.append(ctask)
+
+@pytest.mark.parametrize(
+    ("waiter", "expected"),
+    [(manager_mod.bounded_wait, "cancelled"), (asyncio.wait_for, "swallowed")],
+    ids=["bounded_wait", "wait_for"],
+)
+async def test_bounded_wait_does_not_wait_for_work_that_holds_a_cancel_up(
+    waiter: Any, expected: str
+) -> None:
+    """Why `bounded_wait` is still needed: `asyncio.wait_for` runs the work in
+    the caller's task, so work that catches the cancel and goes on keeps the
+    caller waiting and then swallows its cancellation."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def work() -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    async def caller() -> str:
+        try:
+            await waiter(work(), 60.0)
+        except asyncio.CancelledError:
+            return "cancelled"
+        return "swallowed"
+
+    task = asyncio.create_task(caller())
+    await asyncio.wait_for(entered.wait(), _HANG_GUARD_S)
+    task.cancel()
     try:
-        control_outcome = await asyncio.wait_for(ctask, _HANG_GUARD_S)
-    except asyncio.CancelledError:
-        control_outcome = "cancelled late"
-    if sys.version_info < (3, 12):
-        assert control_outcome in ("swallowed", "cancelled late"), control_outcome
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert bool(done) is (expected == "cancelled")
+    finally:
+        release.set()
+    assert await asyncio.wait_for(task, _HANG_GUARD_S) == expected
 
 
 async def test_a_cancel_during_the_post_timeout_wait_retrieves_the_outcome() -> None:
@@ -1277,8 +1292,8 @@ async def test_a_cancel_as_the_leader_exits_is_not_swallowed_by_terminate(
     tmp_path: Path,
 ) -> None:
     """Grok round 5, `_terminate_process_tree`: a real child exits on SIGTERM
-    and the caller is cancelled in the same turn. The cancel propagates (on
-    3.10/3.11 `wait_for` returned normally), the tree is dead."""
+    and the caller is cancelled in the same turn. The cancel propagates,
+    the tree is dead."""
     mgr, _cfg, pids = await _real_server(tmp_path, "srv", "default-sigterm")
     managed = mgr._clients["srv"]
     victim: list[asyncio.Task[Any]] = []
@@ -1305,10 +1320,8 @@ async def test_a_restart_cancelled_as_the_old_server_exits_spawns_nothing(
     tmp_path: Path,
 ) -> None:
     """Grok round 5, `restart_server`: the old server exits on SIGTERM and
-    the restart is cancelled in that same turn. On 3.10/3.11 `wait_for`
-    swallowed the cancel, `disconnect_server` returned normally and the
-    restart spawned a replacement. Now: `CancelledError`, nothing spawned,
-    no client registered, the old tree dead."""
+    the restart is cancelled in that same turn: `CancelledError`, nothing
+    spawned, no client registered, the old tree dead."""
     mgr, cfg, pids = await _real_server(tmp_path, "srv", "default-sigterm")
     managed = mgr._clients["srv"]
     spawns: list[str] = []
@@ -1343,8 +1356,7 @@ async def test_an_update_probe_cancelled_as_it_finishes_is_cancelled(
     tmp_path: Path,
 ) -> None:
     """Grok round 5, the update probe: `communicate()` completes and the
-    caller is cancelled in the same turn. On 3.10/3.11 `wait_for` returned
-    the probe result and skipped the kill. Now the cancel propagates."""
+    caller is cancelled in the same turn. The cancel propagates."""
     from pmcp.policy.policy import PolicyManager
     from pmcp.tools.handlers import GatewayTools
 
@@ -1406,7 +1418,7 @@ async def _reaped_leader_with_grandchild() -> tuple[ManagedClient, int]:
     managed.is_remote = False
     assert os.getpgid(process.pid) == process.pid  # start_new_session: pgid == pid
     process.stdin.write(b"exit\n")
-    # Not `process.wait()`: on 3.11+ it also waits for the pipes to close,
+    # Not `process.wait()`: on 3.12 it also waits for the pipes to close,
     # and the grandchild holds them. The child watcher sets `returncode`
     # when it reaps the leader.
     await eventually(lambda: process.returncode is not None, timeout=_HANG_GUARD_S)

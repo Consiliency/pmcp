@@ -223,22 +223,10 @@ def _iter_leaf_exceptions(
 ) -> Iterator[BaseException]:
     """Yield the concrete exceptions inside an exception group, recursively.
 
-    Detected by duck-typing `.exceptions` rather than `isinstance`, because the
-    type differs by interpreter: 3.11+ raises the builtin `BaseExceptionGroup`,
-    while on 3.10 anyio raises `exceptiongroup.ExceptionGroup` from the
-    backport (verified: both expose `.exceptions`, and neither name is
-    importable on the other interpreter). Every element is checked to be a
-    `BaseException`, so an unrelated class that merely has an `exceptions`
-    attribute is not mistaken for a group.
+    An unrelated class that merely has an `exceptions` attribute is no group.
     """
-    nested = getattr(exc, "exceptions", None)
-    if (
-        _depth < _MAX_GROUP_DEPTH
-        and isinstance(nested, (tuple, list))
-        and nested
-        and all(isinstance(item, BaseException) for item in nested)
-    ):
-        for item in nested:
+    if _depth < _MAX_GROUP_DEPTH and isinstance(exc, BaseExceptionGroup):
+        for item in exc.exceptions:
             yield from _iter_leaf_exceptions(item, _depth + 1)
     else:
         yield exc
@@ -370,7 +358,7 @@ async def _reap_child(
     if not isinstance(task, asyncio.Future):
         # A test double, not a task: cancel it unless done and move on, as
         # the old `shield` + `except Exception` path effectively did.
-        # `asyncio.wait` on such an object would wait forever on 3.11+.
+        # `asyncio.wait` on such an object would wait forever.
         if not task.done():
             task.cancel()
         return
@@ -1099,8 +1087,8 @@ def _kill_process_tree_now(
     :func:`pmcp.child_output.kill_process_tree_now`, the one kill rule every
     kill site shares (Consiliency/pmcp#388 round 7): the leader only while
     it is alive or an unreaped zombie -- asked of the kernel, not only
-    ``returncode``, since asyncio's watcher thread reaps first on 3.10/3.11
-    -- and the group through the retained, checked id once it is reaped.
+    ``returncode``, since asyncio's watcher thread reaps first without a
+    pidfd -- and the group through the retained, checked id once it is reaped.
     """
     kill_process_tree_now(process, group_pgid=group_pgid)
     # And its pipes, now: every teardown that drops a process closes them
@@ -2045,8 +2033,8 @@ class ManagedClient:
     transport_shutdown: asyncio.Event | None = None
     # The SSE event limit, in bytes, that pmcp gave this connection's
     # transport (`pmcp.client.sse_limits`): the one reading of the setting
-    # made for this connection. None when the transport takes no
-    # such argument -- legacy SSE, streamable HTTP before SDK 2.3 -- and for
+    # made for this connection. None when the transport gets no
+    # such argument from pmcp -- legacy SSE -- and for
     # stdio: pmcp then configured nothing, whatever the SDK does by itself.
     sse_event_limit: int | None = None
     # Set, to the limit that was enforced, once an SSE event passed it on
@@ -5681,8 +5669,9 @@ class ClientManager:
             raise ValueError(f"Server {config.name} has unsupported remote config type")
 
         # Read first, so an unusable setting stops the connect before
-        # anything is resolved or opened. `sse_client` takes no event limit
-        # in any supported SDK, so none is passed and none is claimed.
+        # anything is resolved or opened. `sse_client` takes an event limit,
+        # but pmcp does not pass it yet, so none is claimed; the SDK's own
+        # limit of 1 MiB applies.
         limit = sse_limit_bytes()
         remote_config = config.config
         headers = _remote_headers(
@@ -5703,8 +5692,8 @@ class ClientManager:
 
         # Read first, so an unusable setting stops the connect before
         # anything is resolved or opened. The limit is passed only when the
-        # installed `streamable_http_client` declares the keyword (SDK 2.3.0
-        # and later); the call below is made once, with or without it.
+        # installed `streamable_http_client` declares the keyword; the call
+        # below is made once, with or without it.
         # Read once: this one number goes to the transport, to the
         # connection's own record and into the report.
         limit = sse_limit_bytes()

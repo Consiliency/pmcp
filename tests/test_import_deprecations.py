@@ -2,7 +2,7 @@
 
 pmcp 4.0.0 shipped ``from importlib.abc import Traversable``. That name was
 deprecated in Python 3.12 and removed in 3.14, so 4.0.0 could not start on
-3.14 even though the package declares ``Requires-Python >=3.10``. CI tests on
+3.14 even though the package allows it. CI tests on
 3.12, where the import still worked but already raised a DeprecationWarning;
 promoting pmcp-attributed deprecations to errors at import time turns the next
 such removal into a CI failure instead of a crashed gateway.

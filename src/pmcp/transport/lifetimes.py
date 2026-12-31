@@ -207,18 +207,11 @@ def _cancelled_as_task_or_scope() -> bool:
     around it is cancelled or past its deadline, or its ``cancel()`` is
     outstanding. Synchronous, so it can be asked while a `CancelledError` is
     being handled.
-
-    ``Task.cancelling`` exists from Python 3.11. Before that a task cannot
-    tell that it was cancelled directly; `within_request_lifetime` then
-    relies on the things that cancel a handler's task in this transport
-    being visible another way: an anyio cancel scope around the handler (the
-    SDK's, a task group's) and `serve_within_lifetime`, which marks the
-    request cut first. The handler's own deadline scope is not asked about:
+    The handler's own deadline scope is not asked about:
     `within_request_lifetime` asks after leaving it.
     """
     task = asyncio.current_task()
-    cancelling = getattr(task, "cancelling", None)
-    if cancelling is not None and cancelling():
+    if task is not None and task.cancelling():
         return True
     # -inf when a scope around the task is cancelled; that scope's deadline
     # when it has passed and the cancellation is still on its way.

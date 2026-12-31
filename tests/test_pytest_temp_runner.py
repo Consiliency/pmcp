@@ -486,7 +486,7 @@ def test_very_deep_scratch_keeps_status_without_traceback(
         assert completed.returncode == 3
         assert "Traceback" not in completed.stderr
         leftovers = list(Path(runner_env["TMPDIR"]).iterdir())
-        # Removed, or retained with a notice naming it (3.10's recursive rmtree).
+        # Removed, or retained with a notice naming it (a recursive rmtree).
         assert not leftovers or (
             f"Could not remove pytest scratch {leftovers[0]}" in completed.stderr
         )

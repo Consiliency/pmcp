@@ -8,19 +8,17 @@ overflow is recognised by and the number reported.
 What pmcp can and cannot do with it:
 
 * The mcp SDK's ``streamable_http_client`` takes the limit as its
-  ``max_sse_event_size`` keyword from 2.3.0. pmcp passes the integer only when
+  ``max_sse_event_size`` keyword. pmcp passes the integer only when
   the installed callable declares that keyword by name (`accepts_limit_keyword`).
   A ``**kwargs`` catch-all is not proof, and the call is never retried without
   the keyword after a ``TypeError``: by then a transport may be open.
-* SDK 2.2's ``streamable_http_client`` and the legacy ``sse_client`` of SDK
-  2.2 and 2.3 take no such argument. SDK 2.4's ``sse_client`` takes the same
-  keyword, but pmcp does not pass it yet. Enforcement on all of these is
-  reported as ``unsupported``. That is a statement about what pmcp
-  configured, not about what the SDK or its HTTP library does: either may
-  apply a limit of its own (SDK 2.4's ``sse_client`` applies 1 MiB).
+* The legacy ``sse_client`` takes the same keyword, but pmcp does not pass it
+  yet. Enforcement there is reported as ``unsupported``. That is a statement
+  about what pmcp configured, not about what the SDK or its HTTP library
+  does: ``sse_client`` applies a limit of its own, 1 MiB.
 * ``None`` (the SDK's spelling of "no limit") is never passed.
 
-How an oversized event reaches pmcp, as read from SDK 2.3.0, 2.4.1 and httpx2:
+How an oversized event reaches pmcp, as read from SDK 2.4.1 and httpx2:
 
 * httpx2's SSE decoder raises ``SSEError("Server-sent event exceeded the N
   byte limit.")`` once the bytes of one event's lines pass the limit.
@@ -46,7 +44,7 @@ How an oversized event reaches pmcp, as read from SDK 2.3.0, 2.4.1 and httpx2:
   connection, which is closed and can be started again.
 * Should the error reach pmcp as an exception instead (alone, as a cause or a
   context, or inside an exception group), `is_overflow_exception` finds it.
-  No SDK 2.2, 2.3 or 2.4 transport delivers it that way to the reader of the
+  No SDK 2.4 transport delivers it that way to the reader of the
   stream; the check is there so that one that does is not read as an ordinary
   disconnect.
 
@@ -75,10 +73,10 @@ from mcp.types import CONNECTION_CLOSED
 #: is what the environment-variable inventory looks for.
 SETTING_NAME = "PMCP_MAX_SSE_EVENT_SIZE_BYTES"
 
-#: The default, in bytes: 1 MiB, the SDK 2.3 default for the same limit.
+#: The default, in bytes: 1 MiB, the SDK default for the same limit.
 DEFAULT_MAX_SSE_EVENT_SIZE_BYTES = 1048576
 
-#: The keyword `streamable_http_client` takes the limit as, from SDK 2.3.0.
+#: The keyword `streamable_http_client` takes the limit as.
 LIMIT_KEYWORD = "max_sse_event_size"
 
 #: The longest value read. Eighteen digits is below 2**63 and far above any

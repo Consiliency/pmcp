@@ -114,7 +114,7 @@ class TestRendezvous:
     def test_it_can_be_built_outside_the_loop_that_later_drives_it(self) -> None:
         """A gate constructed with no loop running works in the next one.
 
-        Since 3.10 an `asyncio.Event` binds to a loop lazily, on first use, so
+        An `asyncio.Event` binds to a loop lazily, on first use, so
         this holds -- but it is the property callers depend on (a Rendezvous is
         often built in sync setup), and it would break if the implementation
         ever captured a loop in `__init__`.
@@ -140,18 +140,6 @@ class TestRendezvous:
             AssertionError, match="only 1 of 3 parties were in flight together"
         ):
             await gate.arrive()
-
-    async def test_the_timeout_is_an_asyncio_timeout_not_the_builtin(self) -> None:
-        """On 3.10 `asyncio.TimeoutError is TimeoutError` is False.
-
-        Catching the builtin would let the raw timeout escape, so the failure
-        would not name the parties. The assertion above proves the message; this
-        pins *why* the catch must be spelled `asyncio.TimeoutError`.
-        """
-        gate = Rendezvous(2, timeout=0.05)
-        with pytest.raises(AssertionError):
-            await gate.arrive()
-        # A raw asyncio.TimeoutError escaping would not be an AssertionError.
 
     async def test_a_single_party_gate_releases_itself(self) -> None:
         gate = Rendezvous(1, timeout=0.05)

@@ -1275,16 +1275,6 @@ _GRID_FORMS: dict[str, Any] = {
 }
 
 
-def _exception_group() -> type[Exception]:
-    """`ExceptionGroup` (3.11+), or anyio's backport on Python 3.10."""
-    import builtins
-
-    group = getattr(builtins, "ExceptionGroup", None)
-    if group is None:  # Python 3.10
-        from exceptiongroup import ExceptionGroup as group
-    return cast(type[Exception], group)
-
-
 def _wrap(form: str, inner: BaseException, link: str) -> BaseException:
     """`inner` wrapped once: raised from it, inside its handler, from None,
     or (rev 19, round-17 claude F002) held as the only member of an exception
@@ -1299,7 +1289,7 @@ def _wrap(form: str, inner: BaseException, link: str) -> BaseException:
     )
     if link == "group":
         text = message if isinstance(message, str) else f"failed: {inner!r}"
-        group = _exception_group()(text, [cast(Exception, inner)])
+        group = ExceptionGroup(text, [cast(Exception, inner)])
         try:
             raise group
         except BaseException as raised:
@@ -1449,7 +1439,6 @@ def test_a_group_member_value_never_reaches_a_log_or_traceback(wrapped: bool) ->
     from pmcp.argument_errors import exception_text, safe_traceback_text
 
     s = "SENTINEL_GROUP_MEMBER_VALUE_9137"
-    group_type = _exception_group()
     try:
         McpTaskInfo.model_validate({"task_id": {"v": s}})
     except ValidationError as error:
@@ -1463,7 +1452,7 @@ def test_a_group_member_value_never_reaches_a_log_or_traceback(wrapped: bool) ->
             except RuntimeError as wrapper:
                 member = wrapper
     try:
-        raise group_type("unhandled errors in a TaskGroup", [member])
+        raise ExceptionGroup("unhandled errors in a TaskGroup", [member])
     except Exception as group:
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
@@ -1490,20 +1479,15 @@ def test_describe_exception_renders_a_grouped_validation_error_structurally(
     the remote-transport paths' shape -- and each leaf goes through
     `exception_text`, so a validation error inside a group is described,
     not echoed."""
-    import builtins
-
     from pmcp.client.manager import describe_exception
 
-    group_type = getattr(builtins, "ExceptionGroup", None)
-    if group_type is None:  # Python 3.10: anyio's backport
-        from exceptiongroup import ExceptionGroup as group_type
     s = _FAMILIES[family][1]
     with pytest.raises(ValidationError) as raised:
         McpTaskInfo.model_validate({"task_id": {"v": s}})
     leaf = raised.value
     for group in (
-        group_type("unhandled errors in a TaskGroup", [leaf]),
-        group_type("unhandled errors in a TaskGroup", [RuntimeError("boom"), leaf]),
+        ExceptionGroup("unhandled errors in a TaskGroup", [leaf]),
+        ExceptionGroup("unhandled errors in a TaskGroup", [RuntimeError("boom"), leaf]),
     ):
         text = describe_exception(group)
         assert "validation error for McpTaskInfo: $.task_id: must be a string" in text

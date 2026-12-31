@@ -36,6 +36,10 @@ connection may be simpler.
 
 ### Installation
 
+pmcp needs Python 3.12 or newer. With an older one, these commands report no
+error and give you an old version of pmcp. `uvx --python 3.12 pmcp` always takes
+a Python that fits, and downloads it if you have none.
+
 ```bash
 # With uv (recommended)
 uv pip install pmcp
@@ -3702,10 +3706,9 @@ that several requests are waiting for keeps running for the others, and
 finishes even if every request waiting for it has ended.
 
 **Remote SSE event limit.** `PMCP_MAX_SSE_EVENT_SIZE_BYTES` defaults to 1048576
-bytes. Enforcement is caller-configurable only when the SDK streamable HTTP
-signature supports it; legacy HTTP+SSE and SDK 2.2 report unsupported
-enforcement. Oversized events fail, including blobs; increase this finite
-setting for larger valid events. Failed operations are not replayed.
+bytes. It applies to streamable HTTP servers; legacy HTTP+SSE reports
+unsupported enforcement. Oversized events fail, including blobs; increase this
+finite setting for larger valid events. Failed operations are not replayed.
 
 In more detail:
 
@@ -3717,13 +3720,11 @@ In more detail:
   once for each connection to a remote server; a project file cannot set it.
   A connect that an unusable value stops is not retried.
 - Each connection to a remote server logs one line, for example
-  `SSE event limit: transport=streamable-http mcp_sdk=2.3.0 limit_bytes=1048576 enforcement=supported`.
+  `SSE event limit: transport=streamable-http mcp_sdk=2.4.1 limit_bytes=1048576 enforcement=supported`.
   `supported` means the installed MCP SDK's streamable HTTP client accepts the
-  limit (`max_sse_event_size`, SDK 2.3.0 and later) and pmcp passed it.
-  `unsupported` means pmcp could not pass it: the streamable HTTP client of SDK
-  2.2, and the legacy HTTP+SSE client with every SDK version (the one in SDK
-  2.4 accepts a limit, but pmcp does not pass it yet). `unsupported`
-  makes no claim either way; the SDK or httpx2 may apply its own limit. An
+  limit (`max_sse_event_size`) and pmcp passed it.
+  `unsupported` means pmcp did not pass it, as with every legacy HTTP+SSE
+  server. The SDK applies its own limit there, 1 MiB. An
   event over that limit then ends as an ordinary downstream error or
   disconnect, as before, and raising `PMCP_MAX_SSE_EVENT_SIZE_BYTES` does not
   change it.

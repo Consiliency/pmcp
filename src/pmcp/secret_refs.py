@@ -746,7 +746,7 @@ async def run_op_read(reference: str, timeout: float) -> str:
     ends = time.monotonic() + timeout
     try:
         try:
-            # A coroutine, not the gather future itself: on 3.10 a cancelled
+            # A coroutine, not the gather future itself: a cancelled
             # gather stores CancelledError as its exception instead of being
             # cancelled, which bounded_wait would re-raise as a cancellation.
             async def _both() -> Any:

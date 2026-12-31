@@ -9,18 +9,12 @@ What is real and what is a double here, since the two are different evidence:
   no socket is opened. It serves real SSE bytes in the chunks a test chooses.
 * The byte counting is always httpx2's own SSE decoder.
 * The streamable-HTTP client transport is the installed SDK's
-  ``streamable_http_client`` when it declares ``max_sse_event_size`` (SDK
-  2.3.0 and later). On an SDK that does not (2.2), it is `_sdk23_shaped`: a
-  small transport that reads SSE through ``httpx2.EventSource`` with the
-  limit and reports an overflow the way SDK 2.3.0 does. A run records which
-  one it used as the ``sse_limit_transport`` suite property in JUnit. Set
-  ``PMCP_TEST_REQUIRE_SDK_SSE_LIMIT=1`` to make the double a failure, for a
-  run that must prove the behaviour against the SDK's own transport.
+  ``streamable_http_client``.
 * The signature-gate tests use plain signature doubles and never open a
   transport. The tests that need to end a read stream, put an exception or
   a hand-made frame on it, make it raise, or stop the transport taking
   writes, use `_StreamDouble` (no limit keyword) and `_LimitStreamDouble`
-  (with it), which hand the test the stream's other end. No SDK 2.2 or 2.3
+  (with it), which hand the test the stream's other end. No SDK
   transport puts the event-size error on the read stream as an exception or
   raises it from the stream; those cases show that pmcp would classify one
   that did.
@@ -31,11 +25,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import functools
-import inspect
 import json
 import logging
-import os
-import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -59,16 +50,12 @@ from pmcp.client.sse_limits import SseEventLimitExceeded, SseLimitSettingError
 from pmcp.sdk_rejections import sdk_message_phrase
 from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig, ServerStatusEnum
 
-if sys.version_info < (3, 11):
-    from exceptiongroup import ExceptionGroup
-
 SETTING = "PMCP_MAX_SSE_EVENT_SIZE_BYTES"
 DEFAULT_LIMIT = 1048576
 NAME = "limited"
 # Distinctive, so a log line or an error that carried either would be found.
 URL = "http://downstream.invalid/mcp-url-marker-7f3a"
 HEADER_VALUE = "header-marker-91c2"
-REQUIRE_SDK_TRANSPORT = "PMCP_TEST_REQUIRE_SDK_SSE_LIMIT"
 WAIT = 15.0
 
 _EVENT_LINE = "event: message"
@@ -235,78 +222,6 @@ class _Downstream(httpx2.AsyncBaseTransport):
 # --- transports --------------------------------------------------------------
 
 
-@asynccontextmanager
-async def _sdk23_shaped(
-    url: str,
-    *,
-    http_client: httpx2.AsyncClient | None = None,
-    terminate_on_close: bool = True,
-    max_sse_event_size: int | None = DEFAULT_LIMIT,
-) -> AsyncIterator[tuple[Any, Any]]:
-    """What SDK 2.3.0's ``streamable_http_client`` does with the limit, for
-    an SDK that has no such keyword: read each SSE response through
-    ``httpx2.EventSource(response, max_event_size=...)`` and, on its
-    ``SSEError``, resolve the request with a ``CONNECTION_CLOSED`` JSON-RPC
-    error whose message is ``"SSE stream failed: "`` plus the error's text.
-    """
-    assert http_client is not None
-    read_writer, read_stream = anyio.create_memory_object_stream[Any](0)
-    write_stream, write_reader = anyio.create_memory_object_stream[Any](0)
-
-    async def post(session_message: SessionMessage) -> None:
-        message = session_message.message
-        body = message.model_dump(by_alias=True, mode="json", exclude_unset=True)
-        async with http_client.stream(
-            "POST",
-            url,
-            json=body,
-            headers={"accept": "application/json, text/event-stream"},
-        ) as response:
-            if response.status_code == 202:
-                return
-            response.raise_for_status()
-            request_id = getattr(message, "id", None)
-            try:
-                source = httpx2.EventSource(response, max_event_size=max_sse_event_size)
-                async for sse in source:
-                    if not sse.data:
-                        continue
-                    parsed = mcp_types.jsonrpc_message_adapter.validate_json(
-                        sse.data, by_name=False
-                    )
-                    await read_writer.send(SessionMessage(parsed))
-                    if isinstance(
-                        parsed, (mcp_types.JSONRPCResponse, mcp_types.JSONRPCError)
-                    ):
-                        return
-            except httpx2.SSEError as exc:
-                error = mcp_types.ErrorData(
-                    code=mcp_types.CONNECTION_CLOSED,
-                    message=f"SSE stream failed: {exc}",
-                )
-                await read_writer.send(
-                    SessionMessage(
-                        mcp_types.JSONRPCError(
-                            jsonrpc="2.0", id=request_id, error=error
-                        )
-                    )
-                )
-
-    async with anyio.create_task_group() as group:
-
-        async def write_loop() -> None:
-            async with write_reader:
-                async for session_message in write_reader:
-                    group.start_soon(post, session_message)
-
-        group.start_soon(write_loop)
-        try:
-            yield read_stream, write_stream
-        finally:
-            group.cancel_scope.cancel()
-            read_writer.close()
-
-
 class _Raise:
     """Sent to a `_StreamDouble`'s read stream: the stream raises ``error``
     from its iteration, where anything else sent is handed to the reader."""
@@ -365,7 +280,7 @@ class _StreamDouble:
     an exception or a frame on it, or make it raise (`_Raise`), which no
     HTTP response can be made to do. Requests are answered from a
     `_Downstream`'s control replies; a ``tools/call`` is left pending. It
-    takes no limit keyword, as SDK 2.2's transports do not.
+    takes no limit keyword.
     """
 
     #: Each stream's buffer. The SDK's own streams have none (0); 16 lets a
@@ -575,45 +490,17 @@ class _Fixture:
         await asyncio.wait_for(self.manager.disconnect_all(), WAIT)
 
 
-_RECORDED_TRANSPORTS: set[str] = set()
-
-
 @pytest.fixture
 async def limited(
     monkeypatch: pytest.MonkeyPatch,
-    record_testsuite_property: Callable[[str, object], None],
 ) -> AsyncIterator[_Fixture]:
     monkeypatch.delenv(SETTING, raising=False)
-    transport = _sdk_transport_under_test()
-    if transport is real_streamable_http_client:
-        label = f"mcp SDK {sse_limits.sdk_version()} streamable_http_client"
-    else:
-        if os.environ.get(REQUIRE_SDK_TRANSPORT):
-            pytest.fail(
-                f"{REQUIRE_SDK_TRANSPORT} is set, but the installed mcp SDK "
-                f"({sse_limits.sdk_version()}) has no max_sse_event_size keyword: "
-                "this run cannot prove the limit against the SDK's own transport"
-            )
-        monkeypatch.setattr(manager_module, "streamable_http_client", transport)
-        label = (
-            f"SDK-2.3-shaped double over httpx2 {httpx2.__version__} EventSource "
-            f"(installed mcp SDK {sse_limits.sdk_version()} has no limit keyword)"
-        )
-    if label not in _RECORDED_TRANSPORTS:
-        _RECORDED_TRANSPORTS.add(label)
-        record_testsuite_property("sse_limit_transport", label)
+    label = f"mcp SDK {sse_limits.sdk_version()} streamable_http_client"
     fixture = _Fixture(monkeypatch, label)
     try:
         yield fixture
     finally:
         await fixture.close()
-
-
-def _sdk_transport_under_test() -> Callable[..., Any]:
-    """The limit-taking transport this run uses (see the module docstring)."""
-    if sse_limits.accepts_limit_keyword(real_streamable_http_client):
-        return real_streamable_http_client
-    return _sdk23_shaped
 
 
 def _text_of(result: Any) -> str:
@@ -705,13 +592,9 @@ async def test_signature_gate_22_and_23(monkeypatch: pytest.MonkeyPatch) -> None
     assert type(passed["max_sse_event_size"]) is int
     monkeypatch.delenv(SETTING)
 
-    # The installed SDK: the gate agrees with its real signatures, and the
-    # legacy transport has no such keyword in any supported SDK.
-    installed = inspect.signature(real_streamable_http_client).parameters
-    assert sse_limits.accepts_limit_keyword(real_streamable_http_client) is (
-        "max_sse_event_size" in installed
-    )
-    assert not sse_limits.accepts_limit_keyword(real_sse_client)
+    # The installed SDK: both of its transports take the limit.
+    assert sse_limits.accepts_limit_keyword(real_streamable_http_client)
+    assert sse_limits.accepts_limit_keyword(real_sse_client)
 
     # The manager's own call, entered through `_connect_streamable_http`.
     config = ResolvedServerConfig(
@@ -942,9 +825,7 @@ async def test_legacy_sse_reports_unsupported(
         assert "downstream.invalid" not in " ".join(reports)
         return managed, reports
 
-    # Legacy HTTP+SSE: the real `sse_client` has no limit keyword, and the
-    # double is given none.
-    assert "max_sse_event_size" not in inspect.signature(real_sse_client).parameters
+    # Legacy HTTP+SSE: pmcp gives the transport no limit.
     legacy = _StreamDouble(server)
     legacy_kwargs: list[dict[str, Any]] = []
 
@@ -960,7 +841,7 @@ async def test_legacy_sse_reports_unsupported(
     assert managed.sse_event_limit is None
     assert [sorted(k) for k in legacy_kwargs] == [["headers"]]
 
-    # Streamable HTTP on an SDK without the keyword (2.2's shape).
+    # A streamable HTTP transport without the keyword (SDK 2.2's shape).
     monkeypatch.setattr(manager_module, "httpx2", _Httpx2Shim(server))
     plain = _StreamDouble(server)
 
@@ -1001,20 +882,17 @@ async def test_legacy_sse_reports_unsupported(
     assert managed.sse_event_limit == 2048
     assert given == [2048]
 
-    # The installed SDK's own transport: supported exactly when its signature
-    # has the keyword.
+    # The installed SDK's own transport.
     monkeypatch.delenv(SETTING)
     server.release.set()
     managed, reports = await connect(
         "http", "streamable_http_client", real_streamable_http_client
     )
-    supported = sse_limits.accepts_limit_keyword(real_streamable_http_client)
     assert reports == [
         f"[{NAME}] SSE event limit: transport=streamable-http mcp_sdk={version} "
-        f"limit_bytes={DEFAULT_LIMIT} "
-        f"enforcement={'supported' if supported else 'unsupported'}"
+        f"limit_bytes={DEFAULT_LIMIT} enforcement=supported"
     ]
-    assert managed.sse_event_limit == (DEFAULT_LIMIT if supported else None)
+    assert managed.sse_event_limit == DEFAULT_LIMIT
 
 
 async def test_below_limit_preserves_content(
@@ -1459,7 +1337,7 @@ async def test_overflow_suppresses_auto_reconnect_only(
     # fail a connect, and in `tools/list`: the connect fails with the typed
     # cause and leaves nothing half-connected. No reconnect is scheduled.
     limited.reconnects.clear()
-    limited._record(_sdk_transport_under_test())
+    limited._record(real_streamable_http_client)
     for listing in ("resources/list", "prompts/list", "tools/list"):
         limited.server.oversized_listing = {listing: limit + 1}
         clients_before = len(limited.shim.clients)

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -325,17 +324,10 @@ async def test_caller_cancellation_keeps_disconnect_supervised(
         _, pending = await original_wait({caller}, timeout=1)
         assert not pending, "caller cancellation escaped the finite cleanup bound"
         assert caller.cancelled()
-        if sys.version_info >= (3, 11):
-            with pytest.raises(
-                asyncio.CancelledError, match="caller sentinel"
-            ) as failure:
-                await caller
-            assert failure.value is delivered[0]
-            assert failure.value.__notes__ == helper_cancellations[0].__notes__
-        else:
-            # Python 3.10's Task boundary creates a new, message-less exception.
-            with pytest.raises(asyncio.CancelledError):
-                await caller
+        with pytest.raises(asyncio.CancelledError, match="caller sentinel") as failure:
+            await caller
+        assert failure.value is delivered[0]
+        assert failure.value.__notes__ == helper_cancellations[0].__notes__
         (recorded,) = helper_cancellations
         assert recorded is delivered[0]
         assert recorded.args == ("caller sentinel",)
@@ -366,33 +358,6 @@ async def test_caller_cancellation_keeps_disconnect_supervised(
         for task in done:
             if not task.cancelled():
                 task.result()
-
-
-@pytest.mark.parametrize("legacy_note_api", [False, True], ids=["native", "fallback"])
-def test_cancellation_note_preserves_exception_and_existing_notes(
-    legacy_note_api: bool,
-) -> None:
-    class LegacyCancellation(asyncio.CancelledError):
-        add_note = None
-
-    cancellation = (
-        LegacyCancellation("caller sentinel")
-        if legacy_note_api
-        else asyncio.CancelledError("caller sentinel")
-    )
-    existing = "existing safe note"
-    vars(cancellation)["__notes__"] = [existing]
-    note = json.dumps(
-        {
-            "stage": "initial_wait",
-            "supervision_interrupted": False,
-            "survived_cancellation": True,
-        },
-        sort_keys=True,
-    )
-    assert fake_remote._add_cancellation_note(cancellation, note) is None
-    assert cancellation.args == ("caller sentinel",)
-    assert cancellation.__notes__ == [existing, note]
 
 
 @pytest.mark.asyncio

@@ -930,7 +930,7 @@ def _is_public_ip(address: IPv4Address | IPv6Address) -> bool:
     Classifying positively (what *is* public) rather than subtracting a list of
     bad properties is deliberate: the subtractive form missed RFC 6598 CGNAT and
     RFC 3879 site-local. `is_global` alone is not enough -- it is True for
-    ``fec0::1`` and, on Python 3.10, for multicast. An IPv6 address is public
+    ``fec0::1`` and for multicast. An IPv6 address is public
     only if it is public itself AND every IPv4 address it embeds is public --
     never on an embedded form alone (#341 rev 4: an ISATAP interface id under
     `fe80::/10`, `fd00::/8` or `ff00::/8` carrying 8.8.8.8 is still a

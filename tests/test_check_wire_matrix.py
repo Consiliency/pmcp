@@ -223,13 +223,8 @@ def test_deep_json_fails_without_traceback(tmp_path, kind):
     path.write_text(opening * 1000 + "0" + closing * 1000)
     result = run_checker(path)
     assert result.returncode == 1
-    # Python 3.10 hits the recursion limit while parsing; 3.12+ parses the
-    # input and then refuses its fields. Either way: one fixed line, no
-    # traceback and no input value.
-    assert result.stderr in {
-        "wire matrix invalid: malformed or unavailable input\n",
-        "wire matrix invalid: invalid matrix fields\n",
-    }
+    # One fixed line, no traceback and no input value.
+    assert result.stderr == "wire matrix invalid: invalid matrix fields\n"
     assert "Traceback" not in result.stderr
     assert "private-value" not in result.stderr
 

@@ -648,7 +648,7 @@ async def probe_server(
                 # The deadline's cancel scope and every transport context have
                 # the same owner task. Unwind before producing any report.
                 # AnyIO owns and clears only its deadline cancellation count
-                # (Task.uncancel on 3.11+); external cancellation propagates.
+                # (Task.uncancel); external cancellation propagates.
                 with anyio.fail_after(remaining):
                     observed[index] = await _attempt(
                         config, modern, project_root=project_root, timeout=remaining
