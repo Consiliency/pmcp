@@ -1392,12 +1392,17 @@ def test_a_project_overlay_that_replaces_the_entry_does_not_swap_the_key(
     assert f"pmcp secrets set {stored} --scope project" in refused.next_step
     assert box.spawns() == []
     _project_store(box, **{stored: STORED})
+    if own_key:  # Nor is the limit, and it is not dropped in silence.
+        [refused] = box.run(("connect_server", {"server_name": name}))
+        assert "pmcp secrets set SANDBOX --scope project" in refused.next_step
+        assert box.spawns() == []
+        _project_store(box, **{stored: STORED, "SANDBOX": "projects"})
     assert box.call(name).ok
     [(argv, child)] = box.spawns()
     assert "--of-the-project" in argv
     assert child[generic] == STORED
-    assert not {OTHER, OWN} & {*child.values()}
-    assert "SANDBOX" not in child
+    assert not {OTHER, OWN, "true"} & {*child.values()}
+    assert child.get("SANDBOX") == ("projects" if own_key else None)
 
 
 def test_an_entry_that_cannot_use_the_operators_key_is_said_aloud(
