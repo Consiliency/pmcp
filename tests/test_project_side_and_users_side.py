@@ -304,15 +304,15 @@ def test_a_project_entry_with_the_line_of_the_users_overlay_only_names_it(
 ) -> None:
     """As ``pmcp init`` writes it."""
     entry = {**MINE, "env_var": OTHER, "extra_env": {"LEVEL": "users-value"}}
-    box.overlay(servers={"mine": entry})
+    box.overlay(servers={"github": entry})
     line = {"command": MINE["command"], "args": [*MINE["args"], *more]}
-    _project_entry(box, approve_project_file, "mine", line)
+    _project_entry(box, approve_project_file, "github", line)
     box.store(**{OTHER: "users"})
     if more:
-        (refused,) = box.run(("connect_server", {"server_name": "mine"}))
+        (refused,) = box.run(("connect_server", {"server_name": "github"}))
         assert not refused.ok and box.spawns() == []
         return
-    assert box.call("mine").ok
+    assert box.call("github").ok
     child = box.child()
     assert (child[OTHER], child["LEVEL"]) == ("users", "users-value")
 
