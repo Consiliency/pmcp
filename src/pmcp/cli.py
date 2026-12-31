@@ -59,7 +59,11 @@ from pmcp.config.loader import (
     load_configs,
     set_startup_policy,
 )
-from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
+from pmcp.credential_state import (
+    HELD_NAME_REASONS,
+    PROJECT_CONFIGURED,
+    next_step_for,
+)
 from pmcp.env_store import (
     CredentialUnavailableError,
     credential_value,
@@ -1492,10 +1496,13 @@ def _is_off(answer: dict[str, object]) -> bool:
     return answer.get("refusal_reason") == ServerOff.refusal_reason
 
 
-def _lacks_further_var(server_name: str, answer: dict[str, object]) -> bool:
-    """Did the gateway refuse a server for a variable other than its own key?"""
+def _lacks_no_key_to_type(server_name: str, answer: dict[str, object]) -> bool:
+    """Did the gateway refuse a server for a variable other than its own key, or
+    because a project configures it, so that a key typed here is not used?"""
     from pmcp.manifest.loader import shipped_servers
 
+    if answer.get("credential_reason") == PROJECT_CONFIGURED:
+        return True
     names = answer.get("missing_env_vars")
     shipped = shipped_servers().get(server_name)
     if shipped is None or not isinstance(names, list) or not names:
@@ -4291,7 +4298,7 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
                 # The gateway did not get as far as asking for a key.
                 report["provision"] = first
                 raise RuntimeError(f"No credential was stored. {_for_operator(first)}")
-            lacks = _lacks_further_var(server_name, first)
+            lacks = _lacks_no_key_to_type(server_name, first)
             if lacks and not args.env_var:
                 # Its key is there: what is typed now would replace that one.
                 report["provision"] = first

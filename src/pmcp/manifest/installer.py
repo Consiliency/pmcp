@@ -24,8 +24,6 @@ from pmcp.child_output import (
 )
 from pmcp.argument_errors import exception_text, safe_exc_info
 from pmcp.env_store import (
-    credential_value,
-    credential_value_sourced,
     resolve_scope_path,
     package_key_values,
     sanitized_subprocess_env,
@@ -34,8 +32,10 @@ from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
 from pmcp.config.loader import (
     add_further_vars,
+    catalog_key_lookup,
     consumer_source_kind,
     has_further_vars,
+    project_decides,
     manifest_auth_check,
     missing_vars,
     var_hint,
@@ -1072,11 +1072,14 @@ def _install_spawn_config(
         # store) raises CredentialUnavailableError out of the first key's
         # lookup: the spawn is refused, never made without the credential or
         # with the legacy key's (Consiliency/pmcp#487).
+        find = catalog_key_lookup(server_config, project_root)
         for key in credential_lookup_keys(server_config):
-            value = credential_value_sourced(key, root=project_root)
+            value = find(key)
             if value:
                 own_env[env_var] = str(value)
-                sources[env_var] = consumer_source_kind(server_config, value.source)
+                sources[env_var] = consumer_source_kind(
+                    server_config, getattr(value, "source", "unknown")
+                )
                 looked_up = True
                 break
     spawn = ResolvedServerConfig(
@@ -1091,6 +1094,7 @@ def _install_spawn_config(
             server_config, server_config.command, server_config.args
         ),
         found=found_keys is not None,
+        project_decides=project_decides(server_config),
     )
     add_further_vars(spawn, server_config, project_root)
     if looked_up:
@@ -1162,7 +1166,7 @@ def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> N
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
     env_var = credential_name(server_config) or env_var
-    if not any(credential_value(key, root=project_root) for key in lookup_keys):
+    if not any(map(catalog_key_lookup(server_config, project_root), lookup_keys)):
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
             env_var=env_var,

@@ -1385,17 +1385,22 @@ def package_key_values(package: str, variables: Iterable[str]) -> dict[str, str]
 
 
 def credential_unavailable_reason(
-    keys: Iterable[str], *, root: Path | None = None
+    keys: Iterable[str],
+    *,
+    root: Path | None = None,
+    lookup: Callable[[str], str | None] | None = None,
 ) -> str | None:
     """The typed reason the first of ``keys`` that decides failed with, or ``None``.
+    ``lookup``: the server's own (``config.loader.main_key_lookup``).
 
     Walks the keys in lookup order, as every consumer does: a key that answers
     makes the credential available (``None``); a typed answer stops the walk
     and is returned; a key not found anywhere moves to the next key.
     """
+    find = lookup or credential_lookup(root)
     for key in keys:
         try:
-            if credential_value(key, root=root):
+            if find(key):
                 return None
         except CredentialUnavailableError as exc:
             return exc.reason
