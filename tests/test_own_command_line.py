@@ -10,6 +10,7 @@ the fake ones of ``tests/test_generic_credential_names.py``.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -18,7 +19,12 @@ from pmcp.cli_commands.doctor import (
     collect_config_entry_diagnostics,
     collect_credential_sources,
 )
-from pmcp.config.loader import begin_config_report_cycle, load_configs
+from pmcp.config.loader import (
+    begin_config_report_cycle,
+    load_configs,
+    startup_skip_level,
+    startup_skip_message,
+)
 from pmcp.credential_state import CredentialUnavailableError, next_step_for
 from pmcp.manifest.installer import build_install_child_env
 from pmcp.manifest.loader import load_manifest
@@ -291,3 +297,6 @@ def test_startup_skips_it_and_says_what_to_do(
     box.config({}, autoStart=["github"])
     [skip] = [s for s in _startup(box, "github").skipped if s.name == "github"]
     assert skip.credential_reason == REASON
+    assert startup_skip_level(skip) == logging.WARNING
+    said = startup_skip_message("startup", skip)
+    assert (next_step_for(REASON) or "?") in said and "users-argument" not in said
