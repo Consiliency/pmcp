@@ -29,7 +29,6 @@ from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
-from jwt import ExpiredSignatureError
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -95,10 +94,10 @@ _metrics: dict[str, int] = {
 _rl_store: dict[str, collections.deque] = {}
 _rl_lock: asyncio.Lock | None = None
 
-#: Refused logins: (address, whether the token was genuine) -> (start of its
-#: minute, refusals in it). The oldest minute comes first. Apart from
+#: Refused logins: (address, whether the token was genuine) -> [start of its
+#: minute, refusals in it]. The oldest minute comes first. Apart from
 #: `_rl_store`, so that a refused request never uses up a client's allowance.
-_refused_store: dict[tuple[str, bool], tuple[float, int]] = {}
+_refused_store: dict[tuple[str, bool], list[float]] = {}
 #: The most entries kept, and characters of an address: behind a trusting proxy
 #: the address is a request header.
 _REFUSED_MAX_ENTRIES = 10_000
@@ -266,12 +265,14 @@ def _refused_too_often(client_ip: str, genuine: bool, max_rpm: int) -> bool:
             break
         del _refused_store[oldest]
     key = (client_ip[:_REFUSED_MAX_ADDRESS], genuine)
-    began, count = _refused_store.get(key, (now, 0))
-    if count >= max_rpm:
+    if key not in _refused_store:
+        if len(_refused_store) >= _REFUSED_MAX_ENTRIES:
+            del _refused_store[next(iter(_refused_store))]
+        _refused_store[key] = [now, 0]
+    minute = _refused_store[key]
+    if minute[1] >= max_rpm:
         return True
-    if not count and len(_refused_store) >= _REFUSED_MAX_ENTRIES:
-        del _refused_store[next(iter(_refused_store))]
-    _refused_store[key] = (began, count + 1)
+    minute[1] += 1
     return False
 
 
@@ -1138,11 +1139,9 @@ def create_http_app(
                     headers=_auth_headers(for_request=True, error=exc.error),
                 )
             except ResourceServerAuthError as exc:
-                # Both are found only after the signature was verified.
-                genuine = exc.error == "insufficient_scope" or isinstance(
-                    exc.__cause__, ExpiredSignatureError
-                )
-                if limited := _login_limited(request, request_id, genuine=genuine):
+                if limited := _login_limited(
+                    request, request_id, genuine=exc.token_was_genuine
+                ):
                     return limited
                 if exc.error == "insufficient_scope":
                     logger.debug("handle_mcp [%s]: 403 insufficient scope", request_id)

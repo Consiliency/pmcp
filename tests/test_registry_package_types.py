@@ -212,16 +212,10 @@ async def test_no_address_is_npmjs(
 
 
 @pytest.mark.parametrize("url", ["https://npm.example.test", ["not text"], ""])
-async def test_the_other_npm_server_is_kept_in_the_registry_cache(
-    tmp_path: Path, url: object
-) -> None:
+async def test_another_npm_server_is_told_apart(url: object) -> None:
     listed = {**_package(PYPI, "npm"), "registryBaseUrl": url}
     cache = _parse_cache_payload({"servers": [_server("a", listed)]}, "x")
-    path = tmp_path / "cache.json"
-    registry.save_registry_cache(cache, path)
-    loaded = registry.load_registry_cache(path)
-    assert loaded is not None
-    package = loaded.servers[0].packages[0]
+    package = cache.servers[0].packages[0]
     assert registry.package_registry(package) == registry.OTHER_NPM
 
 

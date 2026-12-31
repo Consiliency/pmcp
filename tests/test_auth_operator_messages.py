@@ -1031,7 +1031,8 @@ def test_the_log_templates_are_collected() -> None:
     # +2 v14 C4: the derived-metadata and deprecated-parameter warnings
     # +1 v14 MODERN M1b: the pre-authentication modern 413 (a constant)
     # +2 the refused Host without a login, and an allowed origin that is no origin
-    assert len(_LOG_TEMPLATES) == 21, _LOG_TEMPLATES
+    # +1 the 429 for too many refused logins
+    assert len(_LOG_TEMPLATES) == 22, _LOG_TEMPLATES
     assert "handle_mcp [%s]: 413 modern raw ingress" in _LOG_TEMPLATES
     assert "Streamable-HTTP session manager started" in _LOG_TEMPLATES
 
