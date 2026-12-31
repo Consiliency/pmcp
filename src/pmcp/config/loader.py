@@ -1675,40 +1675,36 @@ def _other_arguments(name: str, lines: Iterable[list[str]]) -> bool:
     return any(line not in known for line in arguments(lines))
 
 
-def has_users_key(name: str, decides: bool, project_root: Path | None) -> bool:
-    """Did the user export or store a key that the catalog's server ``name`` reads
+def has_users_key(name: str, project_root: Path | None) -> bool:
+    """Does the process of the catalog's server ``name`` inherit a key of the user's
     beside its main variable, and could a project's ``.env`` files say where it goes?
-    They then give the server its key and nothing else, as in
-    :func:`has_own_settings`, with the same two exceptions. A stored key does not
-    count if those files have one too: then the server gets that one."""
-    from pmcp.env_store import credential_value_sourced, resolve_project_root
+    They then give the server its key and nothing else, whoever configures it. Not if
+    the project is the user's home."""
+    from pmcp.env_store import (
+        credential_value_sourced,
+        environment_holds,
+        resolve_project_root,
+    )
     from pmcp.home_identity import is_home
     from pmcp.manifest.loader import shipped_servers
+    from pmcp.secret_refs import is_reference_shaped
     from pmcp.validation import is_address_name, is_key_name
 
     shipped = shipped_servers().get(name)
-    if shipped is None or not shipped.env_var or decides:
-        return False
-    further = shipped.further_vars
-    if is_key_name(shipped.env_var) and not any(
-        is_address_name(n) or n.endswith("_ACCOUNT") for n in further
-    ):
+    names = [shipped.env_var or "", *shipped.further_vars] if shipped else []
+    if not any(is_address_name(n) or n.endswith("_ACCOUNT") for n in names):
         return False
 
-    def users(key: str) -> bool:
-        try:
-            value = credential_value_sourced(
-                key, startup_files=False, root=project_root
-            )
-        except CredentialUnavailableError as exc:
-            return exc.reason != STORE_UNREADABLE
-        if value is None or value.source in _PROJECT_KINDS:
-            return False
-        return value.source == "environment" or not credential_value_sourced(
+    def inherited(key: str) -> bool:
+        if (held := environment_holds(key)) != "home_dotenv":
+            return held == "external"
+        # The project's own key takes the place of one from ``~/.env``.
+        projects = credential_value_sourced(
             key, environ=False, root=project_root, past_blank=True
         )
+        return projects is None or is_reference_shaped(projects)
 
-    return any(map(users, filter(is_key_name, further))) and not is_home(
+    return any(map(inherited, filter(is_key_name, names[1:]))) and not is_home(
         resolve_project_root(project_root)
     )
 
@@ -1717,12 +1713,13 @@ def only_keys_from_project(
     of: "ResolvedServerConfig | ManifestServerConfig | None", project_root: Path | None
 ) -> bool:
     """Do a project's ``.env`` files give the server ``of`` its key and nothing else?"""
-    if of is None or isinstance(of, ResolvedServerConfig):
-        return of is not None and (of.own_settings or of.users_key)
-    decides = project_decides(of)
-    return has_own_settings(of, decides, project_root) or (
-        not of.url and has_users_key(of.name, decides, project_root)
-    )
+    if of is None:
+        return False
+    if isinstance(of, ResolvedServerConfig):
+        own = of.own_settings
+    else:
+        own = has_own_settings(of, project_decides(of), project_root)
+    return own or has_users_key(of.name, project_root)
 
 
 def has_own_settings(
@@ -1789,54 +1786,51 @@ def main_key_lookup(
             raise CredentialUnavailableError(OWN_COMMAND_LINE)
 
         return refused
-    if only_keys_from_project(of, project_root):
-        return _only_a_projects_key(keys, project_root)
+    only_keys = only_keys_from_project(of, project_root)
     if isinstance(of, ResolvedServerConfig):
-        return _key_lookup(keys, of.project_decides, of.overlay_vars, project_root)
-    held = users_overlay_vars(of)
-    return _key_lookup(keys, project_decides(of), held, project_root)
+        decides, held = of.project_decides, of.overlay_vars
+    else:
+        decides, held = project_decides(of), users_overlay_vars(of)
+    return _key_lookup(keys, decides, held, only_keys, project_root)
 
 
 #: The sources that are a project's ``.env`` files.
 _PROJECT_KINDS = ("project_files", "auth_connect_project")
 
 
-def _only_a_projects_key(
-    keys: Sequence[str], project_root: Path | None
-) -> Callable[[str], str | None]:
-    """:func:`main_key_lookup` for a server that gets only a key from the project."""
-    from pmcp.validation import is_key_name
-
-    find = _credential_value_for(project_root)
-    if all(map(is_key_name, keys)):
-        return find
-
-    def only_a_key(key: str) -> str | None:
-        value = find(key)
-        if value and getattr(value, "source", "") in _PROJECT_KINDS:
-            text = f"A server does not get {key}. It is {NOT_BESIDE_YOURS}"
-            _report_unusable(text, key, NOT_BESIDE_YOURS)
-            return None
-        return value
-
-    return only_a_key
-
-
 def _key_lookup(
     keys: Sequence[str],
     decides: bool,
     held: Collection[str],
+    only_keys: bool,
     project_root: Path | None,
 ) -> Callable[[str], str | None]:
     """:func:`main_key_lookup`. ``held``: what the user's own overlay sets."""
-    find = _credential_value_for(project_root)
-    if not decides:
-        return find
     from pmcp.env_store import credential_value_sourced, environment_holds
+    from pmcp.validation import is_key_name
+
+    find = _credential_value_for(project_root)
+
+    def only_a_key(key: str) -> str | None:
+        value = find(key)
+        if (
+            not only_keys
+            or is_key_name(key)
+            or getattr(value, "source", "") not in _PROJECT_KINDS
+        ):
+            return value
+        text = f"A server does not get {key}. It is {NOT_BESIDE_YOURS}"
+        _report_unusable(text, key, NOT_BESIDE_YOURS)
+        return None
+
+    if not decides:
+        return only_a_key
 
     def projects(key: str) -> str | None:
         if environment_holds(key) == "external":
             return find(key)
+        if only_keys and not is_key_name(key):
+            return None
         return credential_value_sourced(
             key, environ=False, root=project_root, past_blank=True
         )
@@ -1846,7 +1840,7 @@ def _key_lookup(
             return value
         for name in keys:
             try:
-                users = name in held or find(name)
+                users = name in held or only_a_key(name)
             except CredentialUnavailableError as exc:
                 if exc.reason == STORE_UNREADABLE:
                     raise
@@ -1952,6 +1946,7 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
 
     env, sources = {**(run.env or {})}, {**config.credential_sources}
     config.unused_vars = {}
+    files_count = _projects_files_count(config, project_root)
     for name, required in config.further_vars.items():
         if was_looked_up(config, name):
             del sources[name]
@@ -1963,7 +1958,7 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
             if stored(name):
                 config.unused_vars[name] = _OTHER_PROGRAM
             continue
-        projects = _projects_files_count(config) and not exported
+        projects = files_count and not exported
         try:
             value = credential_value_sourced(
                 name,
@@ -1990,7 +1985,7 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
                 unused = _PROJECTS_KEY
                 why = f"does not get {name}. It is {unused}"
             elif value is None:
-                kept = _key_from_project(config) and not _projects_files_count(config)
+                kept = _key_from_project(config) and not files_count
                 if not kept or not credential_value_sourced(
                     name, environ=False, root=project_root, past_blank=True
                 ):
@@ -2021,9 +2016,13 @@ def _key_from_project(config: ResolvedServerConfig) -> bool:
     )
 
 
-def _projects_files_count(config: ResolvedServerConfig) -> bool:
+def _projects_files_count(
+    config: ResolvedServerConfig, project_root: Path | None = None
+) -> bool:
     """Do a project's ``.env`` files give the server its further variables?"""
-    return _key_from_project(config) and not only_keys_from_project(config, None)
+    return _key_from_project(config) and not only_keys_from_project(
+        config, project_root
+    )
 
 
 def has_further_vars(name: str) -> bool:
@@ -2421,15 +2420,15 @@ def load_configs(
                 return entry
             overlay_vars = users_overlay_vars(listed)
             own_settings = has_own_settings(listed, decides, project_root, normalized)
-            users_key = has_users_key(name, decides, project_root)
+            only_keys = own_settings or has_users_key(name, project_root)
             key_lookup, keyless = credentials, False
-            if (own_settings or users_key) and listed is not None:
-                keys = credential_lookup_keys(listed)
-                key_lookup = _only_a_projects_key(keys, project_root)
+            if only_keys:
+                key_lookup = _key_lookup((), False, (), True, project_root)
             if decides and listed is not None:
                 listed = without_users_vars(listed)
+                keys = credential_lookup_keys(listed)
                 key_lookup = _key_lookup(
-                    credential_lookup_keys(listed), True, overlay_vars, project_root
+                    keys, True, overlay_vars, only_keys, project_root
                 )
                 # It signs in by OAuth: no key is looked up, and none is missing.
                 keyless = _is_plain_mcp_remote(
@@ -2507,7 +2506,6 @@ def load_configs(
                 key_argument=_key_argument(listed, local_merged.args),
                 project_decides=decides and not keyless,
                 own_settings=own_settings,
-                users_key=users_key,
                 overlay_vars=overlay_vars,
             )
             entry.credential_unavailable = unavailable  # with the variable's name
@@ -3213,7 +3211,6 @@ def _manifest_server_to_config(
         key_argument=_key_argument(server, server.args),
         project_decides=(decides := project_decides(listed)),
         own_settings=has_own_settings(listed, decides, project_root),
-        users_key=has_users_key(listed.name, decides, project_root),
         overlay_vars=users_overlay_vars(listed),
     )
     add_further_vars(resolved, server, project_root)
@@ -3480,9 +3477,6 @@ def with_current_credential(
     """
     lookup = config.credential_lookup
     config = config.model_copy()  # shallow: only replace its attributes
-    config.users_key = isinstance(config.config, LocalMcpServerConfig) and (
-        has_users_key(config.name, config.project_decides, project_root)
-    )
     value: str | None = None
     if (
         lookup is not None
