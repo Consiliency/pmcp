@@ -745,8 +745,9 @@ def _marker_problems(texts: list[str]) -> list[str]:
     not idempotent: next to a marker it wrote, a second pass may mark a
     scheme word or a value prefix the first pass left.)"""
     bad = []
+    surfaces = _four_surfaces()
     for text in texts:
-        for label, (ours, main) in _four_surfaces().items():
+        for label, (ours, main) in surfaces.items():
             base, out = main(text), ours(text)
             base_markers = _MARKER_SPLIT_RE.findall(base)
             out_markers = _MARKER_SPLIT_RE.findall(out)
