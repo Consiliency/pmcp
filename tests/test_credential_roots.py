@@ -2955,13 +2955,12 @@ def test_every_home_scoped_file_is_refused_under_a_repository_home(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """User config, overlay, policy, guidance, user store, trust and approval
-    stores, provisioned registry, registry cache, lock and setup target."""
+    stores, provisioned registry, lock and setup target."""
     from unittest.mock import MagicMock
 
     from pmcp import home_identity, identity, trust_store
     from pmcp.config.guidance import load_guidance_config
     from pmcp.config.loader import default_user_config_paths
-    from pmcp.manifest.registry import default_registry_cache_path
     from pmcp.package_approvals import package_approvals_path
     from pmcp.policy.policy import PolicyManager, default_user_policy_paths
     from pmcp.tools.handlers import GatewayTools
@@ -2980,7 +2979,6 @@ def test_every_home_scoped_file_is_refused_under_a_repository_home(
     tools = GatewayTools(client_manager=MagicMock(), policy_manager=PolicyManager())
     assert tools._load_provisioned_registry() == {}
     for refused in (
-        default_registry_cache_path,
         lambda: identity.acquire_singleton_lock(None),
         lambda: cli._get_setup_target_path("claude"),
     ):
@@ -4745,7 +4743,6 @@ def _home_scoped_accessors(
     )
     from pmcp.config.loader import default_user_config_paths
     from pmcp.manifest.loader import load_manifest
-    from pmcp.manifest.registry import default_registry_cache_path
     from pmcp.package_approvals import package_approvals_path
     from pmcp.policy.policy import default_user_policy_paths
 
@@ -4781,7 +4778,6 @@ def _home_scoped_accessors(
             lambda r: not raised(r) and r.enable_feedback_submission is False,
         ),
         "guidance, write": (lambda: set_feedback_submission_enabled(True), raised),
-        "registry cache": (default_registry_cache_path, raised),
         "uv tool directory": (_uv_tool_dir, raised),
     }
 
@@ -5251,8 +5247,7 @@ async def test_the_registry_tools_answer_without_a_home_directory(
     registry_fetch: list[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The registry cache lives under home: with none there is no cache, so a
-    search asks the registry instead of failing."""
+    """A search needs nothing from the home directory."""
     from pmcp.policy.policy import PolicyManager
     from pmcp.tools.handlers import GatewayTools
     from tests.test_tools import MockClientManager
@@ -5275,27 +5270,6 @@ async def test_the_registry_tools_answer_without_a_home_directory(
     assert len(candidates) == 1  # request_capability's registry tier
     assert len(registry_fetch) == 3
     assert _tree(no_home) == before
-
-
-@pytest.mark.parametrize("xdg_cache_home", [None, "~/.cache"])
-def test_the_registry_cache_without_a_home_directory_is_no_cache(
-    xdg_cache_home: str | None, no_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nothing read, nothing written, no other directory used -- and an
-    explicit path still works."""
-    from pmcp.manifest.registry import load_registry_cache, save_registry_cache
-
-    if xdg_cache_home is not None:
-        monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home)
-    for base in (no_home, no_home / "~"):
-        planted = base / ".cache" / "pmcp" / "registry-cache.json"
-        save_registry_cache(_registry_answer(), planted)
-    before = _tree(no_home.parent)
-    assert load_registry_cache() is None
-    save_registry_cache(_registry_answer())
-    assert _tree(no_home.parent) == before
-    explicit = load_registry_cache(planted)
-    assert explicit is not None and len(explicit.servers) == 1
 
 
 def test_the_refusals_name_what_is_missing_without_a_home_directory(

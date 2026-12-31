@@ -1,15 +1,13 @@
 """SSRF and registry-hardening tests for P5B.
 
 Covers redirect refusal in JWKS/metadata fetches, the registry response-size
-guard enforced during the read, private-endpoint validation, and atomic,
-owner-only registry cache writes.
+guard enforced during the read, and private-endpoint validation.
 """
 
 from __future__ import annotations
 
 import http.client
 import io
-import stat
 from collections.abc import AsyncIterator
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -25,11 +23,8 @@ from pmcp.auth import (
 )
 from pmcp.manifest.registry import (
     DEFAULT_REGISTRY_ENDPOINT,
-    RegistryCache,
     effective_registry_endpoint,
     fetch_registry_servers,
-    load_registry_cache,
-    save_registry_cache,
 )
 
 INTERNAL_HOST = "169.254.169.254"
@@ -276,39 +271,3 @@ def test_private_endpoint_rejects_link_local_metadata(monkeypatch) -> None:
 def test_private_endpoint_rejects_missing_scheme(monkeypatch) -> None:
     _enable_private(monkeypatch, "private.example/v0/servers")
     assert effective_registry_endpoint() == DEFAULT_REGISTRY_ENDPOINT
-
-
-# --------------------------------------------------------------------------
-# 5. Registry cache is written atomically with 0600 permissions
-# --------------------------------------------------------------------------
-def _sample_cache() -> RegistryCache:
-    return RegistryCache(
-        schema_version="registry-cache.v1",
-        source_endpoint="https://registry.example/v0/servers",
-        fetched_at="2026-01-01T00:00:00Z",
-    )
-
-
-def test_save_registry_cache_is_atomic_and_owner_only(tmp_path) -> None:
-    path = tmp_path / "sub" / "registry-cache.json"
-    save_registry_cache(_sample_cache(), path)
-
-    assert path.exists()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    # No temp file is left behind after the atomic replace.
-    leftovers = [p.name for p in path.parent.iterdir() if p.name != path.name]
-    assert leftovers == []
-    # Content is complete and round-trips.
-    loaded = load_registry_cache(path)
-    assert loaded is not None
-    assert loaded.source_endpoint == "https://registry.example/v0/servers"
-
-
-def test_save_registry_cache_tightens_existing_perms(tmp_path) -> None:
-    path = tmp_path / "registry-cache.json"
-    path.write_text("{}")
-    path.chmod(0o644)
-
-    save_registry_cache(_sample_cache(), path)
-
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600

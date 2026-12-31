@@ -43,8 +43,6 @@ PRODUCERS = {
     ("env_store.py", "resolve_scope_path"),
     ("env_store.py", "resolve_project_root"),
     ("env_store.py", "scope_confinement"),
-    ("manifest/registry.py", "default_registry_cache_path"),
-    ("manifest/registry.py", "_cache_path"),
     ("cli.py", "_get_setup_target_path"),
 }
 
@@ -329,23 +327,6 @@ def _drive_server_approvals(home: Path, project: Path) -> Path:
     return unrelated
 
 
-def _drive_registry_cache(home: Path, project: Path) -> Path:
-    from pmcp.manifest.registry import RegistryCache, save_registry_cache
-
-    cache = home / ".cache" / "pmcp" / "registry-cache.json"
-    unrelated = _plant(cache)
-    with pytest.raises(OSError):
-        save_registry_cache(
-            RegistryCache(
-                schema_version="registry-cache.v1",
-                source_endpoint="https://registry.example.invalid/v0/servers",
-                fetched_at="2026-10-05T00:00:00Z",
-            ),
-            cache,
-        )
-    return unrelated
-
-
 def _drive_setup(home: Path, project: Path) -> Path:
     from pmcp.cli import _atomic_write_json
 
@@ -364,7 +345,6 @@ DRIVERS: dict[tuple[str, str], Callable[[Path, Path], Path]] = {
     ("trust_store.py", "_write_store"): _drive_trust_store,
     ("package_approvals.py", "_write_store"): _drive_package_approvals,
     ("server_approvals.py", "_write_store"): _drive_server_approvals,
-    ("manifest/registry.py", "save_registry_cache"): _drive_registry_cache,
     ("cli.py", "_atomic_write_json"): _drive_setup,
 }
 

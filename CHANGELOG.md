@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- pmcp no longer reads `~/.cache/pmcp/registry-cache.json` (or the one under `$XDG_CACHE_HOME`). No version wrote that file by itself, but one that was there was used instead of the MCP Registry, public or private, and never expired. `gateway.search_registry`, `gateway.catalog_search` and `gateway.request_capability` now always ask the registry. pmcp leaves the file alone; you can delete it. If you put it there so that no search words are sent, deny `gateway.search_registry` in your [policy](MIGRATING.md#gatewaysearch_registry-sends-its-search-words-to-the-registry). The functions `load_registry_cache` and `save_registry_cache` of `pmcp.manifest` are gone too.
+
 ## [7.0.0] - 2026-12-31
 
 ### Upgrade notes
