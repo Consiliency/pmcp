@@ -1129,7 +1129,7 @@ def test_overlay_extra_env_provenance(host: Host, approve_project_file: Any) -> 
     assert server.extra_env_sources["FROM_PROJECT"] == "project_overlay"
 
 
-def test_a_project_overlay_extra_env_reference_is_refused_for_an_opted_in_server(
+def test_a_project_overlay_extra_env_reference_does_not_reach_an_opted_in_server(
     host: Host, approve_project_file: Any
 ) -> None:
     host.write_token()
@@ -1151,8 +1151,9 @@ def test_a_project_overlay_extra_env_reference_is_refused_for_an_opted_in_server
         for c in load_configs(project_root=host.root, user_config_paths=[user])
         if c.name == "brightdata"
     ]
-    assert config.credential_sources["FROM_PROJECT"] == "project_overlay"
-    assert config.credential_unavailable == cs.REFERENCE_NOT_ALLOWED_HERE
+    assert "FROM_PROJECT" not in (getattr(config.config, "env", None) or {})
+    assert "FROM_PROJECT" not in config.credential_sources
+    assert config.credential_unavailable is None
 
 
 def test_a_key_with_no_source_entry_is_never_resolved() -> None:

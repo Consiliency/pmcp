@@ -33,7 +33,6 @@ from pmcp.credential_state import (
     VariableReason,
 )
 from pmcp.env_store import TenantStoreNames, credential_layers, project_scope_root
-from pmcp.home_identity import operator_home
 from pmcp.manifest.loader import (
     OPERATOR_OVERLAYS,
     ServerConfig,
@@ -60,6 +59,7 @@ _HOST = re.compile(
     r"(localhost|(\d{1,3}\.){3}\d{1,3}|([\w-]+\.)+[A-Za-z]{2,})(:\d+)?(/.*)?"
 )
 _NOT_GIVEN = "does not get your stored "
+_NOT_USED = "pmcp does not use this entry"
 #: Where a value that pmcp looked up is from, if not from the user's own files.
 _SOURCES = {
     "environment": " from the environment",
@@ -187,16 +187,19 @@ def _entry(
     if entry.credential_unavailable == URL_NOT_SET:
         return [f"  {name}: does not start: its address has a variable, not filled in"]
     if isinstance(run, LocalMcpServerConfig):
-        runs = _command(run.command, run.args, root)
+        # A held entry may have no command.
+        runs = f": {_command(run.command, run.args, root)}" if run.command else ""
         more += [f"runs in {_shown(run.cwd)}"] if run.cwd else []
-    elif (runs := _address(run.url) or "") == "":
+    elif address := _address(run.url):
+        runs = f": {address}"
+    else:
         raise CannotListError(f"pmcp cannot read the address of {name}")
     if sets:
         # The addresses first: they say where a key would go.
         shown = [_set(name, value) for name, value in sets.items()]
         more.append(f"sets {', '.join(sorted(shown, key=lambda s: '=' not in s))}")
     more += _keys(entry, server, root)
-    return [f"  {name}: {runs}", *(f"    {line}" for line in more)]
+    return [f"  {name}{runs}", *(f"    {line}" for line in more)]
 
 
 def _started(server: ServerConfig, root: Path) -> ResolvedServerConfig:
@@ -246,9 +249,8 @@ def _of_overlay(
         raise CannotListError("pmcp cannot read it as a manifest overlay")
     entries = document.get("servers")
     said: _Said = {**dict.fromkeys(entries if isinstance(entries, dict) else ())}
-    before = load_manifest(project_root=operator_home()).servers
     for name, server in servers.items():
-        if server == before.get(name):
+        if server.without_project is None:
             continue
         by, sources = "project_overlay", server.extra_env_sources
         sets = {n: v for n, v in server.extra_env.items() if sources.get(n) == by}
@@ -328,10 +330,15 @@ def list_project_file(content: bytes, path: Path) -> list[str]:
         for name, says in said.items():
             entry = configs.get(name)
             server = listed_for(servers.get(name), entry)
+            if overlay and entry and entry.source in ("user", "custom"):
+                lines.append(
+                    f"  {_shown(str(name))}: {_NOT_USED}: your own config has one"
+                )
+                continue
             if says and entry is None and server:
                 entry = _started(server, root)
             if says is None or entry is None:
-                lines.append(f"  {_shown(str(name))}: pmcp does not use this entry")
+                lines.append(f"  {_shown(str(name))}: {_NOT_USED}")
             else:
                 lines += _entry(entry, server, *says, root)
     if not lines:

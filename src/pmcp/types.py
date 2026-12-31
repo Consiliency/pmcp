@@ -126,7 +126,7 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
             "configures (project_configured); or the server's MCP config entry "
             "cannot be used "
             "(command_required, entry_unusable, config_unreadable, "
-            "overlay_reference_unused, url_not_set), and nothing "
+            "overlay_reference_unused, own_command_line, url_not_set), and nothing "
             "else is started under its name."
         ),
         primary_next_action=(
@@ -727,9 +727,6 @@ class ResolvedServerConfig(BaseModel):
     #: A project's file says more about this server than its name, so the user's
     #: stored values of ``further_vars`` are not for it. Not serialized.
     project_decides: bool = Field(default=False, exclude=True)
-    #: The entry is in the user's own config file and has a command or an address of
-    #: its own (``config.loader.listed_for``). Not serialized.
-    own_program: bool = Field(default=False, exclude=True)
     #: Which of its variables the user's own overlay sets. They count as stored if
     #: a project decides (``manifest.loader.users_overlay_vars``). Not serialized.
     overlay_vars: frozenset[str] = Field(default=frozenset(), exclude=True)

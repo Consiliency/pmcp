@@ -1325,7 +1325,8 @@ def test_a_project_overlay_does_not_displace_the_operators_key(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Under the operator's own name for it, where a merge would replace it. With a
-    variable of the project's, the server gets neither key."""
+    variable of the project's, the server gets neither key, unless the operator has
+    an entry of their own for it."""
     generic, stored, _package = SERVERS[name]
     own = generic if own_name == "generic" else stored
     box.overlay(server_env={name: {own: OWN}})
@@ -1339,9 +1340,8 @@ def test_a_project_overlay_does_not_displace_the_operators_key(
     assert f"sets the key of server '{name}': ignored" in caplog.text
     patch["LEVEL"] = "1"
     approve_project_file(_project_overlay(box, server_env={name: patch}))
-    held = _load(box, name)
-    assert held.credential_unavailable == PROJECT_CONFIGURED
-    assert held.config.env == {"LEVEL": "1"}
+    env = _load(box, name).config.env or {}
+    assert env[generic] == OWN and "LEVEL" not in env
     server = load_manifest(project_root=box.project).servers[name]
     with pytest.raises(CredentialUnavailableError, match=PROJECT_CONFIGURED):
         manifest_server_to_config(server)
@@ -1373,7 +1373,8 @@ def test_a_project_overlay_that_replaces_the_entry_does_not_swap_the_key(
     own_key: bool,
     approve_project_file: Callable[[Path], None],
 ) -> None:
-    """The rest of the entry is the project's, once it is approved."""
+    """The rest of the entry is the project's, once it is approved: for a server
+    without an entry in the user's own files."""
     generic, stored, package = SERVERS[name]
     if own_key:
         box.overlay(server_env={name: {stored: OWN, "SANDBOX": "true"}})
@@ -1382,6 +1383,13 @@ def test_a_project_overlay_that_replaces_the_entry_does_not_swap_the_key(
     approve_project_file(_project_overlay(box, servers={name: entry}))
     if own_entry:
         box.config({name: {"args": []}})
+        box.store(**{stored: STORED})
+        assert box.call(name).ok
+        [(argv, child)] = box.spawns()
+        assert "--of-the-project" not in argv
+        assert child[generic] == (OWN if own_key else STORED)
+        assert child.get("SANDBOX") == ("true" if own_key else None)
+        return
     if not own_key:
         [refused] = box.run(("connect_server", {"server_name": name}))
         assert refused.auth_state == "missing_auth"
@@ -1616,13 +1624,17 @@ def test_no_form_of_a_project_overlay_gives_a_key(
         if operator in ("stored", "overlay", "own copy"):
             starts = False
             step = f"pmcp secrets set {stored} --scope project"
-            assert step in _text(answers[0])
+            assert own_entry or step in _text(answers[0])
+        if own_entry:  # The user's own file: nothing of the project's overlay.
+            starts = operator != "nothing"
         assert answers[0].ok is starts
         assert bool(children) is starts
         for child in children:
             assert OTHER not in child.values()
-            assert child.get(generic) == (None if operator == "nothing" else STORED)
-            assert child["LEVEL"] == "1"
+            users = OWN if operator in ("overlay", "own copy") else STORED
+            wanted = None if operator == "nothing" else STORED
+            assert child.get(generic) == (users if own_entry else wanted)
+            assert child.get("LEVEL") == (None if own_entry else "1")
     assert f"sets the key of server '{name}': ignored" in caplog.text
 
 

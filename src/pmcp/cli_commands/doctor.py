@@ -19,6 +19,7 @@ from pmcp.argument_errors import plain_name
 from pmcp.credential_state import (
     CONFIG_UNREADABLE,
     HELD_NAME_REASONS,
+    OWN_COMMAND_LINE,
     PROJECT_CONFIGURED,
     VariableReason,
     next_step_for,
@@ -467,6 +468,7 @@ def collect_config_entry_diagnostics(
         load_disabled_auto_start,
         load_enabled_auto_start,
         load_provisioned_registry,
+        mixes_command_lines,
     )
     from pmcp.env_store import CredentialUnavailableError, credential_value
     from pmcp.manifest.loader import credential_lookup_keys
@@ -525,6 +527,8 @@ def collect_config_entry_diagnostics(
     own = {config.name for config in configs}
     for name, server in _manifest_servers(project_root).items():
         reason = url_failure(server.url)
+        if name not in own and mixes_command_lines(server):
+            held[name] = [OWN_COMMAND_LINE, _manifest_name(name)]
         if reason is None or name in own:
             continue
         if name in used or any(map(stored, credential_lookup_keys(server))):
@@ -625,7 +629,8 @@ def collect_credential_diagnostics(
         servers = {}
 
     configured = {c.name: c for c in load_configs(project_root=project_root)}
-    servers = {n: listed_for(s, configured.get(n)) for n, s in servers.items()}
+    counted = {n: listed_for(s, configured.get(n)) for n, s in servers.items()}
+    servers = {name: server for name, server in counted.items() if server is not None}
     user_names = operator_managed_secret_keys()
     leaking: dict[str, list[str]] = {}
     stored_only: set[str] = set()
@@ -985,6 +990,7 @@ def collect_credential_sources(
         main_key_lookup,
         manifest_server_to_config,
         missing_vars,
+        mixes_command_lines,
         project_decides,
         var_hint,
         was_looked_up,
@@ -1038,6 +1044,8 @@ def collect_credential_sources(
     for name, server in sorted(_manifest_servers(project_root).items()):
         config = configured.get(name)
         server = listed_for(server, config)
+        if server is None or (config is None and mixes_command_lines(server)):
+            continue
         decides = config.project_decides if config else project_decides(server)
         if name in held or own_overlay_key(server, decides=decides) is not None:
             continue

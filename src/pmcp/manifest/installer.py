@@ -36,11 +36,16 @@ from pmcp.config.loader import (
     consumer_source_kind,
     has_further_vars,
     project_decides,
+    mixes_command_lines,
     manifest_auth_check,
     missing_vars,
     var_hint,
 )
-from pmcp.credential_state import CredentialUnavailableError, VariableReason
+from pmcp.credential_state import (
+    OWN_COMMAND_LINE,
+    CredentialUnavailableError,
+    VariableReason,
+)
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
     SpawnSecrets,
@@ -1050,6 +1055,8 @@ def _install_spawn_config(
     :class:`CredentialUnavailableError` for a typed lookup failure or a static
     reference failure (grammar, source, token file).
     """
+    if mixes_command_lines(server_config):
+        raise CredentialUnavailableError(OWN_COMMAND_LINE)
     listed, server_config = server_config, with_usable_key(server_config)
     own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
     sources: dict[str, str] = {}

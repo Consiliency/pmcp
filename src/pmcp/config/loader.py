@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from pydantic import SecretStr, ValidationError
 
@@ -33,6 +33,7 @@ from pmcp.credential_state import (
     ENTRY_UNUSABLE,
     HELD_NAME_REASONS,
     OVERLAY_REFERENCE_UNUSED,
+    OWN_COMMAND_LINE,
     REFERENCE_NOT_ALLOWED_HERE,
     STORE_UNREADABLE,
     URL_NOT_SET,
@@ -1591,15 +1592,24 @@ def _said_by_project(
     return {**said, **own_env} if source == "project" else said
 
 
-_Listed = TypeVar("_Listed", bound="ManifestServerConfig | None")
+def _listed_for(
+    server: "ManifestServerConfig | None", source: str
+) -> "ManifestServerConfig | None":
+    """:func:`listed_for` for an entry of a config file from ``source``."""
+    if server is None or server.without_project is None:
+        return server
+    if source not in ("user", "custom"):
+        return server
+    return next(iter(server.without_project), None)
 
 
-def listed_for(server: _Listed, config: ResolvedServerConfig | None) -> _Listed:
+def listed_for(
+    server: "ManifestServerConfig | None", config: ResolvedServerConfig | None
+) -> "ManifestServerConfig | None":
     """The manifest's entry ``server`` as it counts for the configured entry of its
-    name, if there is one: THE answer to which key that gets, for every gate."""
-    from pmcp.manifest.loader import users_own
-
-    return users_own(server) if config is not None and config.own_program else server
+    name, if there is one: THE answer for every gate. A project's overlay changes
+    nothing about an entry in the user's own config files."""
+    return _listed_for(server, config.source if config is not None else "manifest")
 
 
 def project_decides(
@@ -1639,6 +1649,30 @@ def project_decides(
     return any(name not in known or is_usable_config_value(said[name]) for name in said)
 
 
+def _users_command_line(server: "ManifestServerConfig | None") -> bool:
+    """Has ``server`` arguments of the user's own overlay, other than the catalog's?
+    One may be a secret, and pmcp cannot tell. A version alone is no other argument."""
+    from pmcp.manifest.loader import OPERATOR_OVERLAYS, shipped_servers
+
+    if server is None or server.entry_origin not in OPERATOR_OVERLAYS:
+        return False
+
+    def arguments(of: "ManifestServerConfig") -> list[list[str]]:
+        lines = [[of.command, *of.args], *of.install.values()]
+        return [_args_without_pin(line[0], line[1:]) for line in lines if line]
+
+    shipped = shipped_servers().get(server.name)
+    known = [[], *(arguments(shipped) if shipped else ())]
+    return any(line not in known for line in arguments(server))
+
+
+def mixes_command_lines(server: "ManifestServerConfig | None") -> bool:
+    """Would the catalog's or an overlay's ``server`` run the command line of the
+    user's own overlay with what a project adds? Then it does not start
+    (``OWN_COMMAND_LINE``)."""
+    return project_decides(server) and _users_command_line(server)
+
+
 def main_key_lookup(
     keys: Sequence[str],
     of: "ResolvedServerConfig | ManifestServerConfig | None",
@@ -1657,6 +1691,12 @@ def main_key_lookup(
 
     if isinstance(of, ResolvedServerConfig):
         return _key_lookup(keys, of.project_decides, of.overlay_vars, project_root)
+    if mixes_command_lines(of):
+
+        def refused(_key: str) -> str | None:
+            raise CredentialUnavailableError(OWN_COMMAND_LINE)
+
+        return refused
     held = users_overlay_vars(of)
     return _key_lookup(keys, project_decides(of), held, project_root)
 
@@ -2106,7 +2146,6 @@ def load_configs(
         own_overlay_key,
         usable_key_env,
         users_overlay_vars,
-        users_own,
         with_declared_names,
         withheld_env_vars,
         without_users_vars,
@@ -2139,17 +2178,6 @@ def load_configs(
         )
 
     hosted = _hosted_servers(manifest_servers or {})
-
-    def own_program(config: McpServerConfig, source: str) -> bool:
-        runs = isinstance(config, RemoteMcpServerConfig) or bool(config.command)
-        return source != "project" and runs
-
-    def listed_as(
-        name: str, config: McpServerConfig, source: str
-    ) -> "ManifestServerConfig | None":
-        """:func:`listed_for`, before the entry is resolved."""
-        listed = (manifest_servers or {}).get(name)
-        return users_own(listed) if own_program(config, source) else listed
 
     def held(
         name: str,
@@ -2184,7 +2212,7 @@ def load_configs(
     ) -> None:
         """An entry not used because an earlier file has the name: said aloud if
         it holds the key of a server that acts on a live account."""
-        listed = listed_as(name, config, source)
+        listed = _listed_for((manifest_servers or {}).get(name), source)
         generic = generic_env_var(listed)
         if not generic or not isinstance(config, LocalMcpServerConfig):
             return
@@ -2208,6 +2236,16 @@ def load_configs(
         base_path: Path,
     ) -> ResolvedServerConfig | None:
         trusted_hints = source in ("user", "custom") and config.trust_tool_hints
+        in_manifest = (manifest_servers or {}).get(name)
+        listed = _listed_for(in_manifest, source)
+        if listed is not in_manifest:
+            _report_unusable(
+                f"What a project's manifest overlay says about '{display_safe(name)}' "
+                f"is not used: {path} is your own file and has an entry of that name",
+                str(path),
+                name,
+                "project's overlay",
+            )
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
@@ -2216,7 +2254,7 @@ def load_configs(
             except (OSError, RuntimeError, ValueError):
                 unused.append((name, source, path, _UNUSABLE_PATH))
                 return None
-            if name in hosted:
+            if listed is not None and listed.url and not listed.command:
                 if not config.command:
                     # Startup and refresh log it (`startup_skip_message`).
                     entry = held(name, source, COMMAND_REQUIRED, normalized)
@@ -2234,13 +2272,16 @@ def load_configs(
             # manifest is unavailable; the overlay check normally skips such an
             # entry long before this point.
             unavailable: str | None = None
-            listed = listed_as(name, config, source)
             if normalized.env:
                 normalized = normalized.model_copy()
                 normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
             # As it runs: a relative program is one of the file's own directory.
             decides = project_decides(listed, normalized, source)
+            if decides and not config.command and _users_command_line(listed):
+                entry = held(name, source, OWN_COMMAND_LINE, normalized)
+                entry.auth_check_refused = _refused_auth_check(name, config)
+                return entry
             overlay_vars = users_overlay_vars(listed)
             key_lookup, keyless = credentials, False
             if decides and listed is not None:
@@ -2266,6 +2307,8 @@ def load_configs(
             defaults = manifest_servers
             if listed is not None:
                 defaults = {name: listed}
+            elif in_manifest is not None:  # only the project has it
+                defaults = {n: s for n, s in (defaults or {}).items() if n != name}
             merge_sources: dict[str, str] = {}
             defaults_merged = True
             try:
@@ -2321,7 +2364,6 @@ def load_configs(
                 else (),
                 key_argument=_key_argument(listed, local_merged.args),
                 project_decides=decides and not keyless,
-                own_program=own_program(config, source),
                 overlay_vars=overlay_vars,
             )
             entry.credential_unavailable = unavailable  # with the variable's name
@@ -2351,10 +2393,8 @@ def load_configs(
             config=resolved_config,
             auth_check_refused=_refused_auth_check(name, config),
             trust_tool_hints=trusted_hints,
-            own_program=own_program(config, source),
         )
         entry.credential_unavailable = _static_reference_failure(entry)
-        listed = listed_as(name, config, source)
         if listed is not None:
             _add_manifest_headers(listed, entry)
             env_is_ignored = '"env"' in config.other_fields and any(
@@ -2755,7 +2795,12 @@ def startup_skip_level(skipped: StartupSkip) -> int:
     """The level of that line: a warning when only the operator can help and
     nothing else would tell them why the server stopped working."""
     # The load warned about an unusable entry or file, with what is wrong.
-    told = (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED, PROJECT_CONFIGURED)
+    told = (
+        COMMAND_REQUIRED,
+        OVERLAY_REFERENCE_UNUSED,
+        OWN_COMMAND_LINE,
+        PROJECT_CONFIGURED,
+    )
     return logging.WARNING if skipped.credential_reason in told else logging.INFO
 
 
@@ -2905,6 +2950,8 @@ def _manifest_server_to_config(
         withheld_env_vars,
     )
 
+    if mixes_command_lines(server):
+        raise CredentialUnavailableError(OWN_COMMAND_LINE)
     listed, server = server, with_usable_key(server)
     lookup: CredentialLookup | None = None
     fallback: CredentialFallback | None = None

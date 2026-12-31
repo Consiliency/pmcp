@@ -68,6 +68,11 @@ CONFIG_UNREADABLE = "config_unreadable"
 #: stored key may be another account's (live, not test), so it does not stand in.
 OVERLAY_REFERENCE_UNUSED = "overlay_reference_unused"
 
+#: A project configures the server, and its command line is from the user's own
+#: overlay, with other arguments than the catalog's. One may be a secret, so the
+#: line does not run with what the project adds.
+OWN_COMMAND_LINE = "own_command_line"
+
 #: A remote server's address holds a ``${NAME}``: it is the user's own, and pmcp
 #: fills in headers from a variable, never an address, which decides who gets them.
 URL_NOT_SET = "url_not_set"
@@ -85,6 +90,7 @@ HELD_NAME_REASONS = frozenset(
         ENTRY_UNUSABLE,
         CONFIG_UNREADABLE,
         OVERLAY_REFERENCE_UNUSED,
+        OWN_COMMAND_LINE,
         URL_NOT_SET,
     }
 )
@@ -150,6 +156,13 @@ _NEXT_STEPS = {
         "of this name, so pmcp does not start its catalog's hosted server with "
         "the key from your store. Fix the file, then run gateway.refresh. `pmcp "
         "doctor` and the gateway log name the file."
+    ),
+    OWN_COMMAND_LINE: (
+        "A project's file configures this server, and the command line is from your "
+        "own manifest overlay. pmcp does not run the two together. Write the full "
+        '"command" and "args" in the entry of this name in the project\'s '
+        ".mcp.json, or take out what the project's file says about the server. "
+        "Approve the file again, then run gateway.refresh."
     ),
     URL_NOT_SET: (
         "This server's address is your own, and pmcp does not fill it in from a "
