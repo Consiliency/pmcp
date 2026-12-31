@@ -1150,7 +1150,10 @@ async def check_api_key(
 
 def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> None:
     """:func:`check_api_key` for the server's own ``env_var``."""
-    if not requires_credential(server_config):
+    required = requires_credential(server_config)
+    # Without a required key it starts, unless a project's server cannot get the one
+    # that is stored: that is said here, and not by a failed install.
+    if not required and not project_decides(server_config):
         return
 
     env_var = server_config.env_var
@@ -1166,7 +1169,8 @@ def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> N
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
     env_var = credential_name(server_config) or env_var
-    if not any(map(catalog_key_lookup(server_config, project_root), lookup_keys)):
+    there = any(map(catalog_key_lookup(server_config, project_root), lookup_keys))
+    if required and not there:
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
             env_var=env_var,
