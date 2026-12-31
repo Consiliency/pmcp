@@ -270,6 +270,41 @@ version.
 - A refused call, for example to a server that is off or has no key, no longer comes with
   "Technical failure detected" and the offer to send a report.
 
+## Unreleased (after 6.0.0)
+
+This is on `main` and in no release yet.
+
+### A project that configures a server gives it the key
+
+**Am I affected?** You are if an approved `.mcp.json` or `.pmcp/manifest.yaml` of a project says
+more about a local server than its name, and the server's key is in your user store or in `~/.env`.
+"More" is another command, argument, `cwd` or variable, or a version that is not exact. An entry
+that starts `github` with Docker is one example, and `firecrawl` with a `FIRECRAWL_API_URL` is
+another. You are also if the server would work without its key. You are not if you use the entries
+of your own `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml`, if the project's entry only names
+the server or has a `url`, or if you export the key where the gateway starts.
+
+**What changed.** Up to 6.0.0 such a server got the key you had stored for yourself. Now it gets one
+that is exported, or one from the project's own `.env` or `.env.pmcp`, which count before yours. If
+only you have one, the server does not start. The same holds for a further variable, such as
+`SENTRY_HOST`, that only you have stored beside a key of the project.
+
+**What to do.** Run one command per project and key, in the project's directory. It asks for the
+value and stores it in the project's `.env.pmcp`:
+
+```bash
+pmcp secrets set GITHUB_PERSONAL_ACCESS_TOKEN --scope project
+```
+
+Keep that file out of version control. Then run `gateway.refresh`, or restart pmcp. Everyone who
+works on the project does this once for themselves. If the project does not need settings of its
+own, you can instead remove them from the entry: then your stored key is used as before. You can do
+both before the upgrade.
+
+**How to verify.** `pmcp secrets check`, run in the project's directory, lists each server that does
+not start for this reason under `unavailable_servers`, with the command. `pmcp doctor` does too.
+`pmcp trust approve --dry-run .mcp.json` shows which servers of the file get a stored key of yours.
+
 ## Rolling back to 5.0.0
 
 First go through the [table below](#undo-what-you-changed-for-60). Then install 5.0.0 by its
@@ -2004,14 +2039,15 @@ send a message to every follower of your account.
   own settings are gone unless the project sets them. So read the file before you approve it.
 - **The names in a project's entry do not count.** Whatever `env_var`, `secret_key` and
   `env_var_generic` such an entry has, pmcp looks the key up and passes it on as for the entry it
-  replaces: your own key stays. (If your own overlay's entry has another `env_var`, the project's
+  replaces: your own key stays. (Up to 6.0.0; later releases
+  [use the project's own key](#a-project-that-configures-a-server-gives-it-the-key).) (If your own overlay's entry has another `env_var`, the project's
   entry gets pmcp's names, not yours.) If the entry has other names, pmcp logs a warning. An entry for
   another program that reads its key from another variable, `SQUARE_ACCESS_TOKEN` for example,
   no longer gets it there: give the entry a name of its own. For a hosted entry (one with a `url`)
   this is the same, but it sends what its `headers` name, as every hosted server does. It cannot
   use a key from your overlay, and pmcp logs a warning then. The same warning comes if the key in
-  your overlay is an `op://` reference: pmcp resolves none for a project's entry, and uses the
-  stored key, if there is one.
+  your overlay is an `op://` reference: pmcp resolves none for a project's entry. Up to 6.0.0 it
+  then uses the stored key, if there is one.
 - **A key in the project's own env files is used if you have set none.** `<project>/.env` and
   `<project>/.env.pmcp`, where `pmcp secrets set --scope project` writes, need no approval, as for
   every server. Up to 4.0.1 the server could not read a `SQUARE_ACCESS_TOKEN` or
@@ -2021,7 +2057,8 @@ send a message to every follower of your account.
   in your policy.
 - **An approved project `.mcp.json`** with a `square` or `line` entry takes the place of the entry
   in your own config, as for every server. A key in it is then used instead of yours. Without one,
-  your `server_env` key or your stored key is used. pmcp logs a warning if the entry it replaces
+  your `server_env` key or your stored key is used; after 6.0.0, the stored one only if the entry
+  just names the server. pmcp logs a warning if the entry it replaces
   has a key.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
   now the key under the other name too. If you export that other name, or set it in the entry's

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **A project that configures a server gives it the key.** If a project's `.mcp.json` or manifest overlay says more about a local server than its name (another command, argument, `cwd` or variable, or a version that is not exact), the server no longer gets the key you stored in your user store or in `~/.env`. It gets one that is exported where the gateway starts, or one from the project's own `.env` or `.env.pmcp`. While only you have one, it does not start, also if it would work without. You are affected if such a file of a project is approved and you have the key stored for yourself. Run once per project and key, in the project's directory: `pmcp secrets set NAME --scope project`. Not affected: your own `~/.mcp.json`, `-c` file and overlay, entries that only name the server, and hosted servers. [Steps](MIGRATING.md#a-project-that-configures-a-server-gives-it-the-key)
+
+### Added
+
+- `pmcp trust approve` prints what the file sets up: for each server the command or address, the names of the variables it sets, where the addresses among them point, and which of your stored keys it can get. Values that may be keys are not printed. `--dry-run` prints this and approves nothing.
+
+### Changed
+
+- For a server that a project configures, the project's own key counts before the one you stored, and every answer about it names the key and the command: `gateway.connect_server`, `gateway.provision`, a tool call, `gateway.health`, `gateway.auth_connect`, the log at start, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect`, which then asks for no key. The new `credential_reason` is `project_configured`.
+- Such a server does not start either while a further variable that its catalog entry lists, such as `SENTRY_HOST`, is stored only for you and its key is the project's. It used to start without the variable, with a warning. The advice no longer proposes to set the value in the project's entry.
+
 ## [6.0.0] - 2026-12-30
 
 ### Upgrade notes

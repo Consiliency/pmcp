@@ -399,6 +399,15 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   names (Consiliency/pmcp#367). After `gateway.auth_connect` with
   `scope: "project"` the running gateway also holds the value it stored, and
   withholds it from other servers.
+- **A project's settings for a server do not get your stored key**: a local server for which a
+  project's `.mcp.json` or manifest overlay says more than its name gets a key only from the
+  environment pmcp was started with or from that project's `.env` files, never from the user store
+  or `~/.env`, also after you approved the file
+  ([details](README.md#a-server-that-a-project-configures)). It is not started while the key is
+  only there. An entry that only names a catalog server gets your stored key, and a hosted entry is
+  sent every value that its headers name. `pmcp trust approve` prints which of your stored keys the
+  servers of a file can get; `--dry-run` prints it without an approval. This is no sandbox: a
+  program you approve runs under your account and can read your files.
 - **Tenant code-mode hosting keeps execution outside PMCP**: the host contract
   in `specs/tenant-code-mode-host-contract.md` treats PMCP as the broker and
   the companion tenant server as the sandbox execution authority. The contract

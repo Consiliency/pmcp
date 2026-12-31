@@ -533,7 +533,8 @@ logs a warning at the start. `/health` and `/metrics` answer at every address.
   `.mcp-gateway-policy.yaml` (or `.json`) checked into a repository is **not**
   trusted until you approve it with `pmcp trust approve <absolute path>`; until then it is
   ignored, and approval is keyed to the file's exact bytes, so editing an
-  approved file revokes the approval. See the *v13 trust boundary* section of
+  approved file revokes the approval. The command prints what the file sets up;
+  with `--dry-run` it does only that. See the *v13 trust boundary* section of
   [`SECURITY.md`](SECURITY.md) for the full model.
 - Secrets you export in the shell that starts PMCP are inherited by child MCP
   server processes; protect them accordingly. Keys that PMCP itself loads from a
@@ -905,7 +906,9 @@ Supported flows:
   stores it in the selected user or project env file. User scope writes
   `~/.config/pmcp/pmcp.env`; project scope writes `<project>/.env.pmcp`. Project
   scope is useful for local development and CI workspaces, while user scope is
-  better for credentials that should follow one operator across projects.
+  better for credentials that should follow one operator across projects. A server
+  that a project configures itself
+  [gets only the project's key](#a-server-that-a-project-configures).
 - Remote bearer headers use env placeholders such as
   `Authorization: Bearer ${REMOTE_API_TOKEN}`. PMCP resolves placeholders from
   the process environment, then the user env store, then the project env store;
@@ -2261,8 +2264,9 @@ Notes:
   `env_var` or its `secret_key`, wins over the store and is enough for all of
   these, as it is in an MCP config entry. For `square` and `line`, a project's
   overlay cannot give or choose the key, also when it is approved. A key in the
-  project's own `.env` or `.env.pmcp` is used if you have set none, as for every
-  server.
+  project's own `.env` or `.env.pmcp` is used if you have set none, or if the
+  project [configures the server](#a-server-that-a-project-configures), as for
+  every server.
 - **Pin the Python interpreter** with `"args": ["--python", "3.12", "--from", …]`.
   `index-it-mcp==1.2.0` depends on `tree-sitter-languages`, which has no wheel for
   CPython 3.13; without the pin, `uvx` may pick 3.13 and fail to launch.
@@ -2647,6 +2651,32 @@ Servers that cannot start because of a config entry or file are listed under
 
 PMCP reads these files itself; a downstream server is given only the credentials its own entry needs.
 
+#### A server that a project configures
+
+If a project's `.mcp.json` or `.pmcp/manifest.yaml` says more about a local server than its name,
+the server does not get the key you stored for yourself. "More" is another command, argument, `cwd`
+or variable, or a version that is not exact. Its key then comes from the environment that pmcp was
+started with, or from the project's own `.env` or `.env.pmcp`. Store one there, in the project's
+directory:
+
+```bash
+pmcp secrets set GITHUB_PERSONAL_ACCESS_TOKEN --scope project
+```
+
+Then run `gateway.refresh`. Until you do, a server whose key is only in your user store or in
+`~/.env` does not start, also if it would work without a key. The answers, the log,
+`pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server",
+and name the command.
+
+- An entry that only names the server still gets your stored key: one with no `command` and no
+  arguments, or with the catalog's own command line, and with no variable set but a placeholder
+  such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do the entries in your own `~/.mcp.json`, your `-c`
+  file and your own manifest overlay.
+- A hosted server (one with a `url`) is sent what its `headers` name, wherever the entry is.
+- `pmcp trust approve <path>` prints, for each server of the file, the command or address, the
+  names of the variables it sets, and which of your stored keys it can get. Add `--dry-run` to see
+  this and approve nothing.
+
 #### Servers that need more than one variable
 
 27 catalog entries list further variables that their server reads, such as `SLACK_TEAM_ID` for
@@ -2663,10 +2693,11 @@ pmcp secrets set SLACK_TEAM_ID --scope user
 - It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
   (its `env_var`) comes from there too: then those files count, and your store does not.
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
-  variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back.
-  The server then does not start until you export the value or the project's entry sets it, unless
-  the server's main variable comes from the project's `.env` files. The answer, the log,
-  `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server".
+  variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back, as
+  it does with [your stored key](#a-server-that-a-project-configures). The server then does not
+  start until you export the value, or store it for the project if the server's main variable comes
+  from the project's `.env` files too. The answer, the log, `pmcp secrets check` and `pmcp doctor`
+  say what to do.
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
   does not start, and the answer, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect` name it. A missing
@@ -3376,6 +3407,7 @@ pmcp auth acknowledge my-remote --elicitation-id <id>
 
 # Approve, list and revoke trust decisions
 pmcp trust approve /abs/path/to/project/.mcp.json   # a project config file's current bytes
+pmcp trust approve --dry-run /abs/path/to/project/.mcp.json   # only show what it sets up
 pmcp trust list
 pmcp trust revoke /abs/path/to/project/.mcp.json
 pmcp trust approve-package @acme/example-server@1.4.2  # a discovered package, one exact version
