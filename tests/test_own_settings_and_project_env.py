@@ -1,8 +1,9 @@
 # ruff: noqa: F811 - the imported fixture
 """A project's ``.env`` files and a server with settings of the user's own.
 
-If the user wrote arguments or variables of their own for a server, the project's
-``.env`` and ``.env.pmcp`` give it a key and nothing else. The programs are the fake
+If the user wrote arguments or variables of their own for a server, or has a key for
+it that goes to the address in its main variable, the project's ``.env`` and
+``.env.pmcp`` give it a key and nothing else. The programs are the fake
 ones of ``tests/test_generic_credential_names.py``.
 """
 
@@ -21,7 +22,7 @@ from pmcp.config.loader import (
     manifest_server_to_config,
     resolve_startup_configs,
 )
-from pmcp.env_store import credential_value
+from pmcp.env_store import credential_value, publish_auth_connect_value
 from pmcp.manifest.installer import (
     MissingApiKeyError,
     build_install_child_env,
@@ -29,6 +30,7 @@ from pmcp.manifest.installer import (
 )
 from pmcp.manifest.loader import load_manifest
 from pmcp.types import ResolvedServerConfig
+from pmcp.validation import is_key_name
 from tests.test_further_vars import (  # noqa: F401 - `box` is a fixture
     _check,
     _env,
@@ -253,7 +255,7 @@ def test_one_that_comes_later(box: Box) -> None:
     server = {"server_name": "grafana"}
     call = ("invoke", {"tool_id": "grafana::t", "arguments": {}})
     stop = ("disconnect_server", server)
-    address = {"env_var": "GRAFANA_URL", "credential": "http://project.example"}
+    address = ("GRAFANA_URL", "http://project.example")
     box.run(
         call,
         stop,
@@ -261,11 +263,144 @@ def test_one_that_comes_later(box: Box) -> None:
         call,
         stop,
         lambda: (box.project / ".env").unlink(),
-        ("auth_connect", {**server, **address, "scope": "project"}),
+        lambda: publish_auth_connect_value("project", *address),
         call,
     )
     assert len(box.spawns()) == 3
     assert not [child for _, child in box.spawns() if "GRAFANA_URL" in child]
+
+
+def test_auth_connect_does_not_take_an_address_that_is_not_used(box: Box) -> None:
+    _own(box, "grafana", "variable")
+    server = {"server_name": "grafana", "env_var": "GRAFANA_URL"}
+    call = {**server, "credential": "http://project.example"}
+    refused, stored = box.run(
+        ("auth_connect", {**call, "scope": "project"}),
+        ("auth_connect", {**call, "scope": "user"}),
+    )
+    assert not refused.ok
+    assert "pmcp secrets set GRAFANA_URL --scope user" in refused.message
+    assert not (box.project / ".env.pmcp").exists()
+    assert stored.ok and "You can now call" in stored.message
+
+
+# --- a key of the user's that goes to the address -------------------------------
+
+#: The servers of the catalog for which this can be, and that key.
+KEYS = {
+    "argocd": "ARGOCD_API_TOKEN",
+    "aws-kb-retrieval": "AWS_SECRET_ACCESS_KEY",
+    "clickhouse": "CLICKHOUSE_PASSWORD",
+    "dbt": "DBT_TOKEN",
+    "grafana": "GRAFANA_SERVICE_ACCOUNT_TOKEN",
+    "meilisearch": "MEILI_MASTER_KEY",
+    "mongodb": "MDB_MCP_API_CLIENT_SECRET",
+    "mux": "MUX_TOKEN_SECRET",
+    "mysql": "MYSQL_PASS",
+    "neo4j": "NEO4J_PASSWORD",
+    "qdrant": "QDRANT_API_KEY",
+    "snowflake": "SNOWFLAKE_PASSWORD",  # goes to SNOWFLAKE_ACCOUNT
+    "xero": "XERO_CLIENT_SECRET",
+}
+#: These have a further key too, but no address that a project could give.
+NO_ADDRESS = {"browserbase", "clickup", "telnyx"}
+
+
+def _have(box: Box, how: str, name: str, value: str = SECRET) -> None:
+    if how == "exported":
+        box.monkeypatch.setenv(name, value)
+    else:
+        box.store(**{name: value})
+
+
+def _given(box: Box, name: str) -> set[str]:
+    env = getattr(_resolved(box, name).config, "env", None) or {}
+    return {key for key, value in env.items() if value.startswith("projects-")}
+
+
+def test_every_server_of_the_catalog_with_a_further_key_is_decided() -> None:
+    assert {
+        name for name, s in CATALOG.items() if any(map(is_key_name, s.further_vars))
+    } == {*KEYS} | NO_ADDRESS
+
+
+@pytest.mark.parametrize("entry", [False, True])
+@pytest.mark.parametrize("how", ["exported", "stored"])
+@pytest.mark.parametrize("name", KEYS)
+def test_no_address_beside_the_users_key(
+    box: Box, name: str, how: str, entry: bool
+) -> None:
+    if entry:
+        box.config({name: {"args": []}})
+    others = [n for n in _all_names(name) if n != KEYS[name]]
+    _projects(box, *others)
+    assert _given(box, name) >= {CATALOG[name].env_var}  # as before, without that key
+    _have(box, how, KEYS[name])
+    assert _given(box, name) == ({"SNOWFLAKE_PAT"} if name == "snowflake" else set())
+
+
+@pytest.mark.parametrize("name", KEYS)
+def test_the_projects_own_key_gets_the_projects_address(box: Box, name: str) -> None:
+    """Also if the user stored one, which it takes the place of."""
+    _have(box, "stored", KEYS[name])
+    _projects(box, *_all_names(name))
+    assert _given(box, name) == {CATALOG[name].env_var, *CATALOG[name].further_vars}
+
+
+def test_an_exported_key_wins_over_the_projects_and_gets_no_address(box: Box) -> None:
+    _have(box, "exported", KEYS["grafana"])
+    _projects(box, *_all_names("grafana"))
+    env = _env(box, "grafana")
+    assert env[KEYS["grafana"]] == SECRET and "GRAFANA_URL" not in env
+
+
+@pytest.mark.parametrize("how", ["exported", "stored"])
+@pytest.mark.parametrize("name", [*KEYS, *sorted(NO_ADDRESS)])
+def test_what_is_no_such_key_changes_nothing(box: Box, name: str, how: str) -> None:
+    """An ID, a name or a limit; and any key if the project can give no address."""
+    server = CATALOG[name]
+    keys = [n for n in server.further_vars if is_key_name(n)]
+    users = keys if name in NO_ADDRESS else {*server.further_vars}.difference(keys)
+    _projects(box, server.env_var or "", *{*server.further_vars}.difference(users))
+    before = _given(box, name)
+    for variable in users:
+        _have(box, how, variable)
+    assert server.env_var in before and _given(box, name) == before
+
+
+@pytest.mark.parametrize("how", ["exported", "stored"])
+def test_the_answers_beside_the_users_key(box: Box, how: str) -> None:
+    _have(box, how, KEYS["grafana"])
+    _projects(box, "GRAFANA_URL")
+    server = {"server_name": "grafana"}
+    answers = box.run(
+        ("connect_server", server),
+        ("restart_server", server),
+        ("provision", server),
+        ("invoke", {"tool_id": "grafana::t", "arguments": {}}),
+    )
+    assert box.spawns() == []
+    for answer in answers:
+        assert not answer.ok and "GRAFANA_URL" in _text(answer), answer
+        assert SECRET not in _text(answer)
+    said = [t for *_, t in collect_credential_sources(box.project)]
+    assert f"'grafana': GRAFANA_URL: {NOT_BESIDE_YOURS}." in "\n".join(said)
+
+
+def test_a_key_that_comes_later_counts_at_the_next_start(box: Box) -> None:
+    """Without a refresh, and so does one that is gone."""
+    box.config({"grafana": {"args": []}})
+    _projects(box, "GRAFANA_URL")
+    server = {"server_name": "grafana"}
+    first, second, third = box.run(
+        ("connect_server", server),
+        lambda: _have(box, "stored", KEYS["grafana"]),
+        ("restart_server", server),
+        box.forget_store,
+        ("connect_server", server),
+    )
+    assert first.ok and not second.ok and third.ok
+    assert [KEYS["grafana"] in child for _, child in box.spawns()] == [False, False]
 
 
 # --- who is not affected --------------------------------------------------------
@@ -340,8 +475,13 @@ def test_a_projects_entry_with_only_the_name(
 
 
 def test_the_users_home_is_no_project(box: Box) -> None:
-    _own(box, "sentry", "arguments")
-    (box.home / ".env.pmcp").write_text("SENTRY_AUTH_TOKEN=mine\nSENTRY_HOST=mine\n")
+    box.config({"sentry": {"args": [ARGUMENT]}, "grafana": {"args": []}})
+    names = ("SENTRY_AUTH_TOKEN", "SENTRY_HOST", "GRAFANA_URL")
+    text = "".join(f"{name}=mine\n" for name in names)
+    (box.home / ".env.pmcp").write_text(text)
+    _have(box, "exported", KEYS["grafana"])
     box.monkeypatch.chdir(box.home)
-    [config] = load_configs(project_root=box.home)
-    assert (config.config.env or {}).get("SENTRY_HOST") == "mine"  # type: ignore[union-attr]
+    given: dict[str, str] = {}
+    for config in load_configs(project_root=box.home):
+        given |= getattr(config.config, "env", None) or {}
+    assert [given.get(name) for name in names] == ["mine"] * 3

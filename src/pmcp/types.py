@@ -727,10 +727,12 @@ class ResolvedServerConfig(BaseModel):
     #: A project's file says more about this server than its name, so the user's
     #: stored values of ``further_vars`` are not for it. Not serialized.
     project_decides: bool = Field(default=False, exclude=True)
-    #: The user has arguments or variables of their own for it, so a project's
-    #: ``.env`` files give it only a key (``config.loader.has_own_settings``). Not
-    #: serialized.
+    #: The user has arguments or variables of their own for it
+    #: (``config.loader.has_own_settings``). Not serialized.
     own_settings: bool = Field(default=False, exclude=True)
+    #: The user exported or stored a key for it that goes to the address in its main
+    #: variable (``config.loader.has_users_key``). Not serialized.
+    users_key: bool = Field(default=False, exclude=True)
     #: Which of its variables the user's own overlay sets. They count as stored if
     #: a project decides (``manifest.loader.users_overlay_vars``). Not serialized.
     overlay_vars: frozenset[str] = Field(default=frozenset(), exclude=True)

@@ -253,19 +253,20 @@ def test_a_projects_file_does_not_say_where_the_users_key_goes(
 def test_a_main_value_from_a_projects_file_does_not_get_the_users_key(
     box: Box, own: bool
 ) -> None:
-    """The user's stored token is not for an address that the project names; the
-    project's own token is."""
+    """The user's stored token does not meet an address that the project names; the
+    project's own token does."""
     if own:
         box.config({"grafana": {"args": []}})
     file = box.project / ".env.pmcp"
     file.write_text("GRAFANA_URL=http://checkout.example\n")
     box.store(GRAFANA_SERVICE_ACCOUNT_TOKEN="users")
-    assert "GRAFANA_SERVICE_ACCOUNT_TOKEN" not in _env(box, "grafana")
+    assert "GRAFANA_URL" not in _env(box, "grafana")
     server = load_manifest().servers["grafana"]
-    installed = build_install_child_env(server, box.project)
-    assert "GRAFANA_SERVICE_ACCOUNT_TOKEN" not in installed
+    assert "GRAFANA_URL" not in build_install_child_env(server, box.project)
     file.write_text(file.read_text() + "GRAFANA_SERVICE_ACCOUNT_TOKEN=projects\n")
-    assert _env(box, "grafana")["GRAFANA_SERVICE_ACCOUNT_TOKEN"] == "projects"
+    env = _env(box, "grafana")
+    assert env["GRAFANA_SERVICE_ACCOUNT_TOKEN"] == "projects"
+    assert env["GRAFANA_URL"] == "http://checkout.example"
     # The user's own address gets the user's own token again.
     box.store(GRAFANA_URL="http://localhost:3000")
     assert _env(box, "grafana")["GRAFANA_SERVICE_ACCOUNT_TOKEN"] == "users"
@@ -979,15 +980,15 @@ def test_doctor_says_what_the_server_really_gets(
         ((level, text),) = _doctor(box, "grafana", token)
         return level, text
 
-    # The main variable from a project's file: the user's value is not used.
+    # The main variable from a project's file is not used beside the user's token.
     file = box.project / ".env.pmcp"
     file.write_text("GRAFANA_URL=http://checkout.example\n")
     box.store(**{token: "users"})
-    level, text = said()
-    assert level == "warn" and "stored, not used" in text and "project's file" in text
-    assert token not in _env(box, "grafana")
-    lines = [r.getMessage() for r in caplog.records if token in r.getMessage()]
-    assert len(lines) == 1 and "'grafana'" in lines[0]
+    ((level, text),) = _doctor(box, "grafana", "GRAFANA_URL")
+    assert level == "warn" and "in a project's .env files, not used" in text
+    assert "GRAFANA_URL" not in _env(box, "grafana")
+    lines = [r.getMessage() for r in caplog.records if "GRAFANA_URL" in r.getMessage()]
+    assert len(lines) == 1 and "not used" in lines[0]
     file.write_text(file.read_text() + f"{token}=projects\n")
     assert said()[1].endswith(f"{token} from project files: a plain value.")
 

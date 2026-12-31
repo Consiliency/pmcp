@@ -36,6 +36,7 @@ from pmcp.config.loader import (
     consumer_source_kind,
     has_further_vars,
     has_own_settings,
+    has_users_key,
     project_decides,
     mixes_command_lines,
     manifest_auth_check,
@@ -1105,6 +1106,7 @@ def _install_spawn_config(
         found=found_keys is not None,
         project_decides=(decides := project_decides(listed)),
         own_settings=has_own_settings(listed, decides, project_root),
+        users_key=has_users_key(listed.name, decides, project_root),
         overlay_vars=users_overlay_vars(listed),
     )
     add_further_vars(spawn, server_config, project_root)

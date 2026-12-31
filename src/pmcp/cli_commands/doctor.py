@@ -986,13 +986,13 @@ def collect_credential_sources(
     from pmcp.config.loader import (
         NOT_BESIDE_YOURS,
         has_further_vars,
-        has_own_settings,
         listed_for,
         load_configs,
         main_key_lookup,
         manifest_server_to_config,
         missing_vars,
         mixes_command_lines,
+        only_keys_from_project,
         project_decides,
         var_hint,
         was_looked_up,
@@ -1060,11 +1060,7 @@ def collect_credential_sources(
         answered = False
         keys = credential_lookup_keys(server)
         find = main_key_lookup(keys, config or server, project_root)
-        own_settings = (
-            config.own_settings
-            if config
-            else has_own_settings(server, decides, project_root)
-        )
+        only_keys = only_keys_from_project(config or server, project_root)
         if decides and config and config.credential_lookup is None and not failed:
             keys = []  # the entry sets the key: nothing is looked up
         # What it would get instead is said below.
@@ -1093,7 +1089,7 @@ def collect_credential_sources(
             else:
                 if value is None:
                     continue
-                if own_settings and value.strip() and find(key) is None:
+                if only_keys and value.strip() and find(key) is None:
                     text = f"{_manifest_name(name)}: {plain_name(key)}"
                     text = f"{text}: {NOT_BESIDE_YOURS}."
                     checks.append(("credential-source", "warn", text))

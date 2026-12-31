@@ -21,6 +21,7 @@ from pmcp.config.loader import (
     manifest_server_to_config,
     manifest_servers_in_use,
     missing_vars,
+    only_keys_from_project,
     project_decides,
     var_hint,
     was_looked_up,
@@ -904,7 +905,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         missing = missing_vars(config)
         own_key = config.credential_lookup
         if (
-            config.own_settings
+            only_keys_from_project(config, project_root)
             and own_key
             and not {*own_key.fills} & {*config.credential_sources}
         ):

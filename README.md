@@ -2735,6 +2735,14 @@ apart from a version, and for a variable that is not blank and no placeholder, i
 `~/.mcp.json`, your `-c` file or your `~/.pmcp/manifest.yaml`. Such a setting may be a secret, and
 an address from the project's files would decide where it is sent.
 
+It is also so without any setting if you exported or stored a key that goes to the server's
+address, such as `GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`. A stored key does not count if
+the project's files have that key too: then the server gets the project's key and address. An
+exported key always counts, because it comes before the project's. Of the catalog's servers this
+concerns `argocd`, `aws-kb-retrieval`, `clickhouse`, `dbt`, `grafana`, `meilisearch`, `mongodb`,
+`mux`, `mysql`, `neo4j`, `qdrant`, `snowflake` and `xero`. An exported or stored name, ID or limit
+changes nothing.
+
 - The server's main variable counts as a key if its name ends like one, such as `_TOKEN`, `_KEY`,
   `_SECRET`, `_PASSWORD` or `_PAT`. An address or an ID, such as `GRAFANA_URL`, `MYSQL_HOST` or
   `AWS_ACCESS_KEY_ID`, does not, nor does a `_DSN`, which has an address in it.
@@ -2745,8 +2753,9 @@ an address from the project's files would decide where it is sent.
 
 To use the value, write it in your own entry, export it where pmcp starts, or run
 `pmcp secrets set NAME --scope user`. For one project only, give the project's `.mcp.json` an entry
-with its own `command`, and approve it. A server without such settings gets everything from the
-project's files as before.
+with its own `command`, and approve it. A server without such settings or keys gets everything from
+the project's files as before. `gateway.auth_connect` does not take an address in the project scope
+that the server would not use.
 
 #### Servers that need more than one variable
 
@@ -2763,8 +2772,8 @@ pmcp secrets set SLACK_TEAM_ID --scope user
   your home directory), and gives it to that server only. A value in the `env` of your own entry wins.
 - It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
   (its `env_var`) comes from there too: then those files count, and your store does not.
-  If you have [settings of your own](#your-own-settings-and-a-projects-env-files) for the server,
-  they do not count then either.
+  If you have [settings or a key of your own](#your-own-settings-and-a-projects-env-files) for the
+  server, they do not count then either.
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
   variable, argument, `cwd` or a version that is not exact, PMCP holds your own value back, as
   it does with [your stored key](#a-server-that-a-project-configures). The server then does not
