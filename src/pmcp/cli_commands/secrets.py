@@ -902,6 +902,15 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
     further: set[str] = set()
     for config in used:
         missing = missing_vars(config)
+        key = config.credential_lookup
+        if (
+            config.own_settings
+            and key
+            and not {*key.fills} & {*config.credential_sources}
+        ):
+            # The lookup above finds one that a project's files do not give it.
+            needs = required_by_server.get(config.name, ())
+            missing += [name for name in key.keys[:1] if name in needs]
         if kept := [name for name in missing if is_held_back(config, name)]:
             why = f"{', '.join(kept)}: {config.unused_vars[kept[0]]}"
             held[config.name] = (why, var_hint(config, kept[0]))

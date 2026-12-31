@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A project's `.env` files give a server with settings of your own only its key.** You are affected if your `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml` has arguments other than the catalog's, apart from a version, or variables for a local server, and an address, an ID or a [further variable](README.md#servers-that-need-more-than-one-variable) of that server, such as `GRAFANA_URL`, `MYSQL_HOST` or `SENTRY_HOST`, is only in the project's `.env` or `.env.pmcp`. The server then starts without it, or does not start if it needs it, and a value that you stored or exported counts. Write it in your own entry, export it, or run `pmcp secrets set NAME --scope user`. A key, such as `SENTRY_AUTH_TOKEN`, still comes from the project's files if you have none. So does everything for a server without settings of your own. [Details](README.md#your-own-settings-and-a-projects-env-files)
+
 ## [7.1.0] - 2026-12-31
 
 ### Upgrade notes

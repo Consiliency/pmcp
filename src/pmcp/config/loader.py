@@ -1650,20 +1650,60 @@ def project_decides(
 
 
 def _users_command_line(server: "ManifestServerConfig | None") -> bool:
-    """Has ``server`` arguments of the user's own overlay, other than the catalog's?
-    One may be a secret, and pmcp cannot tell. A version alone is no other argument."""
-    from pmcp.manifest.loader import OPERATOR_OVERLAYS, shipped_servers
+    """Has ``server`` arguments of the user's own overlay, other than the catalog's?"""
+    from pmcp.manifest.loader import OPERATOR_OVERLAYS
 
     if server is None or server.entry_origin not in OPERATOR_OVERLAYS:
         return False
+    return _other_arguments(server.name, _lines(server))
 
-    def arguments(of: "ManifestServerConfig") -> list[list[str]]:
-        lines = [[of.command, *of.args], *of.install.values()]
-        return [_args_without_pin(line[0], line[1:]) for line in lines if line]
 
-    shipped = shipped_servers().get(server.name)
-    known = [[], *(arguments(shipped) if shipped else ())]
-    return any(line not in known for line in arguments(server))
+def _lines(server: "ManifestServerConfig") -> list[list[str]]:
+    return [[server.command, *server.args], *server.install.values()]
+
+
+def _other_arguments(name: str, lines: Iterable[list[str]]) -> bool:
+    """Has one of ``lines`` arguments other than the catalog's server ``name``? One
+    may be a secret, and pmcp cannot tell. A version alone is no other argument."""
+    from pmcp.manifest.loader import shipped_servers
+
+    def arguments(of: Iterable[list[str]]) -> list[list[str]]:
+        return [_args_without_pin(line[0], line[1:]) for line in of if line]
+
+    shipped = shipped_servers().get(name)
+    known = [[], *(arguments(_lines(shipped)) if shipped else ())]
+    return any(line not in known for line in arguments(lines))
+
+
+def has_own_settings(
+    server: "ManifestServerConfig | None",
+    decides: bool,
+    project_root: Path | None,
+    own: LocalMcpServerConfig | None = None,
+) -> bool:
+    """Did the user write arguments or variables of their own for the local server
+    ``server``, in their overlay or in ``own``, the configured entry? One may be a
+    secret, so a project's ``.env`` files then give the server its key and nothing
+    else, such as an address (:func:`main_key_lookup`, :func:`fill_further_vars`).
+
+    Not if a project decides about it (``decides``): that server gets nothing of the
+    user's. Nor if the project is the user's home, whose files are their own.
+    """
+    from pmcp.env_store import resolve_project_root
+    from pmcp.home_identity import is_home
+    from pmcp.manifest.loader import is_usable_config_value, users_overlay_vars
+
+    if server is None or decides or (own is None and server.url):
+        return False
+    if own is not None and own.command:
+        other = _other_arguments(server.name, [[own.command, *own.args]])
+    else:
+        other = _users_command_line(server) or bool(own and own.args)
+    values = ((own and own.env) or {}).values()
+    other = other or any(map(is_usable_config_value, values))
+    return (other or bool(users_overlay_vars(server))) and not is_home(
+        resolve_project_root(project_root)
+    )
 
 
 def mixes_command_lines(server: "ManifestServerConfig | None") -> bool:
@@ -1686,10 +1726,15 @@ def main_key_lookup(
     count before the user's. One of the user's is never used, stored or in their own
     overlay: a lookup that finds only that raises :class:`CredentialUnavailableError`
     with ``PROJECT_CONFIGURED`` and its name.
+
+    If the user has settings of their own for it (:func:`has_own_settings`), one from
+    the project's files counts only if it is a key by its name.
     """
     from pmcp.manifest.loader import users_overlay_vars
 
     if isinstance(of, ResolvedServerConfig):
+        if of.own_settings:
+            return _only_a_projects_key(keys, project_root)
         return _key_lookup(keys, of.project_decides, of.overlay_vars, project_root)
     if mixes_command_lines(of):
 
@@ -1697,8 +1742,36 @@ def main_key_lookup(
             raise CredentialUnavailableError(OWN_COMMAND_LINE)
 
         return refused
-    held = users_overlay_vars(of)
-    return _key_lookup(keys, project_decides(of), held, project_root)
+    decides, held = project_decides(of), users_overlay_vars(of)
+    if has_own_settings(of, decides, project_root):
+        return _only_a_projects_key(keys, project_root)
+    return _key_lookup(keys, decides, held, project_root)
+
+
+#: The sources that are a project's ``.env`` files.
+_PROJECT_KINDS = ("project_files", "auth_connect_project")
+
+
+def _only_a_projects_key(
+    keys: Sequence[str], project_root: Path | None
+) -> Callable[[str], str | None]:
+    """:func:`main_key_lookup` for a server with settings of the user's own."""
+    from pmcp.validation import is_credential_shaped
+
+    find = _credential_value_for(project_root)
+    # A DSN is an address with a key in it.
+    if all(is_credential_shaped(k) and not k.endswith("_DSN") for k in keys):
+        return find
+
+    def lookup(key: str) -> str | None:
+        value = find(key)
+        if value and getattr(value, "source", "") in _PROJECT_KINDS:
+            text = f"A server does not get {key}. It is {NOT_BESIDE_YOURS}"
+            _report_unusable(text, key, NOT_BESIDE_YOURS)
+            return None
+        return value
+
+    return lookup
 
 
 def _key_lookup(
@@ -1789,6 +1862,10 @@ def add_further_vars(
 _PROJECT_DECIDES = "stored, not used: a project configures this server"
 _PROJECTS_KEY = "stored, not used: the server's main variable is from a project's file"
 _OTHER_PROGRAM = "stored, not used: the entry of this name runs another program"
+NOT_BESIDE_YOURS = (
+    "in a project's .env files, not used: you have arguments or variables of your own "
+    "for this server"
+)
 
 
 def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -> None:
@@ -1796,7 +1873,8 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
 
     What the entry or an overlay sets wins, also a blank; a placeholder is none.
     Then the environment, the user's store and ``~/.env``; or, if the server's main
-    key is from a project's file, the environment and the project's files. A value
+    key is from a project's file, the environment and the project's files, unless the
+    user has settings of their own for it (:func:`has_own_settings`). A value
     of the user's is held back if a project decides about the server, which then
     does not start: without an address or a limit it would do something else than
     the user set. ``unused_vars`` says why a value is not given to the server.
@@ -1837,7 +1915,7 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
             if stored(name):
                 config.unused_vars[name] = _OTHER_PROGRAM
             continue
-        projects = _key_from_project(config) and not exported
+        projects = _projects_files_count(config) and not exported
         try:
             value = credential_value_sourced(
                 name,
@@ -1864,7 +1942,12 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
                 unused = _PROJECTS_KEY
                 why = f"does not get {name}. It is {unused}"
             elif value is None:
-                continue
+                if not _key_from_project(config) or not credential_value_sourced(
+                    name, environ=False, root=project_root, past_blank=True
+                ):
+                    continue
+                unused = NOT_BESIDE_YOURS
+                why = f"does not get {name}. It is {unused}"
             elif exported or projects or not config.project_decides:
                 env[name], sources[name] = str(value), value.source
                 continue
@@ -1883,10 +1966,15 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
 def _key_from_project(config: ResolvedServerConfig) -> bool:
     """Is the server's main key from a project's file?"""
     return any(
-        kind in ("project_files", "auth_connect_project")
+        kind in _PROJECT_KINDS
         for name, kind in config.credential_sources.items()
         if name not in config.further_vars
     )
+
+
+def _projects_files_count(config: ResolvedServerConfig) -> bool:
+    """Do a project's ``.env`` files give the server its further variables?"""
+    return _key_from_project(config) and not config.own_settings
 
 
 def has_further_vars(name: str) -> bool:
@@ -1925,7 +2013,7 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
     """What the user does about the ``name`` of :func:`missing_vars`."""
     from pmcp.env_store import repository_may_supply
 
-    projects = _key_from_project(config) and repository_may_supply(name)
+    projects = _projects_files_count(config) and repository_may_supply(name)
     if config.project_decides and not projects:
         # The project's files count only for a server whose own key they have.
         stored = "stored, not used" if is_held_back(config, name) else "not set"
@@ -1935,7 +2023,7 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
         )
     if is_held_back(config, name):
         return project_key_step(name)
-    return store_hint(name, "project" if _key_from_project(config) else "user")
+    return store_hint(name, "project" if _projects_files_count(config) else "user")
 
 
 def store_hint(name: str, scope: str) -> str:
@@ -2283,7 +2371,11 @@ def load_configs(
                 entry.auth_check_refused = _refused_auth_check(name, config)
                 return entry
             overlay_vars = users_overlay_vars(listed)
+            own_settings = has_own_settings(listed, decides, project_root, normalized)
             key_lookup, keyless = credentials, False
+            if own_settings and listed is not None:
+                keys = credential_lookup_keys(listed)
+                key_lookup = _only_a_projects_key(keys, project_root)
             if decides and listed is not None:
                 listed = without_users_vars(listed)
                 key_lookup = _key_lookup(
@@ -2364,6 +2456,7 @@ def load_configs(
                 else (),
                 key_argument=_key_argument(listed, local_merged.args),
                 project_decides=decides and not keyless,
+                own_settings=own_settings,
                 overlay_vars=overlay_vars,
             )
             entry.credential_unavailable = unavailable  # with the variable's name
@@ -3067,7 +3160,8 @@ def _manifest_server_to_config(
         withheld_env=withheld_env_vars(server, server.command, server.args),
         found=found_keys is not None,
         key_argument=_key_argument(server, server.args),
-        project_decides=project_decides(listed),
+        project_decides=(decides := project_decides(listed)),
+        own_settings=has_own_settings(listed, decides, project_root),
         overlay_vars=users_overlay_vars(listed),
     )
     add_further_vars(resolved, server, project_root)
@@ -3859,7 +3953,9 @@ def resolve_startup_configs(
             auth_available = False
             # One about which a project decides is asked for by its config too:
             # by name, the user's stores would answer (:func:`main_key_lookup`).
-            if source == "configured" or config.project_decides:
+            # So is one with settings of the user's own: the project's files would.
+            asks = not config.own_settings
+            if source == "configured" or config.project_decides or not asks:
                 own_env = _local_env(config) or {}
                 auth_available = any(
                     is_usable_config_value(own_env.get(key))
@@ -3875,7 +3971,7 @@ def resolve_startup_configs(
             # CredentialUnavailableError (an unreadable user store) is
             # contained to this entry, and the legacy key after it is never
             # tried (Consiliency/pmcp#487).
-            if not auth_available:
+            if not auth_available and asks:
                 for key in lookup_keys:
                     try:
                         if is_auth_available(key):

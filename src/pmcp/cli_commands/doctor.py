@@ -984,7 +984,9 @@ def collect_credential_sources(
     """
     from pmcp.cli_commands.migrate_op import reference_is_id_based
     from pmcp.config.loader import (
+        NOT_BESIDE_YOURS,
         has_further_vars,
+        has_own_settings,
         listed_for,
         load_configs,
         main_key_lookup,
@@ -1058,6 +1060,11 @@ def collect_credential_sources(
         answered = False
         keys = credential_lookup_keys(server)
         find = main_key_lookup(keys, config or server, project_root)
+        own_settings = (
+            config.own_settings
+            if config
+            else has_own_settings(server, decides, project_root)
+        )
         if decides and config and config.credential_lookup is None and not failed:
             keys = []  # the entry sets the key: nothing is looked up
         # What it would get instead is said below.
@@ -1085,6 +1092,11 @@ def collect_credential_sources(
                 )
             else:
                 if value is None:
+                    continue
+                if own_settings and value.strip() and find(key) is None:
+                    text = f"{_manifest_name(name)}: {plain_name(key)}"
+                    text = f"{text}: {NOT_BESIDE_YOURS}."
+                    checks.append(("credential-source", "warn", text))
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level, what = described(value, key)
