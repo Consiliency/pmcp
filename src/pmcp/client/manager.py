@@ -5691,7 +5691,8 @@ class ClientManager:
 
         # Read first, so an unusable setting stops the connect before
         # anything is resolved or opened. The limit is passed only when the
-        # installed `streamable_http_client` declares the keyword; the call below is made once, with or without it.
+        # installed `streamable_http_client` declares the keyword; the call
+        # below is made once, with or without it.
         # Read once: this one number goes to the transport, to the
         # connection's own record and into the report.
         limit = sse_limit_bytes()

@@ -1025,7 +1025,7 @@ async def test_no_caller_argument_reaches_the_log_through_a_transport(
             # The SDK did log the outgoing request -- masked, as every
             # `mcp.*` client record is (rev 26).
             assert any(
-                r.getMessage() == "Sending client message: <...>" for r in records
+                r.getMessage() == "Sending client message: <text>" for r in records
             ), [r.getMessage() for r in records][:20]
     finally:
         await manager.disconnect_server("frames", force=True)

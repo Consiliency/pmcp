@@ -3705,8 +3705,8 @@ finishes even if every request waiting for it has ended.
 
 **Remote SSE event limit.** `PMCP_MAX_SSE_EVENT_SIZE_BYTES` defaults to 1048576
 bytes. It applies to streamable HTTP servers; legacy HTTP+SSE reports
-unsupported enforcement. Oversized events fail, including blobs; increase this finite
-setting for larger valid events. Failed operations are not replayed.
+unsupported enforcement. Oversized events fail, including blobs; increase this
+finite setting for larger valid events. Failed operations are not replayed.
 
 In more detail:
 
