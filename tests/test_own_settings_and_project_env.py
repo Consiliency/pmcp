@@ -21,6 +21,7 @@ from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
     resolve_startup_configs,
+    with_current_credential,
 )
 from pmcp.env_store import credential_value, publish_auth_connect_value
 from pmcp.manifest.installer import (
@@ -387,6 +388,26 @@ def test_the_answers_beside_the_users_key(box: Box, how: str) -> None:
     assert f"'grafana': GRAFANA_URL: {NOT_BESIDE_YOURS}." in "\n".join(said)
 
 
+def test_the_install_beside_the_users_key(box: Box) -> None:
+    _have(box, "exported", KEYS["snowflake"])
+    _projects(box, "SNOWFLAKE_PAT", "SNOWFLAKE_ACCOUNT")
+    server = load_manifest(project_root=box.project).servers["snowflake"]
+    child = build_install_child_env(server, box.project)
+    assert child["SNOWFLAKE_PAT"].startswith("projects-")
+    assert "SNOWFLAKE_ACCOUNT" not in child
+
+
+def test_an_entry_that_was_loaded_before_the_key(box: Box) -> None:
+    box.config({"grafana": {"args": []}})
+    _projects(box, "GRAFANA_URL")
+    [loaded] = load_configs(project_root=box.project)
+    assert with_current_credential(loaded, box.project)[1]
+    _have(box, "stored", KEYS["grafana"])
+    now, found = with_current_credential(loaded, box.project)
+    env = now.config.env or {}  # type: ignore[union-attr]
+    assert not found and "GRAFANA_URL" not in env
+
+
 def test_a_key_that_comes_later_counts_at_the_next_start(box: Box) -> None:
     """Without a refresh, and so does one that is gone."""
     box.config({"grafana": {"args": []}})
@@ -462,6 +483,20 @@ def test_a_projects_own_command_gets_the_projects_address(
     assert box.call("grafana").ok
     [(argv, child)] = box.spawns()
     assert argv == ["--projects"] and child["GRAFANA_URL"].startswith("projects-")
+
+
+def test_a_server_that_a_project_configures_gets_the_exported_key(
+    box: Box, approve_project_file: Any
+) -> None:
+    """The user approved that file, and pmcp tells them to export the key."""
+    _project_entry(box, approve_project_file, "grafana", {"args": ["--projects"]})
+    _projects(box, "GRAFANA_URL")
+    _have(box, "exported", KEYS["grafana"])
+    loaded = _resolved(box, "grafana")
+    for config in (loaded, with_current_credential(loaded, box.project)[0]):
+        env = config.config.env or {}  # type: ignore[union-attr]
+        assert env["GRAFANA_URL"].startswith("projects-")
+        assert env[KEYS["grafana"]] == SECRET
 
 
 def test_a_projects_entry_with_only_the_name(
