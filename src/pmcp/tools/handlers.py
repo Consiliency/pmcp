@@ -217,7 +217,6 @@ from pmcp.manifest.registry import (
     OTHER_NPM,
     fetch_registry_servers,
     lists_package,
-    load_registry_cache,
     main_package,
     package_registry,
     private_registry_unusable,
@@ -5711,13 +5710,10 @@ class GatewayTools:
         return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
     async def _load_registry_candidates(self, *search: str) -> RegistryCache:
-        """Load the registry cache, falling back to a bounded live fetch.
+        """Read the MCP Registry, or its first pages kept in memory.
 
         Only `search`, the words of a gateway.search_registry call, is sent.
         """
-        cached = load_registry_cache()
-        if cached is not None and cached.servers:
-            return cached
         # The private-registry opt-in has two sources (#139): the env var and
         # the `allowPrivateRegistry` config field. Resolve the config half here,
         # where the config paths are known, rather than reaching for global

@@ -1243,12 +1243,9 @@ separately from tool cards. Check `provisionable`, `provision_tool`,
 `requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
 PMCP fetches the first pages of the MCP Registry live and keeps them in memory for five
-minutes; a search is sent each time.
-A non-empty `$XDG_CACHE_HOME/pmcp/registry-cache.json`
-(`~/.cache/pmcp/registry-cache.json` when `XDG_CACHE_HOME` is unset) is used
-instead of any live registry, public or private; PMCP neither writes nor expires
-that file. A search then sends nothing. Registry candidates can coexist with cached
-offline tool cards without changing `total_available`.
+minutes; a search is sent each time. PMCP keeps no registry data on disk and does not
+read a `registry-cache.json`; you can delete one that is left over. Registry candidates
+can coexist with cached offline tool cards without changing `total_available`.
 
 #### Private registry (debugging, opt-in)
 

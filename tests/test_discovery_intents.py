@@ -94,7 +94,6 @@ async def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "probe_clis",
         "fetch_registry_servers",
-        "load_registry_cache",
         "load_manifest",
         "load_configs",
     ):

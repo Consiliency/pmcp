@@ -2058,7 +2058,6 @@ HOME_GATE_CALLS = frozenset(
         "_default_policy_paths",
         "trust_store_path",
         "package_approvals_path",
-        "default_registry_cache_path",
         "_uv_tool_dir",
         "resolve_scope_path",
     }

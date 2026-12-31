@@ -562,10 +562,6 @@ CALL_SITES: dict[tuple[str, str, str], tuple[str, str]] = {
         "None",
         "beside trust.json, resolved and refused if checkout-resident",
     ),
-    ("manifest/registry.py", "save_registry_cache", "atomic_write"): (
-        "None",
-        "$XDG_CACHE_HOME or ~/.cache, or a library caller's explicit path",
-    ),
     ("cli.py", "_atomic_write_json", "atomic_write"): (
         "None",
         "pmcp setup targets ~/.mcp.json / ~/.config/opencode/opencode.json",

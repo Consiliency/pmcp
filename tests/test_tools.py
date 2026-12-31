@@ -4851,6 +4851,52 @@ class TestSearchRegistryAndRegister:
         assert result.query == "nonexistent-xyz-tool"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("variable", ["HOME", "XDG_CACHE_HOME"])
+    async def test_a_leftover_registry_cache_file_is_not_read(
+        self,
+        variable: str,
+        gateway_tools: GatewayTools,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The registry answers, and the user's file stays as it is."""
+        base = tmp_path / "base"
+        cache = base / ".cache" if variable == "HOME" else base
+        leftover = cache / "pmcp" / "registry-cache.json"
+        leftover.parent.mkdir(parents=True)
+        package = {"identifier": "@example/zebra-old", "transport": "stdio"}
+        text = json.dumps(
+            {
+                "servers": [
+                    {"name": "zebra old", "description": "", "packages": [package]}
+                ]
+            }
+        )
+        leftover.write_text(text)
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setenv(variable, str(base))
+        asked: list[tuple[str, ...]] = []
+
+        async def live(
+            endpoint: str, *, search: tuple[str, ...] = (), **_: Any
+        ) -> RegistryCache:
+            asked.append(search)
+            entry = RegistryServerEntry(
+                name="zebra live",
+                description="",
+                packages=[RegistryPackage("@example/zebra-live", transport="stdio")],
+            )
+            return RegistryCache("v", endpoint, "now", servers=[entry])
+
+        monkeypatch.setattr("pmcp.tools.handlers.fetch_registry_servers", live)
+
+        found = await gateway_tools.search_registry({"query": "zebra"})
+
+        assert [result.package for result in found.results] == ["@example/zebra-live"]
+        assert asked == [("zebra",)]
+        assert leftover.read_text() == text
+
+    @pytest.mark.asyncio
     async def test_register_discovered_server_stores_config(
         self, gateway_tools: GatewayTools, fake_npm_registry: dict[str, str]
     ) -> None:

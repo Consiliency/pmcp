@@ -31,10 +31,6 @@ from pmcp.cli import _atomic_write_json as setup_write_json
 from pmcp.cli_commands.secrets import run_secrets_set
 from pmcp.env_store import read_env_file, set_env_value
 from pmcp.manifest.package_identity import PackageIdentity
-from pmcp.manifest.registry import (
-    RegistryCache,
-    save_registry_cache,
-)
 from pmcp.trust_store import TrustStoreError
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "pmcp"
@@ -98,23 +94,6 @@ def _check_package_approval(data: bytes) -> None:
     ]
 
 
-def _write_registry_cache(path: Path) -> None:
-    save_registry_cache(
-        RegistryCache(
-            schema_version="registry-cache.v1",
-            source_endpoint="https://registry.example.invalid/v0/servers",
-            fetched_at="2026-10-04T00:00:00Z",
-        ),
-        path,
-    )
-
-
-def _check_registry_cache(data: bytes) -> None:
-    assert json.loads(data)["source_endpoint"] == (
-        "https://registry.example.invalid/v0/servers"
-    )
-
-
 def _write_setup(path: Path) -> None:
     setup_write_json(path, {"mcpServers": {"pmcp": {"command": "pmcp"}}})
 
@@ -145,12 +124,6 @@ SITES = [
         _write_package_approval,
         _check_package_approval,
         _EMPTY_STORE,
-    ),
-    Site(
-        "registry cache registry-cache.json",
-        lambda home: home / ".cache" / "pmcp" / "registry-cache.json",
-        _write_registry_cache,
-        _check_registry_cache,
     ),
     Site(
         "pmcp setup client config",

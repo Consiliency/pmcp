@@ -1,24 +1,21 @@
-"""MCP Registry cache and parser."""
+"""MCP Registry client and parser."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from ipaddress import ip_address
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
 
-from pmcp.atomic_write import atomic_write
 from pmcp.manifest.package_identity import NPM_REGISTRY_URL
 from pmcp.parsing import load_json
 from pmcp.validation import normalized_pypi_name
@@ -88,7 +85,7 @@ class RegistryServerEntry:
 
 @dataclass
 class RegistryCache:
-    """A deterministic cache of MCP Registry server metadata."""
+    """What one read of the MCP Registry gave."""
 
     schema_version: str
     source_endpoint: str
@@ -114,17 +111,6 @@ def _string_list(value: Any) -> list[str]:
     if isinstance(value, str) and value.strip():
         return [value.strip()]
     return []
-
-
-def default_registry_cache_path() -> Path:
-    """Return PMCP's stable registry cache path, independent of Path.cwd()."""
-    cache_home = os.environ.get("XDG_CACHE_HOME")
-    # Home-scoped (Consiliency/pmcp#372 round 22): refused while a checkout
-    # controls the home directory.
-    from pmcp.home_identity import home_path
-
-    base = Path(cache_home).expanduser() if cache_home else home_path(".cache")
-    return base / "pmcp" / "registry-cache.json"
 
 
 def registry_private_enabled(config_value: bool | None = None) -> bool:
@@ -826,64 +812,3 @@ def clear_in_process_cache() -> None:
                 pass
     _IN_PROCESS_TASKS.clear()
     _IN_PROCESS_CACHE.clear()
-
-
-def _cache_path(cache_path: Path | None) -> Path | None:
-    """The cache's location, or ``None`` when it has none: the home directory
-    is unknown or not the operator's (Consiliency/pmcp#382). There is no cache
-    then, to read or to write; no other directory is used instead."""
-    from pmcp.home_identity import HomeInsideCheckoutError
-
-    if cache_path is not None:
-        return cache_path
-    try:
-        return default_registry_cache_path()
-    except (HomeInsideCheckoutError, RuntimeError):
-        # RuntimeError: pathlib, for a `~` in $XDG_CACHE_HOME it cannot expand.
-        return None
-
-
-def load_registry_cache(cache_path: Path | None = None) -> RegistryCache | None:
-    """Load a deterministic registry cache, returning None on failure."""
-    path = _cache_path(cache_path)
-    if path is None:
-        return None
-    try:
-        payload = load_json(path.read_text(), source="registry cache")
-    except Exception:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    cache = _parse_cache_payload(payload, str(payload.get("source_endpoint", "")))
-    cache.schema_version = str(payload.get("schema_version", "registry-cache.v1"))
-    cache.fetched_at = str(payload.get("fetched_at", cache.fetched_at))
-    cache.diagnostics = _string_list(payload.get("diagnostics")) + cache.diagnostics
-    last_synced = payload.get("last_synced_at")
-    cache.last_synced_at = last_synced if isinstance(last_synced, str) else None
-    return cache
-
-
-def save_registry_cache(cache: RegistryCache, cache_path: Path | None = None) -> None:
-    """Save registry cache JSON atomically with owner-only (0600) permissions.
-
-    The payload is written to a temp file beside the cache then atomically
-    ``os.replace``d into place, so a crash mid-write cannot corrupt the cache. A
-    symlinked cache file is written through to its target, not replaced
-    (``pmcp.atomic_write``). Nothing is written while the cache has no location
-    (:func:`_cache_path`).
-    """
-    path = _cache_path(cache_path)
-    if path is None:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(asdict(cache), indent=2, sort_keys=True) + "\n"
-    # confine_to=None: $XDG_CACHE_HOME or ~/.cache, or a path the library
-    # caller passed explicitly -- never derived from a checkout.
-    atomic_write(
-        path,
-        payload.encode("utf-8"),
-        confine_to=None,
-        mode=0o600,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )

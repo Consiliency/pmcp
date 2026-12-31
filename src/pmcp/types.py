@@ -2044,8 +2044,7 @@ class SearchRegistryOutput(BaseModel):
 
     query: str
     results: list[SearchRegistryResult]
-    # The words of `query` chosen for the search. They are sent unless the
-    # registry cache file answered.
+    # The words of `query` chosen for the search and sent to the registry.
     searched_words: list[str] = Field(default_factory=list)
     # True if a limit cut the results or not all of `query` was searched for;
     # `note` says which, and also when the registry could not be read.
