@@ -7,9 +7,10 @@ only if both say something about the same server,** or if you use first-party Sk
 - your own `~/.pmcp/manifest.yaml`, `~/.mcp.json` or `-c` file has an entry or a variable for one of
   the servers in it.
 
-Everyone else can upgrade without any of the steps below. If you work with project files, the
-upgrade is recommended. The [CHANGELOG](CHANGELOG.md) has every change. If you run an older version,
-start with the table in [the guide for 7.0](#which-guides-you-need-for-70).
+Everyone else can upgrade without any of the steps below, unless you use a `registry-cache.json`
+([see the end of the steps](#what-to-do-for-71)). If you work with project files, the upgrade is
+recommended. The [CHANGELOG](CHANGELOG.md) has every change. If you run an older version, start with
+the table in [the guide for 7.0](#which-guides-you-need-for-70).
 
 ## What to do for 7.1
 
@@ -20,6 +21,8 @@ start with the table in [the guide for 7.0](#which-guides-you-need-for-70).
    uvx pmcp@7.1.0 secrets check
    uvx pmcp@7.1.0 trust approve --dry-run .pmcp/manifest.yaml
    ```
+
+   If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before each command.
 
    The first lists, under `unavailable_servers`, each server that 7.1.0 does not start, and what to
    do. It names one missing value per server at a time, so run it again after step 2. The second,
@@ -73,8 +76,8 @@ stay. Three things are as before again:
 
 - The variables and arguments of your own `~/.pmcp/manifest.yaml` reach a server that a project
   configures, and a project's overlay counts for a server in your own config files.
-- A project's entry that repeats the command line of your own overlay needs a
-  [key of the project](#a-project-that-configures-a-server-gives-it-the-key).
+- For a server of the catalog, a project's entry that repeats the command line of your own overlay
+  needs a [key of the project](#a-project-that-configures-a-server-gives-it-the-key).
 - 7.0.0 has its own Skills pin,
   `9ed8b325394b7de92ec5ae265c470e3e31d1fcdb736d8a947ff8cb6e2e3d496e`.
 

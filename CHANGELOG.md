@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 This concerns you if you approved a project's `.mcp.json` or `.pmcp/manifest.yaml` and your own
-`~/.pmcp/manifest.yaml`, `~/.mcp.json` or `-c` file says something about the same server, or if you
-use first-party Skills. If you work with project files, the upgrade is recommended.
-[MIGRATING.md](MIGRATING.md) shows how to find these servers, what to do, and the way back to 7.0.0.
+`~/.pmcp/manifest.yaml`, `~/.mcp.json` or `-c` file says something about the same server, if you
+use a `registry-cache.json`, or if you use first-party Skills. If you work with project files, the
+upgrade is recommended. [MIGRATING.md](MIGRATING.md) shows how to find these servers, what to do, and
+the way back to 7.0.0.
 
 - **First-party Skills need the 7.1.0 manifest pin.** The packaged `gateway-health` skill explains the new reason `own_command_line`, so the pin changes, as with every release. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. With the old pin, `skills/list` is empty.
 
