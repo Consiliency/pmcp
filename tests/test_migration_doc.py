@@ -1,14 +1,14 @@
 """The upgrade guides stay true to the CHANGELOG and to the code (see Consiliency/pmcp#351).
 
-There are four guides. ``MIGRATING.md`` holds two: the current one ("Upgrading
-from 5.x to 6.0") and below it "Upgrading from 4.x to 5.0", which pmcp 5.0.0
-links and names. ``docs/migrating-3.x-to-4.0.md`` and
+There are five guides. ``MIGRATING.md`` holds three: the current one ("Upgrading
+from 6.x to 7.0") and below it "Upgrading from 5.x to 6.0" and "Upgrading from 4.x
+to 5.0", which pmcp 6.0.0 and 5.0.0 link and name. ``docs/migrating-3.x-to-4.0.md`` and
 ``docs/migrating-2.x-to-3.0.md`` are the archived ones.
 Each guide's title names the major it upgrades to (M) and so the CHANGELOG
 block it follows (the ``### Upgrade notes`` of ``[M.0.0]``) and the release it
 rolls back to (the newest dated release below M). The checks that hold for any
 guide -- sections, commands, quoted output, versions, rollback rows, snippets
--- run on all four. The 2.7.3-specific ones (pinned facts, the gate table, the log
+-- run on all five. The 2.7.3-specific ones (pinned facts, the gate table, the log
 grep, the approval and backup runs, the task-unit rollback) run on the 2.x -> 3.0
 archive. Links and anchors are checked across all of them and the CHANGELOG,
 README and SECURITY.md.
@@ -145,16 +145,18 @@ def _guide_4() -> str:
     return ARCHIVE_4.read_text(encoding="utf-8")
 
 
-def _migrating() -> tuple[str, str]:
-    """The two guides in MIGRATING.md: to the current major, and to 5.0."""
+def _migrating() -> list[str]:
+    """The guides in MIGRATING.md: to the current major, to 6.0 and to 5.0."""
     text = MIGRATING.read_text(encoding="utf-8")
-    parts = re.split(r"^(?=# )", _masked(text), flags=re.MULTILINE)
-    assert [part.splitlines()[0] for part in parts if part] == [
+    starts = [m.start() for m in re.finditer(r"^# ", _masked(text), re.MULTILINE)]
+    assert starts[0] == 0
+    guides = [text[a:b] for a, b in zip(starts, [*starts[1:], len(text)])]
+    assert [guide.splitlines()[0] for guide in guides] == [
+        "# Upgrading from 6.x to 7.0",
         "# Upgrading from 5.x to 6.0",
         "# Upgrading from 4.x to 5.0",
     ]
-    cut = len(parts[1])
-    return text[:cut], text[cut:]
+    return guides
 
 
 def _masked(text: str) -> str:
@@ -173,9 +175,14 @@ def _current_guide() -> str:
     return _migrating()[0]
 
 
-def _guide_5() -> str:
-    """The second part of MIGRATING.md: the 4.x -> 5.0 guide."""
+def _guide_6() -> str:
+    """The second part of MIGRATING.md: the 5.x -> 6.0 guide."""
     return _migrating()[1]
+
+
+def _guide_5() -> str:
+    """The third part of MIGRATING.md: the 4.x -> 5.0 guide."""
+    return _migrating()[2]
 
 
 def _upgrade_note_titles(version: str = "3.0.0") -> list[str]:
@@ -771,8 +778,9 @@ def _check_versions(text: str) -> list[str]:
             problems.append(
                 f"pin pmcp=={pinned} is not the previous release {previous}"
             )
-    # Installing by the 5.0 guide now gives the current major: its table names that.
-    newest = {f"{_target_major(_current_guide())}.0.0"} if target == "5" else set()
+    # Installing by an older guide of MIGRATING.md now gives the current major: its
+    # table names that.
+    newest = {f"{_target_major(_current_guide())}.0.0"} if target in "56" else set()
     for run in re.findall(r"pmcp@(\d+\.\d+\.\d+)", text):
         if run not in {previous, f"{target}.0.0", *newest}:
             problems.append(f"uvx pmcp@{run} is neither {previous} nor {target}.0.0")
@@ -1354,12 +1362,23 @@ _REVERSE_STEPS_6: dict[str, tuple[str, ...]] = {
     ),
 }
 
+#: The same, for the 6.x -> 7.0 guide's rollback to 6.0.0. That a project's key and
+#: an approval can stay was run on 6.0.0 from PyPI with stand-in servers.
+_REVERSE_STEPS_7: dict[str, tuple[str, ...]] = {
+    "First-party Skills need the 7.0.0 manifest pin": (
+        "6.0.0 has its own pin, "
+        "`1b1d6bf2441e00d647b1c19a45769cbe0249b3772b520fd8f64c97f56804c136`",
+        "Export that value",
+    ),
+}
+
 #: Pinned rollback steps by the major a guide upgrades to.
 _REVERSE_STEPS_BY_TARGET: dict[str, dict[str, tuple[str, ...]]] = {
     "3": _REVERSE_STEPS,
     "4": _REVERSE_STEPS_4,
     "5": _REVERSE_STEPS_5,
     "6": _REVERSE_STEPS_6,
+    "7": _REVERSE_STEPS_7,
 }
 
 
@@ -1519,8 +1538,8 @@ def test_the_guide_shows_commands_anywhere() -> None:
 
 @pytest.mark.parametrize(
     "guide",
-    [_guide, _guide_4, _guide_5, _current_guide],
-    ids=["archive-3", "archive-4", "guide-5", "current"],
+    [_guide, _guide_4, _guide_5, _guide_6, _current_guide],
+    ids=["archive-3", "archive-4", "guide-5", "guide-6", "current"],
 )
 def test_the_previous_release_is_tagged_when_tags_exist(
     guide: Callable[[], str],
@@ -1607,7 +1626,7 @@ def test_a_link_that_leads_nowhere_is_found() -> None:
     ]
 
 
-# -- the two guides in MIGRATING.md and the archived 3.x -> 4.0 guide ------------
+# -- the guides in MIGRATING.md and the archived 3.x -> 4.0 guide ------------
 
 
 def test_the_current_guide_targets_the_installed_major() -> None:
@@ -1615,30 +1634,40 @@ def test_the_current_guide_targets_the_installed_major() -> None:
 
     previous, target = _versions(_current_guide())
     assert pmcp.__version__ == previous or pmcp.__version__.split(".")[0] == target
-    others = [_target_major(g()) for g in (_guide_5, _guide_4, _guide)]
-    assert [target, *others] == ["6", "5", "4", "3"]
+    others = [_target_major(g()) for g in (_guide_6, _guide_5, _guide_4, _guide)]
+    assert [target, *others] == ["7", "6", "5", "4", "3"]
 
 
-def test_the_older_guide_keeps_its_anchors() -> None:
-    """pmcp 5.0.0 and its documents link headings of MIGRATING.md. They must stay,
-    and lead to the same guide."""
-    current, older = _anchors(_current_guide()), _anchors(_guide_5())
-    assert current & older == set()
-    assert _anchors(MIGRATING.read_text(encoding="utf-8")) == current | older
+def test_the_guides_share_no_anchor() -> None:
+    """Two equal headings would get another anchor than each has alone."""
+    guides = [_anchors(guide) for guide in _migrating()]
+    assert sum(map(len, guides)) == len(set().union(*guides))
+    assert _anchors(MIGRATING.read_text(encoding="utf-8")) == set().union(*guides)
+
+
+@pytest.mark.parametrize(
+    ("tag", "guides"),
+    [("v5.0.0", [_guide_5]), ("v6.0.0", [_guide_5, _guide_6])],
+    ids=["v5.0.0", "v6.0.0"],
+)
+def test_the_older_guides_keep_their_anchors(
+    tag: str, guides: list[Callable[[], str]]
+) -> None:
+    """Released versions and their documents link headings of MIGRATING.md. They must
+    stay, and lead to the same guide."""
     released = subprocess.run(
-        ["git", "show", "v5.0.0:MIGRATING.md"], cwd=ROOT, capture_output=True, text=True
+        ["git", "show", f"{tag}:MIGRATING.md"], cwd=ROOT, capture_output=True, text=True
     )
     if released.returncode != 0:
-        pytest.skip("v5.0.0 is not in this checkout")
-    assert _anchors(released.stdout) - older == set()
+        pytest.skip(f"{tag} is not in this checkout")
+    now = set().union(*(_anchors(guide()) for guide in guides))
+    assert _anchors(released.stdout) - now == set()
 
 
-def test_the_current_guide_lists_the_variables_of_the_catalog() -> None:
+def test_the_6_0_guide_lists_the_variables_of_the_catalog() -> None:
     from pmcp.manifest.loader import load_manifest
 
-    section = _section(
-        _current_guide(), "Catalog servers get more of your stored values"
-    )
+    section = _section(_guide_6(), "Catalog servers get more of your stored values")
     listed = {
         server: {
             name: required == " (required)"
@@ -1653,7 +1682,7 @@ def test_the_current_guide_lists_the_variables_of_the_catalog() -> None:
     assert listed == further
     upgrade_note = CHANGELOG.read_text(encoding="utf-8")
     assert f"stored values.** {len(further)} catalog entries now list" in upgrade_note
-    checklist = _section(_current_guide(), "Install 6.0.0")
+    checklist = _section(_guide_6(), "Install 6.0.0")
     assert set(re.findall(r"pmcp secrets set (\w+)", checklist)) == {
         name
         for names in further.values()
@@ -1664,8 +1693,8 @@ def test_the_current_guide_lists_the_variables_of_the_catalog() -> None:
 
 @pytest.mark.parametrize(
     ("guide", "minimum"),
-    [(_guide_4, 8), (_guide_5, 30), (_current_guide, 4)],
-    ids=["archive-4", "guide-5", "current"],
+    [(_guide_4, 8), (_guide_5, 30), (_guide_6, 4), (_current_guide, 3)],
+    ids=["archive-4", "guide-5", "guide-6", "current"],
 )
 def test_the_changelog_has_newer_upgrade_notes_to_cover(
     guide: Callable[[], str], minimum: int
@@ -1675,7 +1704,9 @@ def test_the_changelog_has_newer_upgrade_notes_to_cover(
 
 
 @pytest.mark.parametrize(
-    "guide", [_guide_5, _current_guide], ids=["guide-5", "current"]
+    "guide",
+    [_guide_5, _guide_6, _current_guide],
+    ids=["guide-5", "guide-6", "current"],
 )
 def test_the_guide_follows_the_order_of_the_upgrade_notes(
     guide: Callable[[], str],
@@ -1687,10 +1718,14 @@ def test_the_guide_follows_the_order_of_the_upgrade_notes(
     assert [title for title, _link, _status in _rollback_rows(text)] == titles
 
 
-def test_both_install_tables_lead_to_the_current_major() -> None:
-    for guide, title in ((_guide_5, "Install"), (_current_guide, "Install 6.0.0")):
+def test_the_install_tables_lead_to_the_current_major() -> None:
+    for guide, title in (
+        (_guide_5, "Install"),
+        (_guide_6, "Install 6.0.0"),
+        (_current_guide, "Install 7.0.0"),
+    ):
         rows = [r for r in _section(guide(), title).splitlines() if "| nothing:" in r]
-        assert len(rows) == 1 and "write `uvx pmcp@6.0.0` there" in rows[0], title
+        assert len(rows) == 1 and "write `uvx pmcp@7.0.0` there" in rows[0], title
 
 
 def test_the_checklist_stores_renamed_keys_before_it_lists_the_servers() -> None:
@@ -1708,21 +1743,26 @@ def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
     from pmcp.skills import upstream
 
     changelog = CHANGELOG.read_text(encoding="utf-8")
-    before = _REVERSE_STEPS_6["First-party Skills need the 6.0.0 manifest pin"][0]
-    pin_5 = before.split("`")[1]
-    assert f"For 5.0.0 it prints `{pin_5}`" in _norm(_guide_5())
-    assert pin_5 in changelog
-    if pmcp.__version__ != "6.0.0":
-        pytest.skip("the printed pin is the one of 6.0.0")
+    for version, guide, steps in (
+        ("5.0.0", _guide_5, _REVERSE_STEPS_6),
+        ("6.0.0", _guide_6, _REVERSE_STEPS_7),
+    ):
+        # The rollback row of the next guide names it too.
+        row = next(v for k, v in steps.items() if k.startswith("First-party Skills"))
+        released = row[0].split("`")[1]
+        assert f"For {version} it prints `{released}`" in _norm(guide())
+        assert released in changelog
+    if pmcp.__version__ != "7.0.0":
+        pytest.skip("the printed pin is the one of 7.0.0")
     pin = upstream.packaged_manifest_sha256()
-    assert f"For 6.0.0 it prints `{pin}`" in _norm(_current_guide())
+    assert f"For 7.0.0 it prints `{pin}`" in _norm(_current_guide())
     assert pin in changelog
 
 
 @pytest.mark.parametrize(
     "guide",
-    [_guide_4, _guide_5, _current_guide],
-    ids=["archive-4", "guide-5", "current"],
+    [_guide_4, _guide_5, _guide_6, _current_guide],
+    ids=["archive-4", "guide-5", "guide-6", "current"],
 )
 @pytest.mark.parametrize(
     "check",
@@ -1737,8 +1777,8 @@ def test_the_newer_guides_pass(
 
 @pytest.mark.parametrize(
     ("guide", "minimum"),
-    [(_guide_4, 2), (_guide_5, 20), (_current_guide, 0)],
-    ids=["archive-4", "guide-5", "current"],
+    [(_guide_4, 2), (_guide_5, 20), (_guide_6, 0), (_current_guide, 0)],
+    ids=["archive-4", "guide-5", "guide-6", "current"],
 )
 def test_the_newer_guides_snippets_load(
     guide: Callable[[], str], minimum: int, work: Path
@@ -1748,8 +1788,8 @@ def test_the_newer_guides_snippets_load(
 
 @pytest.mark.parametrize(
     "guide",
-    [_guide_4, _guide_5, _current_guide],
-    ids=["archive-4", "guide-5", "current"],
+    [_guide_4, _guide_5, _guide_6, _current_guide],
+    ids=["archive-4", "guide-5", "guide-6", "current"],
 )
 def test_the_newer_guides_show_commands(guide: Callable[[], str]) -> None:
     bash, other = _code_blocks_with_commands(guide())
@@ -1847,7 +1887,7 @@ def _seeded_wrong_guides_5(text: str) -> dict[str, str]:
     return _mutated(text, mutations)
 
 
-def _seeded_wrong_current_guides(text: str) -> dict[str, str]:
+def _seeded_wrong_guides_6(text: str) -> dict[str, str]:
     mutations: dict[str, Callable[[str], str]] = {
         "rollback-pins-the-new-release": lambda t: t.replace(
             "'pmcp==5.0.0'", "'pmcp==6.0.0'", 1
@@ -1873,6 +1913,31 @@ def _seeded_wrong_current_guides(text: str) -> dict[str, str]:
     return _mutated(text, mutations)
 
 
+def _seeded_wrong_current_guides(text: str) -> dict[str, str]:
+    mutations: dict[str, Callable[[str], str]] = {
+        "rollback-pins-the-new-release": lambda t: t.replace(
+            "'pmcp==6.0.0'", "'pmcp==7.0.0'", 1
+        ),
+        "staying-on-6-allows-7": lambda t: t.replace("'pmcp<7'", "'pmcp<8'", 1),
+        "rollback-calls-the-pin-safe": lambda t: t.replace(
+            "| Reverse: 6.0.0 has its own pin", "| Safe on 6.0.0: it has its own pin"
+        ),
+        "rollback-row-missing": lambda t: re.sub(
+            r"\n\| \[A project that configures[^\n]*", "", t
+        ),
+        "invented-flag": lambda t: t.replace("--dry-run", "--show", 1),
+        "invented-scope": lambda t: t.replace("--scope project", "--scope repo", 1),
+        "invented-output": lambda t: t.replace(
+            "`Nothing was approved.`", "`Nothing has been changed.`"
+        ),
+        "section-out-of-the-changelog": lambda t: t.replace(
+            "### A project that configures a server gives it the key",
+            "### A project gives the key",
+        ),
+    }
+    return _mutated(text, mutations)
+
+
 def _mutated(text: str, mutations: dict[str, Callable[[str], str]]) -> dict[str, str]:
     out = {}
     for name, mutate in mutations.items():
@@ -1892,6 +1957,12 @@ def test_seeded_wrong_guides_4_fail(name: str, work: Path) -> None:
 def test_seeded_wrong_guides_5_fail(name: str, work: Path) -> None:
     wrong = _seeded_wrong_guides_5(_guide_5())[name]
     assert _newer_problems(wrong, work), f"the wrong guide {name} passed"
+
+
+@pytest.mark.parametrize("name", sorted(_seeded_wrong_guides_6(_guide_6())))
+def test_seeded_wrong_guides_6_fail(name: str, work: Path) -> None:
+    wrong = _seeded_wrong_guides_6(_guide_6())[name]
+    assert _newer_problems(wrong, work, 0), f"the wrong guide {name} passed"
 
 
 @pytest.mark.parametrize("name", sorted(_seeded_wrong_current_guides(_current_guide())))

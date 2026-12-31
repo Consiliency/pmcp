@@ -7,10 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.0] - 2026-12-31
+
 ### Upgrade notes
 
-- **A project that configures a server gives it the key.** If a project's `.mcp.json` or manifest overlay says more about a local server than its name (another command, argument, `cwd` or variable, or a version that is not exact), the server no longer gets your own key: the one in your user store, in `~/.env` or in your own manifest overlay. It gets one that is exported where the gateway starts, or one from the project's own `.env` or `.env.pmcp`. While only you have one, it does not start, also if it would work without. You are affected if such a file of a project is approved and you have the key set for yourself. Run once per project and key, in the project's directory: `pmcp secrets set NAME --scope project`. Not affected: your own `~/.mcp.json`, `-c` file and overlay, entries that only name the server, and hosted servers. [Steps](MIGRATING.md#a-project-that-configures-a-server-gives-it-the-key)
-- **`pmcp trust approve` approves only what it can show.** It refuses a file that pmcp cannot read, one with a server address in which there is no host, and one that has not the name pmcp reads: `.mcp.json`, `.pmcp/manifest.yaml` or `.mcp-gateway-policy.yaml` (or `.json`). It also refuses a manifest with `mcpServers` in it, which pmcp no longer uses as a project's manifest, and an `.mcp.json` that has `servers` and no `mcpServers`. One that has both is approved for its `mcpServers`, and a server whose address has a `${VAR}` is listed as one that does not start. You are affected if a script approves the target of a link: give it the path of the link, which is also the one that pmcp's message names now.
+This concerns you if you approved a project's `.mcp.json` or manifest overlay, or use first-party
+Skills. If you work with project files, the upgrade is recommended. [MIGRATING.md](MIGRATING.md) has
+the steps for each note, a checklist, and the way back to 6.0.0. If you come from 5.x or 4.x, the
+[older guides](MIGRATING.md#from-4x-or-5x-to-70) in it apply too.
+
+- **A project that configures a server gives it the key.** If a project's `.mcp.json` or manifest overlay says more about a local server than its name (another command, argument, `cwd` or variable, or a version that is not exact), the server no longer gets your own key: the one in your user store, in `~/.env` or in your own manifest overlay. It gets one that is exported where the gateway starts, or one from the project's own `.env` or `.env.pmcp`. While only you have one, it does not start, also if it would work without. You are affected if such a file of a project is approved and you have the key set for yourself. Run once per project and key, in the project's directory: `pmcp secrets set NAME --scope project`. 6.0.0 accepts it too, so you can do it before the upgrade. If your stored key is an `op://` reference, type the plain key there. Not affected: your own `~/.mcp.json`, `-c` file and overlay, entries that only name the server, and hosted servers. [Steps](MIGRATING.md#a-project-that-configures-a-server-gives-it-the-key)
+- **`pmcp trust approve` approves only what it can show.** It refuses a file that pmcp cannot read, one with a server address in which there is no host, one that has not the name pmcp reads (`.mcp.json`, `.pmcp/manifest.yaml` or `.mcp-gateway-policy.yaml` or `.json`), and an `.mcp.json` that has `servers` and no `mcpServers`. One that has both is approved for its `mcpServers`, and a server whose address has a `${VAR}` is listed as one that does not start. pmcp no longer uses a project's manifest with `mcpServers` in it: the command refuses it, or says that it sets up no server. You are affected if a script approves the target of a link: give it the path of the link, which is also the one that pmcp's message names now. What you approved before stays approved. [Steps](MIGRATING.md#pmcp-trust-approve-approves-only-what-it-can-show)
+- **First-party Skills need the 7.0.0 manifest pin.** The packaged `gateway-health` skill explains the new reason `project_configured`, so the pin changes, as with every release. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `9ed8b325394b7de92ec5ae265c470e3e31d1fcdb736d8a947ff8cb6e2e3d496e`. With the old pin, `skills/list` is empty. [Steps](MIGRATING.md#first-party-skills-need-the-700-manifest-pin)
 
 ### Added
 
@@ -19,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - For a server that a project configures, the project's own key counts before the one you stored, and every answer about it names the key and the command: `gateway.connect_server`, `gateway.provision`, a tool call, `gateway.health`, `gateway.auth_connect`, the log at start, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect`, which then asks for no key. The new `credential_reason` is `project_configured`. A name left blank in the project's `.env` does not hide its value in `.env.pmcp` for such a server, and `pmcp secrets check` says so too.
-- Such a server does not start either while a further variable that its catalog entry lists, such as `SENTRY_HOST`, is set only by you and its key is the project's. It used to start without the variable, with a warning. The advice no longer proposes to set the value in the project's entry.
+- Such a server does not start either while a further variable that its catalog entry lists, such as `SENTRY_HOST`, is set only by you and its key is the project's. With only the project's key, it used to start without the variable, with a warning. The advice no longer proposes to set the value in the project's entry.
 
 ## [6.0.0] - 2026-12-30
 
@@ -3910,7 +3918,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v6.0.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v7.0.0...HEAD
+[7.0.0]: https://github.com/Consiliency/pmcp/compare/v6.0.0...v7.0.0
 [6.0.0]: https://github.com/Consiliency/pmcp/compare/v5.0.0...v6.0.0
 [5.0.0]: https://github.com/Consiliency/pmcp/compare/v4.0.1...v5.0.0
 [4.0.1]: https://github.com/Consiliency/pmcp/compare/v4.0.0...v4.0.1
