@@ -48,20 +48,33 @@ pip install pmcp
 
 ```
 
+### Upgrading from 6.x
+
+From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
+configures gets its key from that project, no longer from you. For each one you
+use, run `pmcp secrets set NAME --scope project` once in the project's directory.
+If you approved no such file, nothing changes for you.
+[MIGRATING.md](MIGRATING.md) shows how to find the servers that need it, and how
+to roll back to 6.0.0. To stay on 6.x for now, pin `pmcp<7`.
+
 ### Upgrading from 5.x
+
+You can install the newest version in one step: do what this section and the
+one above say.
+
 
 In 6.0.0 a call whose tool failed has `ok: false`, and the MCP result around it
 `isError: true`, so programs that read gateway answers may have to change. 27
 catalog servers also get further variables that you have stored, and `slack`,
 `aws-kb-retrieval`, `plane` and `elasticsearch` do not start without their
 second one.
-[MIGRATING.md](MIGRATING.md) has a checklist, a section for each change and how
-to roll back to 5.0.0. To stay on 5.x for now, pin `pmcp<6`.
+The [5.x → 6.0 guide](MIGRATING.md#upgrading-from-5x-to-60) has a checklist, a
+section for each change and how to roll back to 5.0.0. To stay on 5.x for now, pin `pmcp<6`.
 
 ### Upgrading from 4.x
 
 You can install the newest version in one step: do what this section and the
-one above say.
+two above say.
 
 5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
 catalog, `github`, `playwright` and `postgres` among them, stay off until you
@@ -74,7 +87,7 @@ to roll back to 4.0.1. To stay on 4.x for now, pin `pmcp<5`.
 
 ### Upgrading from 3.x
 
-First read the archived guide below, then the two sections above: you can
+First read the archived guide below, then the three sections above: you can
 install the newest version in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP

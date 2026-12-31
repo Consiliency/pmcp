@@ -4,11 +4,12 @@
 
 | Version | Supported |
 |---------|-----------|
-| 6.0.x   | ✅ Active  |
-| 5.0.x   | ❌ No longer supported; upgrade to 6.0.x |
-| 4.0.x   | ❌ No longer supported; upgrade to 6.0.x |
-| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 6.0.x |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 6.0.x |
+| 7.0.x   | ✅ Active  |
+| 6.0.x   | ❌ No longer supported; upgrade to 7.0.x |
+| 5.0.x   | ❌ No longer supported; upgrade to 7.0.x |
+| 4.0.x   | ❌ No longer supported; upgrade to 7.0.x |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 7.0.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 7.0.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -23,8 +24,15 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 5.x to 6.0, follow [MIGRATING.md](MIGRATING.md): it covers each
-breaking change, how to verify the fix, and how to roll back to 5.0.0.
+To upgrade from 6.x to 7.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+breaking change, how to verify the fix, and how to roll back to 6.0.0. From
+7.0.0 on, a local server that a project configures gets its key from that
+project or from the environment, not from the user's own store. The upgrade is
+recommended if you use project files.
+
+To upgrade from 5.x to 6.0, follow the
+[5.x → 6.0 guide](MIGRATING.md#upgrading-from-5x-to-60) in the same file: it
+covers each breaking change and how to roll back to 5.0.0.
 
 To upgrade from 4.x to 5.0, follow the
 [4.x → 5.0 guide](MIGRATING.md#upgrading-from-4x-to-50) in the same file: it

@@ -2,7 +2,7 @@
 
 > **Archived guide.** This is the 3.x → 4.0 upgrade guide, with short notes where
 > 5.0.0 changed something. To upgrade from 4.x, read
-> [MIGRATING.md](../MIGRATING.md): it has the guides for 5.0 and 6.0.
+> [MIGRATING.md](../MIGRATING.md): it has the guides for 5.0, 6.0 and 7.0.
 
 pmcp 4.0.0 is a major release because it refuses some things 3.1.0 accepted.
 Most of them affect only a gateway that serves HTTP in resource-server mode
@@ -29,7 +29,7 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 | 4.0.0 or 4.0.1 | Not this guide: go on with [MIGRATING.md](../MIGRATING.md) |
 
 You can also go from 3.1.0 to the newest version in one step. Then change the settings
-that this guide and the two guides in [MIGRATING.md](../MIGRATING.md) name before you
+that this guide and the guides in [MIGRATING.md](../MIGRATING.md) name before you
 install, and follow the checklists there.
 
 Read those sections **before** you install and restart: some settings that work

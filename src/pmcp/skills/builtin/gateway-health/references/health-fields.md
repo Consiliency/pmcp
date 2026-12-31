@@ -30,14 +30,16 @@
     that the user's policy keeps the server off; its `status` is `offline`. With
     an allowlist, most of the catalog can be so.
   - `missing_env_vars`: names (never values) of the keys and other variables
-    that the server needs and that pmcp did not find at its own start or the last
-    `gateway.refresh`. One that was stored since then stays listed until the next
-    refresh, also when the server runs; `next_step` can say that nothing is
-    missing now.
+    that the server needs and that pmcp did not find, or does not use for it, at
+    its own start or the last `gateway.refresh`. One that was stored since then
+    stays listed until the next refresh, also when the server runs; `next_step`
+    can say that nothing is missing now.
   - `auth_state`: `none`, `missing_auth`, `credential_unavailable`,
     `credential_rejected`, `insufficient_scope`, `policy_denied` or `unknown`.
   - `credential_reason`: why the server's credential, another of its variables or
-    its config entry cannot be used, when known.
+    its config entry cannot be used, when known. `project_configured` means that the
+    user has set the key for themselves, but a project configures the server. It
+    then gets only a key of that project, or one exported where pmcp starts.
   - `next_step`: the gateway's suggested fix, when it has one. A command that
     allows a server or stores a variable is for the user to run.
 - `last_refresh_ts`: when the gateway started, or last connected or disconnected

@@ -1,3 +1,235 @@
+# Upgrading from 6.x to 7.0
+
+pmcp 7.0.0 is a major release because some project files that work in 6.0.0 need one more command:
+a server that a project configures gets its key from that project, no longer from you. **If
+`pmcp trust list` shows no `.mcp.json` and no `.pmcp/manifest.yaml`,** and you use no first-party
+Skills, you can upgrade without any other step. If you work with project files, the upgrade is
+recommended.
+
+This file has three guides: this one, the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
+[4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
+CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four questions:
+**Am I affected?**, **What changed**, **What to do**, and **How to verify**. The
+[CHANGELOG](CHANGELOG.md) has the full detail.
+
+## Which guides you need for 7.0
+
+| You run now | Read and do, in this order |
+|---|---|
+| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70) |
+| a build from `main` after 6.0.0 | The same. You may have done some of the steps already |
+| 5.0.0 | The guides for 6.0 and 7.0, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 4.0.0 or 4.0.1 | All three guides, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
+| 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
+
+### From 4.x or 5.x to 7.0
+
+You can install 7.0.0 in one step. Do the steps of each guide that applies:
+
+1. Before the install: from 4.x, the steps that the [4.x to 5.0 guide](#before-you-install) lists.
+   Its commands that name 5.0.0 work as they stand, and later versions keep what they save. Then
+   the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60) and
+   [Before you upgrade to 7.0](#before-you-upgrade-to-70).
+2. Install and restart once, as [Install 7.0.0](#install-700) says, and store the
+   [second variable](#install-600) that four servers need since 6.0.0.
+3. After it: the last steps of the [guide for 5.0](#after-the-upgrade), if you come from 4.x, and
+   those [for 6.0](#after-the-upgrade-to-60). Take the Skills pin from
+   [this guide](#first-party-skills-need-the-700-manifest-pin).
+
+To go back later, use the rollback section for the version you had:
+[5.0.0](#rolling-back-to-500) or [4.0.1](#rolling-back-to-401). For 4.0.1, first do what the
+[table for 5.0.0](#undo-what-you-changed-for-60) says, because 4.0.1 behaves in the same way. What
+you did for 7.0 can stay. Only the Skills pin is another one for each version: the section gives it.
+
+## Upgrade checklist for 7.0
+
+### Before you upgrade to 7.0
+
+1. **See which servers are affected.** In the directory of each project whose file you approved,
+   run the new version once, without installing it:
+
+   ```bash
+   uvx pmcp@7.0.0 secrets check
+   uvx pmcp@7.0.0 trust approve --dry-run .mcp.json
+   ```
+
+   The first lists, under `unavailable_servers`, each server that 7.0.0 does not start, with the
+   command to run. The second approves nothing. It shows what the file sets up, and which keys each
+   server gets. For a manifest overlay, give `.pmcp/manifest.yaml`. Both look at the variables of
+   your shell: a key that only the gateway's service exports is not seen here, but still counts.
+
+2. **Give each such project its key,** in the project's directory. 6.0.0 accepts it too:
+
+   ```bash
+   pmcp secrets set GITHUB_PERSONAL_ACCESS_TOKEN --scope project
+   ```
+
+   [The section below](#a-project-that-configures-a-server-gives-it-the-key) has the other ways, and
+   what to do if your stored key is an `op://` reference.
+
+### Install 7.0.0
+
+3. **Install the new version,** in the way you installed pmcp:
+
+   | You installed with | Command |
+   |---|---|
+   | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
+   | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
+   | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.0.0` there, and for `pmcp` in the commands of this guide |
+
+   To stay on 6.x for now, use `uv tool install --force 'pmcp<7'`, `pip install 'pmcp<7'`,
+   `uv pip install 'pmcp<7'` or `uvx pmcp@6.0.0`, and pin `pmcp<7` in any requirements file or
+   lockfile that installs pmcp.
+
+4. **Restart the gateway,** with `systemctl --user restart pmcp`. If a client starts pmcp
+   itself, restart the client. Check that `pmcp --version` prints `pmcp 7.0.0` or later.
+
+### After the upgrade to 7.0
+
+5. **Check the servers,** in each project's directory:
+
+   ```bash
+   pmcp secrets check
+   pmcp doctor
+   ```
+
+6. **With first-party Skills,** review them and export the
+   [new pin](#first-party-skills-need-the-700-manifest-pin).
+
+If anything blocks you, [roll back to 6.0.0](#rolling-back-to-600).
+
+<a id="unreleased-after-600"></a>
+
+## Breaking changes in 7.0
+
+### A project that configures a server gives it the key
+
+**Am I affected?** You are if an approved `.mcp.json` or `.pmcp/manifest.yaml` of a project says
+more about a local server than its name, and the server's key is in your user store, in `~/.env` or
+in your own `~/.pmcp/manifest.yaml`. "More" is another command, argument, `cwd` or variable, or a
+version that is not exact. An entry that starts `github` with Docker is one example, and `firecrawl`
+with a `FIRECRAWL_API_URL` is another. This holds also if the server would work without its key.
+
+You are not affected:
+
+- by the entries of your own `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml`,
+- by a project's entry that only names the server, or has a `url`,
+- if you export the key where the gateway starts.
+
+**What changed.** Up to 6.0.0 such a server got the key you had set for yourself. Now it gets one
+that is exported, or one from the project's own `.env` or `.env.pmcp`, which count before yours. If
+only you have one, the server does not start. The same holds for a further variable, such as
+`SENTRY_HOST`, that only you have set beside a key of the project.
+
+**What to do.** Run one command per project and key, in the project's directory. It asks for the
+value and stores it in the project's `.env.pmcp`:
+
+```bash
+pmcp secrets set GITHUB_PERSONAL_ACCESS_TOKEN --scope project
+```
+
+Then run `gateway.refresh`, or restart pmcp. Keep `.env.pmcp` out of version control. Everyone who
+works on the project does this once for themselves. You can do it before the upgrade.
+
+- **If your stored key is an `op://` reference,** type the plain key here, or export it where the
+  gateway starts: pmcp resolves no reference from a project's file. Your stored reference stays in
+  use for everything else.
+- **If the project's `.env` has the same name with a value,** an old key or a sample text, remove it
+  there. It now counts before your stored key, and before `.env.pmcp`.
+- **If the settings need not be the project's,** you can remove them from its entry, or move the
+  entry to your own `~/.mcp.json`. Then your stored key is used as before, also an `op://` one.
+  Approve the project's file again after you change it: `pmcp trust approve "$PWD/.mcp.json"`.
+
+**How to verify.** `pmcp secrets check`, run in the project's directory, no longer lists the server
+under `unavailable_servers`. `pmcp doctor` says where its key comes from. In `gateway.health`, a
+server that still waits for its key has the `credential_reason` `project_configured`.
+
+### `pmcp trust approve` approves only what it can show
+
+**Am I affected?** You are if a script of yours approves project files, if you approve the target
+of a link, or if a project's `.pmcp/manifest.yaml` has `mcpServers` in it. What you approved before
+stays approved.
+
+**What changed.** The command prints what the file sets up before it approves it. It refuses:
+
+- a file that pmcp cannot read, or that has another name than pmcp reads: `.mcp.json`,
+  `.pmcp/manifest.yaml` or `.mcp-gateway-policy.yaml` (or `.json`),
+- an `.mcp.json` with `servers` and no `mcpServers`,
+- a server address in which there is no host.
+
+pmcp also no longer uses a project's `.pmcp/manifest.yaml` that has `mcpServers` in it, and logs a
+warning. The command refuses such a file, or says that it sets up no server.
+
+**What to do.** Give the command the path that pmcp reads, also if that is a link:
+
+```bash
+pmcp trust approve /path/to/repo/.mcp.json
+```
+
+Correct a file that it refuses: the message says what is wrong. In a `.pmcp/manifest.yaml`, move
+`mcpServers` to the project's `.mcp.json`. If a script reads the output, look at it again.
+
+**How to verify.** `pmcp trust approve --dry-run /path/to/repo/.mcp.json` lists the servers and ends
+with `Nothing was approved.` A refusal has the exit status 1.
+
+### First-party Skills need the 7.0.0 manifest pin
+
+**Am I affected?** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`. First-party Skills are off by
+default.
+
+**What changed.** The packaged `gateway-health` skill now explains the reason `project_configured`.
+So the SHA-256 of `pmcp/skills/builtin/manifest.json` is another one, as with every release. With
+the pin of 6.0.0, `skills/list` is empty.
+
+**What to do.** Review the files in `pmcp/skills/builtin` of the installed package. Then print
+the pin with the Python environment pmcp is installed in, and export it in the gateway's own
+environment:
+
+```bash
+"$(uv tool dir)/pmcp/bin/python" -m pmcp.skills.upstream    # a uv tool install
+python3 -m pmcp.skills.upstream                              # a pip install
+systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<printed value>
+systemctl --user restart pmcp
+```
+
+For 7.0.0 it prints `9ed8b325394b7de92ec5ae265c470e3e31d1fcdb736d8a947ff8cb6e2e3d496e`.
+
+**How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
+`gateway-health` skill. An empty list usually means that the pin does not match the installed
+version.
+
+## Rolling back to 6.0.0
+
+Install 6.0.0 by its exact version, in the way you installed pmcp, and restart the gateway:
+
+```bash
+uv tool install --force 'pmcp==6.0.0'
+# or, in the environment that has pmcp:
+pip install 'pmcp==6.0.0'
+uv pip install 'pmcp==6.0.0'
+# then
+systemctl --user restart pmcp
+pmcp --version
+```
+
+Where a client or service runs `uvx pmcp@7.0.0`, write `uvx pmcp@6.0.0` and restart it. With
+`uv tool`, that version then stays pinned. To upgrade again, run `uv tool install --force pmcp`.
+
+### Undo what you changed for 7.0
+
+What you configured, approved or stored works in 6.0.0 as it is, except the Skills pin. "Reverse:"
+means there is something to do before you restart on 6.0.0.
+
+<!-- rollback-table -->
+| Section | On 6.0.0 |
+|---|---|
+| [A project that configures a server gives it the key](#a-project-that-configures-a-server-gives-it-the-key) | Safe on 6.0.0: the project's keys can stay. A server that a project configures gets your own key again, and the project's only if you have none. |
+| [`pmcp trust approve` approves only what it can show](#pmcp-trust-approve-approves-only-what-it-can-show) | Safe on 6.0.0: your approvals stay. The command prints no list there and has no `--dry-run`, so take that option out of your scripts. |
+| [First-party Skills need the 7.0.0 manifest pin](#first-party-skills-need-the-700-manifest-pin) | Reverse: 6.0.0 has its own pin, `1b1d6bf2441e00d647b1c19a45769cbe0249b3772b520fd8f64c97f56804c136`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
+
+
 # Upgrading from 5.x to 6.0
 
 pmcp 6.0.0 is a major release because programs that read its answers may have to change, and
@@ -6,37 +238,29 @@ through a chat client, and use none of the servers in
 [this table](#catalog-servers-get-more-of-your-stored-values) and no first-party Skills, you can
 upgrade without any other step.
 
-This file has two guides: this one, and below it the complete
-[4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
-CHANGELOG's *Upgrade notes* for 6.0.0, in the same order. Each one answers four questions:
-**Am I affected?**, **What changed**, **What to do**, and **How to verify**. The
-[CHANGELOG](CHANGELOG.md) has the full detail.
+**The install commands in this guide now install 7.0.0 or later.** So read the
+[guide for 7.0](#upgrading-from-6x-to-70) too. It says how to
+[do both in one step](#from-4x-or-5x-to-70).
+
+This guide has a section for every item in the CHANGELOG's *Upgrade notes* for 6.0.0, in the same
+order. Each one answers four questions: **Am I affected?**, **What changed**, **What to do**, and
+**How to verify**. The [CHANGELOG](CHANGELOG.md) has the full detail.
 
 ## Which guide you need
 
 | You run now | Read and do, in this order |
 |---|---|
-| 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60) |
+| 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60), then the one [for 7.0](#upgrade-checklist-for-70) |
+| 6.0.0 | Not this guide: read [the one for 7.0](#upgrading-from-6x-to-70) |
 | a build from `main` after 5.0.0 | The same. You may have done some of the steps already |
-| 4.0.0 or 4.0.1 | Both guides, see [From 4.x to 6.0](#from-4x-to-60) |
+| 4.0.0 or 4.0.1 | All three guides, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
 
 ### From 4.x to 6.0
 
-You can install 6.0.0 in one step, but both guides apply:
-
-1. Do the steps that the [4.x to 5.0 guide](#before-you-install) lists before you install. Its
-   `uvx pmcp@5.0.0` commands work as they stand, and 6.0.0 keeps what they save.
-2. Do the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60).
-3. Install and restart once, as [Install 6.0.0](#install-600) says.
-4. Do the [last steps of the 4.x to 5.0 guide](#after-the-upgrade), but take the Skills pin from
-   [this guide](#first-party-skills-need-the-600-manifest-pin).
-
-To go back to 4.0.1 later, use the [rollback section of that guide](#rolling-back-to-401). It
-names 5.0.0, and holds for 6.0.0 too. First do what the
-[table for 5.0.0](#undo-what-you-changed-for-60) says, because 4.0.1 behaves in the same way. Only
-the Skills pin of 4.0.1 is another one: that section gives it.
+You can install the newest version in one step, but every guide in between applies.
+[From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) has the order, and the way back to 4.0.1.
 
 ## Upgrade checklist for 6.0
 
@@ -72,7 +296,7 @@ the Skills pin of 4.0.1 is another one: that section gives it.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.0.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
    `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
@@ -205,8 +429,9 @@ asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant`
   While it is missing, `pmcp auth connect slack` names it and ends with exit status 1.
 - If a project's `.mcp.json` or overlay sets a variable, argument, `cwd` or inexact version for one
   of these servers, pmcp does not give it your stored value, and does not start it without, unless
-  the server's main variable comes from the project's `.env` files. Export the value, or set it in
-  the project's entry.
+  the server's main variable comes from the project's `.env` files. Export the value. From 7.0.0 on,
+  [the server's key is the project's too](#a-project-that-configures-a-server-gives-it-the-key):
+  store both with `--scope project`.
 - If you exported a variable because the store did not work, you can now store it instead.
 - If an agent of yours sets addresses such as `GRAFANA_URL` or `MYSQL_HOST` with
   `gateway.auth_connect`, set them yourself: it refuses them once the server's token or password is
@@ -270,51 +495,6 @@ version.
 - A refused call, for example to a server that is off or has no key, no longer comes with
   "Technical failure detected" and the offer to send a report.
 
-## Unreleased (after 6.0.0)
-
-This is on `main` and in no release yet. It stops some set-ups that work in 6.0.0, so it belongs
-in a new major version.
-
-### A project that configures a server gives it the key
-
-**Am I affected?** You are if an approved `.mcp.json` or `.pmcp/manifest.yaml` of a project says
-more about a local server than its name, and the server's key is in your user store, in `~/.env` or
-in your own `~/.pmcp/manifest.yaml`.
-"More" is another command, argument, `cwd` or variable, or a version that is not exact. An entry
-that starts `github` with Docker is one example, and `firecrawl` with a `FIRECRAWL_API_URL` is
-another. You are also if the server would work without its key. You are not if you use the entries
-of your own `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml`, if the project's entry only names
-the server or has a `url`, or if you export the key where the gateway starts.
-
-**What changed.** Up to 6.0.0 such a server got the key you had set for yourself. Now it gets one
-that is exported, or one from the project's own `.env` or `.env.pmcp`, which count before yours. If
-only you have one, the server does not start. The same holds for a further variable, such as
-`SENTRY_HOST`, that only you have set beside a key of the project.
-
-`pmcp trust approve` now shows what a file sets up, and approves no file that it cannot show: one
-that pmcp cannot read, a `.pmcp/manifest.yaml` with `mcpServers` in it, which pmcp no longer uses, an
-`.mcp.json` with `servers` and no `mcpServers`, and one with another name than pmcp reads. If a script
-of yours approves the target of a link, give it the link.
-
-**What to do.** Run one command per project and key, in the project's directory. It asks for the
-value and stores it in the project's `.env.pmcp`:
-
-```bash
-pmcp secrets set GITHUB_PERSONAL_ACCESS_TOKEN --scope project
-```
-
-Keep that file out of version control. Then run `gateway.refresh`, or restart pmcp. Everyone who
-works on the project does this once for themselves. If your stored key is an `op://` reference,
-type the plain key here, or export it where the gateway starts: pmcp resolves no reference from a
-project's file. If the project's `.env` has the same name with a value, an old key or a sample text,
-remove it there: it now counts before your stored key. If the project does not need settings of its
-own, you can instead remove them from the entry: then your stored key is used as before. You can do
-both before the upgrade.
-
-**How to verify.** `pmcp secrets check`, run in the project's directory, lists each server that does
-not start for this reason under `unavailable_servers`, with the command. `pmcp doctor` does too.
-`pmcp trust approve --dry-run .mcp.json` shows which servers of the file get a key of yours.
-
 ## Rolling back to 5.0.0
 
 First go through the [table below](#undo-what-you-changed-for-60). Then install 5.0.0 by its
@@ -330,7 +510,7 @@ systemctl --user restart pmcp
 pmcp --version
 ```
 
-Where a client or service runs `uvx pmcp@6.0.0`, write `uvx pmcp@5.0.0` and restart it. With
+Where a client or service runs `uvx pmcp` with a later version, write `uvx pmcp@5.0.0` and restart it. With
 `uv tool`, that version then stays pinned. To upgrade again, run `uv tool install --force pmcp`.
 
 Everything else that you configured, approved or stored works in 5.0.0 as it is.
@@ -358,9 +538,9 @@ allow each one, and a gateway over HTTP without a login serves only the computer
 it runs on. Some keys have a new name, and some settings that were ignored now
 stop the start.
 
-**The install commands in this guide now install 6.0.0 or later.** So read the
-[guide for 6.0](#upgrading-from-5x-to-60) too. It says how to
-[do both in one step](#from-4x-to-60).
+**The install commands in this guide now install 7.0.0 or later.** So read the
+guides [for 6.0](#upgrading-from-5x-to-60) and [for 7.0](#upgrading-from-6x-to-70)
+too. The last one says how to [do all in one step](#from-4x-or-5x-to-70).
 
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for
 5.0.0, in the same order. Each one answers four questions: **Am I affected?**,
@@ -380,6 +560,7 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 | 4.0.0 or 4.0.1 | [Find what concerns you](#find-what-concerns-you), then the [Upgrade checklist](#upgrade-checklist) |
 | a build from `main` after 4.0.1 | The same. You may have done some of the steps already |
 | 5.0.0 | Not this guide: read [the one for 6.0](#upgrading-from-5x-to-60) |
+| 6.0.0 | Not this guide: read [the one for 7.0](#upgrading-from-6x-to-70) |
 
 Read those sections **before** you install and restart: some settings that work
 now stop the gateway from starting, or deny every tool, after the upgrade.
@@ -553,7 +734,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.0.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not
@@ -2049,8 +2230,8 @@ send a message to every follower of your account.
   own settings are gone unless the project sets them. So read the file before you approve it.
 - **The names in a project's entry do not count.** Whatever `env_var`, `secret_key` and
   `env_var_generic` such an entry has, pmcp looks the key up and passes it on as for the entry it
-  replaces: your own key stays. (Up to 6.0.0; later releases
-  [use the project's own key](#a-project-that-configures-a-server-gives-it-the-key).) (If your own overlay's entry has another `env_var`, the project's
+  replaces: your own key stays. (Up to 6.0.0; from 7.0.0 on,
+  [the server uses the project's own key](#a-project-that-configures-a-server-gives-it-the-key).) (If your own overlay's entry has another `env_var`, the project's
   entry gets pmcp's names, not yours.) If the entry has other names, pmcp logs a warning. An entry for
   another program that reads its key from another variable, `SQUARE_ACCESS_TOKEN` for example,
   no longer gets it there: give the entry a name of its own. For a hosted entry (one with a `url`)
@@ -2067,7 +2248,7 @@ send a message to every follower of your account.
   in your policy.
 - **An approved project `.mcp.json`** with a `square` or `line` entry takes the place of the entry
   in your own config, as for every server. A key in it is then used instead of yours. Without one,
-  your `server_env` key or your stored key is used; after 6.0.0, only if the entry just names the
+  your `server_env` key or your stored key is used; from 7.0.0 on, only if the entry just names the
   server. pmcp logs a warning if the entry it replaces
   has a key.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
