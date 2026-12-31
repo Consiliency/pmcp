@@ -197,7 +197,7 @@ Shared gateway state:
 - All clients connected to one PMCP HTTP gateway share downstream server connections, pending requests, provisioned tools, and live lifecycle state.
 - `gateway.refresh(force=true)`, `gateway.disconnect_server(force=true)`, and `gateway.restart_server(force=true)` can cancel or interrupt downstream work started by another client using the same gateway.
 - `gateway.health` and live `pmcp status --verbose` show startup policy observations for downstream servers without exposing secret values.
-- `--rate-limit` / `PMCP_RATE_LIMIT` applies per observed source IP on `/mcp`. Localhost clients share one bucket; so do reverse-proxied clients, unless a proxy on the same host sets `X-Forwarded-For`. Refused logins have a limit of their own, of the same size per address and minute; past it the answer is `429` instead of `401` or `403`. A request with a valid token is not refused because of them, whoever shares its address.
+- `--rate-limit` / `PMCP_RATE_LIMIT` applies per observed source IP on `/mcp`. Localhost clients share one bucket; so do reverse-proxied clients, unless a proxy on the same host sets `X-Forwarded-For`.
 
 Quick verification:
 
@@ -3457,7 +3457,7 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). Over HTTP, pmcp does not start with an empty `--auth-token` or a variable that has only white space in it. An empty `PMCP_AUTH_TOKEN` means no login, and pmcp logs a warning. |
 | `--auth-token-file` | — | — | Read the token from a file (whitespace stripped; over HTTP, pmcp does not start with an empty file); cannot be combined with `--auth-token`. |
 | `--max-concurrent-spawns` | `PMCP_MAX_SPAWNS` | `8` | Child MCP server processes spawned at once. |
-| `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`, and as many refused logins, counted apart. |
+| `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`. |
 | `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP control timeout, in seconds: bounds reading a request body and then the wait for the request to start being served. It does not cut a request that has started; that is bounded by the cap under [Downstream call tunables](#downstream-call-tunables), which is 600 seconds by default. |
 
 The auth and OAuth flags are listed under [Security](#security). Precedence is

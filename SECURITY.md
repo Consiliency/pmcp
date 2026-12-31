@@ -135,12 +135,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   validating issuer exactly (v14 C4).
 - Timing oracle attacks on token comparison (`hmac.compare_digest`)
 - Request floods via per-source-IP sliding-window rate limiting on `/mcp`,
-  when `--rate-limit` / `PMCP_RATE_LIMIT` is set (default 0, unlimited). Refused
-  logins are counted apart, with the same limit, and answered with `429` past
-  it. The token is checked first, so refusals from an address never block a
-  valid token from it. It follows that this limit does not replace a long
-  random token: a right guess is accepted at any time. In resource-server mode
-  a request without a token is not counted: its `401` says where to sign in
+  when `--rate-limit` / `PMCP_RATE_LIMIT` is set (default 0, unlimited). The
+  limit counts requests that passed the login, so use a long random token.
 - Oversized payloads causing OOM (a body over 10 MiB gets `413`, by its
   `Content-Length` or counted as it is read)
 - Hanging downstream tools consuming connections indefinitely. Every `/mcp`

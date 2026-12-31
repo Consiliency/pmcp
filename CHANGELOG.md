@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- With `--rate-limit` or `PMCP_RATE_LIMIT`, refused logins on `/mcp` have a limit of their own: the same number per address and minute, after which the answer is `429` instead of `401` or `403`. A request with a valid token is not refused because of them, also if it comes from the same address or proxy. With OAuth, a request without a token still gets its `401`, which says where to sign in, and an expired token or one that lacks a scope is counted apart from wrong tokens. Without a rate limit nothing changes. [Details](README.md#shared-service-mode-manual)
-
 ### Removed
 
 - pmcp no longer reads `~/.cache/pmcp/registry-cache.json` (or the one under `$XDG_CACHE_HOME`). No version wrote that file by itself, but one that was there was used instead of the MCP Registry, public or private, and never expired. `gateway.search_registry`, `gateway.catalog_search` and `gateway.request_capability` now always ask the registry. pmcp leaves the file alone; you can delete it. If you put it there so that no search words are sent, deny `gateway.search_registry` in your [policy](MIGRATING.md#gatewaysearch_registry-sends-its-search-words-to-the-registry). The functions `load_registry_cache` and `save_registry_cache` of `pmcp.manifest` are gone too.

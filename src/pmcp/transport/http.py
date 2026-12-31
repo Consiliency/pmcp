@@ -23,7 +23,6 @@ import ipaddress
 import json
 import logging
 import re
-import time
 import uuid
 from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
@@ -93,15 +92,6 @@ _metrics: dict[str, int] = {
 # ---------------------------------------------------------------------------
 _rl_store: dict[str, collections.deque] = {}
 _rl_lock: asyncio.Lock | None = None
-
-#: Refused logins: (address, whether the token was genuine) -> [start of its
-#: minute, refusals in it]. The oldest minute comes first. Apart from
-#: `_rl_store`, so that a refused request never uses up a client's allowance.
-_refused_store: dict[tuple[str, bool], list[float]] = {}
-#: The most entries kept, and characters of an address: behind a trusting proxy
-#: the address is a request header.
-_REFUSED_MAX_ENTRIES = 10_000
-_REFUSED_MAX_ADDRESS = 64
 
 _MAX_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MB
 
@@ -232,6 +222,8 @@ async def _check_rate_limit(client_ip: str, max_rpm: int) -> bool:
     if _rl_lock is None:
         _rl_lock = asyncio.Lock()
 
+    import time
+
     now = time.monotonic()
     window = 60.0
     async with _rl_lock:
@@ -248,32 +240,6 @@ async def _check_rate_limit(client_ip: str, max_rpm: int) -> bool:
             return False
         q.append(now)
         return True
-
-
-def _refused_too_often(client_ip: str, genuine: bool, max_rpm: int) -> bool:
-    """Count a refused login; True once its address had ``max_rpm`` this minute.
-
-    Asked only after the token was checked and refused, so it never stops a
-    valid one. ``genuine`` is for a token that the issuer did sign but that has
-    expired or lacks a scope: its client needs the 401 or 403 to renew it, so
-    wrong tokens from the same address do not count against it.
-    """
-    now = time.monotonic()
-    while _refused_store:
-        oldest = next(iter(_refused_store))
-        if now - _refused_store[oldest][0] <= 60.0:
-            break
-        del _refused_store[oldest]
-    key = (client_ip[:_REFUSED_MAX_ADDRESS], genuine)
-    if key not in _refused_store:
-        if len(_refused_store) >= _REFUSED_MAX_ENTRIES:
-            del _refused_store[next(iter(_refused_store))]
-        _refused_store[key] = [now, 0]
-    minute = _refused_store[key]
-    if minute[1] >= max_rpm:
-        return True
-    minute[1] += 1
-    return False
 
 
 def reset_rate_limit_state() -> None:
@@ -297,7 +263,6 @@ def reset_rate_limit_state() -> None:
     """
     global _rl_lock
     _rl_store.clear()
-    _refused_store.clear()
     _rl_lock = None
 
 
@@ -645,9 +610,7 @@ def create_http_app(
             Without it (and without another auth mode), /mcp serves only
             requests whose ``Host`` is a loopback name or address, or the host
             of one of ``allowed_origins``.
-        rate_limit_rpm: If > 0, limit each client IP to this many requests per minute on /mcp,
-            and separately to as many refused logins. A valid login is never
-            refused because of others from its address.
+        rate_limit_rpm: If > 0, limit each client IP to this many requests per minute on /mcp.
         remote_header_names: The variables (names only) the gateway's remote
             servers use in headers now, for the ``secret_refs`` report;
             ``None`` when it cannot say.
@@ -928,19 +891,6 @@ def create_http_app(
         _inc(f"requests_{status_code}")
         return _auth_response(status_code, body, headers=headers)
 
-    def _login_limited(
-        request: Request, request_id: str, *, genuine: bool = False
-    ) -> Response | None:
-        """The 429 in place of this refusal, if its address had too many."""
-        if rate_limit_rpm <= 0:
-            return None
-        client_ip = request.client.host if request.client else "unknown"
-        if not _refused_too_often(client_ip, genuine, rate_limit_rpm):
-            return None
-        _inc("requests_429")
-        logger.debug("handle_mcp [%s]: 429 too many refused logins", request_id)
-        return Response("Too Many Requests", status_code=429)
-
     async def handle_health(request: Request) -> Response:
         """Unauthenticated health check — safe for load-balancers and container probes."""
         # The secret_refs capability is evaluated per request
@@ -1082,8 +1032,6 @@ def create_http_app(
                 incoming.encode("utf-8", "surrogateescape"),
                 f"Bearer {auth_token}".encode(),
             ):
-                if limited := _login_limited(request, request_id):
-                    return limited
                 logger.debug("handle_mcp [%s]: 401 unauthorized", request_id)
                 return _reject(
                     401,
@@ -1093,8 +1041,6 @@ def create_http_app(
         elif effective_auth_mode == "resource-server":
             token = _bearer_token(request)
             if token is None:
-                # Not counted: a client that has not signed in yet learns from
-                # this 401 where to do so.
                 logger.debug("handle_mcp [%s]: 401 missing bearer", request_id)
                 return _reject(
                     401,
@@ -1139,10 +1085,6 @@ def create_http_app(
                     headers=_auth_headers(for_request=True, error=exc.error),
                 )
             except ResourceServerAuthError as exc:
-                if limited := _login_limited(
-                    request, request_id, genuine=exc.token_was_genuine
-                ):
-                    return limited
                 if exc.error == "insufficient_scope":
                     logger.debug("handle_mcp [%s]: 403 insufficient scope", request_id)
                     return _reject(

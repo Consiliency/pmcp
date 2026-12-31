@@ -74,8 +74,6 @@ class PyJwtText(str):
     not get through either)."""
 
     _minted: object
-    #: The text says that a signed token has expired.
-    expired: bool = False
 
     def __new__(cls, text: str, *, _mint: object = None) -> "PyJwtText":
         if _mint is not _PYJWT_MINT:
@@ -652,9 +650,7 @@ def pyjwt_text(exc: BaseException) -> PyJwtText:
         raise TypeError(
             "pyjwt_text() takes a pyjwt error that chains no rejected value"
         )
-    text = PyJwtText(str(exc), _mint=_PYJWT_MINT)
-    text.expired = isinstance(exc, jwt.ExpiredSignatureError)
-    return text
+    return PyJwtText(str(exc), _mint=_PYJWT_MINT)
 
 
 def render_auth_message(message: AuthText | PyJwtText, **fields: str) -> str:
@@ -1197,11 +1193,6 @@ class ResourceServerAuthError(Exception):
         self, error: str, description: AuthText | PyJwtText, **fields: str
     ) -> None:
         self.error = error
-        # The issuer did sign the token, but it has expired or lacks a scope:
-        # both are found only after the signature was verified.
-        self.token_was_genuine = error == "insufficient_scope" or (
-            isinstance(description, PyJwtText) and description.expired
-        )
         self.description = sanitize_auth_diagnostic(
             render_auth_message(description, **fields)
         )
