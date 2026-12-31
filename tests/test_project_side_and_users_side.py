@@ -16,11 +16,20 @@ from typing import Any
 import pytest
 
 from pmcp.cli import _sanitize_cli_payload
-from pmcp.cli_commands.doctor import collect_credential_sources
-from pmcp.config.loader import load_configs
+from pmcp.cli_commands.doctor import (
+    collect_credential_diagnostics,
+    collect_credential_sources,
+    probe_eligible_target,
+)
+from pmcp.config.loader import (
+    load_configs,
+    manifest_server_to_config,
+    with_current_credential,
+)
 from pmcp.manifest.installer import MissingApiKeyError, check_api_key
 from pmcp.manifest.loader import load_manifest
 from pmcp.project_file_listing import list_project_file
+from pmcp.tools.handlers import _defines
 from tests.test_further_vars import (  # noqa: F401 - `box` is a fixture
     _check,
     _overlay,
@@ -108,6 +117,31 @@ def test_doctor_names_the_key_that_the_users_side_names(
     assert [GITHUB in line for line in lines] == [True], lines
 
 
+def test_doctor_does_not_warn_about_a_key_that_the_users_program_does_not_get(
+    box: Box, approve_project_file: Any
+) -> None:
+    _overlay(box, approve_project_file, REPLACED)
+    box.config({"github": OWN})
+    box.store(**{GITHUB: "users"})
+    box.monkeypatch.setenv(OTHER, "exported")
+    found = [t for *_, t in collect_credential_diagnostics(box.project)]
+    assert not [t for t in found if "github" in t], found
+
+
+def test_doctor_starts_the_users_program_with_its_own_key(
+    box: Box, approve_project_file: Any
+) -> None:
+    _overlay(box, approve_project_file, REPLACED)
+    box.config({"github": OWN})
+    box.store(**{GITHUB: "users"})
+    (config,) = load_configs(project_root=box.project)
+    report = asyncio.run(
+        probe_eligible_target(config, project_root=box.project, timeout=20.0)
+    )
+    assert report.reason != "credential_unavailable"
+    assert {env[GITHUB] for _argv, env in box.spawns()} == {"users"}
+
+
 def test_the_approval_names_the_key_that_the_users_side_names(
     box: Box, approve_project_file: Any
 ) -> None:
@@ -182,11 +216,14 @@ SETS = {"github": {"LEVEL": "users-value"}}
 def _more(box: Box, approve: Any, how: str) -> None:
     if how == "entry":
         _project_entry(box, approve, "github", {"args": ["--more"]})
+    elif how == "replaced":
+        entry = {**MINE, "env_var": GITHUB, "requires_api_key": True}
+        _overlay(box, approve, {"servers": {"github": entry}})
     else:
         _overlay(box, approve, {"server_env": {"github": {"MODE": "x"}}})
 
 
-@pytest.mark.parametrize("how", ["entry", "overlay"])
+@pytest.mark.parametrize("how", ["entry", "overlay", "replaced"])
 def test_a_projects_server_gets_no_other_variable_of_the_users_overlay(
     box: Box, approve_project_file: Any, how: str
 ) -> None:
@@ -216,7 +253,7 @@ def test_a_projects_server_gets_no_other_variable_of_the_users_overlay(
     assert lines and "stored, not used" in lines[0]
 
 
-@pytest.mark.parametrize("how", ["entry", "overlay"])
+@pytest.mark.parametrize("how", ["entry", "overlay", "replaced"])
 @pytest.mark.parametrize("where", ["project", "exported"])
 def test_it_gets_the_value_of_the_project_or_an_exported_one(
     box: Box, approve_project_file: Any, how: str, where: str
@@ -237,10 +274,66 @@ def test_it_gets_the_value_of_the_project_or_an_exported_one(
     assert [env["LEVEL"] for _argv, env in box.spawns()] == ["new", "new"]
 
 
-def test_the_install_does_not_start_without_it(
+def test_a_replaced_entry_whose_key_has_two_names(
     box: Box, approve_project_file: Any
 ) -> None:
+    key = "SQUARE_ACCESS_TOKEN"
+    entry = {**MINE, "env_var": key, "requires_api_key": True}
+    _overlay(box, approve_project_file, {"servers": {"square": entry}})
+    box.overlay(server_env={"square": {"LEVEL": "users-value"}})
+    _project_key(box, key)
+    server = {"server_name": "square"}
+    (refused,) = box.run(("connect_server", server))
+    assert not refused.ok and "LEVEL" in str(refused) and box.spawns() == []
+    box.monkeypatch.setenv("LEVEL", "new")
+    assert box.call("square").ok
+    assert box.child()["LEVEL"] == "new"
+
+
+def test_a_replaced_entry_does_not_wait_for_a_key_that_it_does_not_name(
+    box: Box, approve_project_file: Any
+) -> None:
+    _overlay(box, approve_project_file, REPLACED)
+    box.overlay(server_env={"github": {GITHUB: "users"}})
+    _project_key(box, OTHER)
+    assert box.call("github").ok
+    assert GITHUB not in box.child()
+
+
+@pytest.mark.parametrize("exported", [False, True])
+def test_a_variable_that_is_not_passed_on_is_no_change_of_the_definition(
+    box: Box, approve_project_file: Any, exported: bool
+) -> None:
+    """The entry is recognised as the one that was registered."""
     _more(box, approve_project_file, "overlay")
+    box.overlay(server_env=SETS)
+    if exported:
+        box.monkeypatch.setenv("LEVEL", "new")
+    _project_key(box, GITHUB)
+    server = load_manifest(project_root=box.project).servers["github"]
+    assert _defines(server, manifest_server_to_config(server, box.project))
+
+
+def test_a_projects_address_goes_when_the_users_key_comes(box: Box) -> None:
+    """Both were the project's; the key that is stored since then is the user's."""
+    file = box.project / ".env.pmcp"
+    file.write_text("SENTRY_AUTH_TOKEN=projects\nSENTRY_HOST=project.example\n")
+    server = load_manifest(project_root=box.project).servers["sentry"]
+    config = manifest_server_to_config(server, box.project)
+    env = config.config.env  # type: ignore[union-attr]
+    assert env and env["SENTRY_HOST"] == "project.example"
+    box.store(SENTRY_AUTH_TOKEN="users")
+    current, _found = with_current_credential(config, box.project)
+    env = current.config.env  # type: ignore[union-attr]
+    assert env and env["SENTRY_AUTH_TOKEN"] == "users"
+    assert "SENTRY_HOST" not in env
+
+
+@pytest.mark.parametrize("how", ["overlay", "replaced"])
+def test_the_install_does_not_start_without_it(
+    box: Box, approve_project_file: Any, how: str
+) -> None:
+    _more(box, approve_project_file, how)
     box.overlay(server_env=SETS)
     _project_key(box, GITHUB)
     server = load_manifest(project_root=box.project).servers["github"]
@@ -317,6 +410,23 @@ def test_a_project_entry_with_the_line_of_the_users_overlay_only_names_it(
     assert (child[OTHER], child["LEVEL"]) == ("users", "users-value")
 
 
+def test_a_relative_program_is_the_projects_own(
+    box: Box, approve_project_file: Any
+) -> None:
+    """Whatever the same text is in the user's overlay."""
+    program = box.project / "bin" / "srv"
+    program.parent.mkdir()
+    program.write_text((box.project.parent / "bin" / "npx").read_text())
+    program.chmod(0o755)
+    line = {"command": "./bin/srv", "args": []}
+    box.overlay(servers={"github": {**MINE, **line, "env_var": GITHUB}})
+    _project_entry(box, approve_project_file, "github", line)
+    box.store(**{GITHUB: "users"})
+    (refused,) = box.run(("connect_server", {"server_name": "github"}))
+    assert not refused.ok and f"{GITHUB} is stored, not used" in refused.next_step
+    assert box.spawns() == []
+
+
 # --- what the answers say ---------------------------------------------------------
 
 
@@ -346,4 +456,29 @@ def test_the_approval_says_that_an_exact_version_gets_the_key(
     file.write_text(json.dumps({"mcpServers": {"sentry": entry}}))
     text = "\n".join(list_project_file(file.read_bytes(), file))
     assert "gets your stored SENTRY_AUTH_TOKEN" in text
-    assert ("this version gets it: 1.2.3" in text) is said, text
+    assert ("(version 1.2.3)" in text) is said, text
+
+
+def test_the_approval_does_not_take_the_projects_value_for_the_users(
+    box: Box, approve_project_file: Any
+) -> None:
+    box.overlay(server_env=SETS)
+    entry = {"args": [], "env": {"LEVEL": "projects"}}
+    _project_entry(box, approve_project_file, "github", entry)
+    file = box.project / ".mcp.json"
+    text = "\n".join(list_project_file(file.read_bytes(), file))
+    assert "LEVEL" in text and "from your own overlay" not in text
+
+
+def test_the_approval_names_every_variable_that_is_not_passed_on(
+    box: Box, approve_project_file: Any
+) -> None:
+    """And says where to set one, for a server that has no key too."""
+    _more(box, approve_project_file, "overlay")
+    box.overlay(server_env=SETS)
+    box.store(**{GITHUB: "users"})
+    file = box.project / ".pmcp" / "manifest.yaml"
+    text = "\n".join(list_project_file(file.read_bytes(), file))
+    (line,) = [t for t in text.splitlines() if "does not get your stored" in t]
+    assert GITHUB in line and "LEVEL" in line, text
+    assert "Export it where pmcp starts." in text

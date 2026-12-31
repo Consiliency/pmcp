@@ -625,7 +625,7 @@ def collect_credential_diagnostics(
         servers = {}
 
     configured = {c.name: c for c in load_configs(project_root=project_root)}
-    servers = {n: listed_for(s, configured.get(n)) or s for n, s in servers.items()}
+    servers = {n: listed_for(s, configured.get(n)) for n, s in servers.items()}
     user_names = operator_managed_secret_keys()
     leaking: dict[str, list[str]] = {}
     stored_only: set[str] = set()
@@ -1037,7 +1037,7 @@ def collect_credential_sources(
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
         config = configured.get(name)
-        server = listed_for(server, config) or server
+        server = listed_for(server, config)
         decides = config.project_decides if config else project_decides(server)
         if name in held or own_overlay_key(server, decides=decides) is not None:
             continue

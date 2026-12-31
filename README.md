@@ -2686,17 +2686,18 @@ server", and name the command. The command writes to `.env.pmcp`. A value for th
 
 What else your own `~/.pmcp/manifest.yaml` sets for such a server, in `server_env` or `extra_env`,
 does not reach it either. It may be a secret, a limit or an address, so the server does not start
-without it: the answer names the variable, and you export it or store it for the project in the same
-way. A value that the project's file sets itself counts, as before.
+without it, and the answer to a start names the variable. Export it where pmcp starts. If the
+server's key is the project's, you can store it for the project instead, in the same way as the key.
+A value that the project's file sets itself counts, as before.
 
 - An entry that only names the server still gets your stored key: one with no `command` and no
   arguments, or with the command line of the catalog or of your own overlay, as `pmcp init` writes
-  it, and with no variable set but a placeholder
-  such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do the entries in your own `~/.mcp.json`, your `-c`
-  file and your own manifest overlay.
+  it, and with no variable set but a placeholder such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do
+  the entries in your own `~/.mcp.json`, your `-c` file and your own manifest overlay.
 - If your own `~/.mcp.json` or `-c` file starts a program or names an address of your own, a
   project's overlay with an entry of the same name does not change which key that gets, or under
-  which name: this is what pmcp's catalog or your own overlay says.
+  which name: this is what pmcp's catalog or your own overlay says. If the project's overlay also
+  sets a variable for it, it gets no stored key, like any server that a project configures.
 - An `op://` reference does not work in a project's file. Store the plain key for the project, or
   export the key where pmcp starts.
 - A hosted server (one with a `url`) is sent what its `headers` name, wherever the entry is.

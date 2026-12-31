@@ -117,8 +117,12 @@ async def _provision(tools: GatewayTools) -> Any:
     """The last answer of ``gateway.provision_status``."""
     started = await tools.provision({"server_name": "quiet"})
     assert started.ok and started.job_id, started.message
+    return await _finished(tools, started.job_id)
+
+
+async def _finished(tools: GatewayTools, job_id: str) -> Any:
     while True:  # `_run` has a time limit
-        status = await tools.provision_status({"job_id": started.job_id})
+        status = await tools.provision_status({"job_id": job_id})
         if status.status in ("complete", "failed", "timeout", "not_found"):
             return status
         await asyncio.sleep(0.02)
@@ -361,7 +365,7 @@ def test_replies_to_a_server_that_does_not_read_are_limited(
     assert npx.alive() == []
 
 
-@pytest.mark.parametrize("then", ["time.sleep(1)\nserve()", "sys.exit(1)"])
+@pytest.mark.parametrize("then", ["serve()", "sys.exit(1)"])
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 def test_a_very_long_line_is_not_shown(
     tmp_path: Path,
@@ -375,9 +379,21 @@ def test_a_very_long_line_is_not_shown(
     npx.runs(
         f'print("before", file=sys.{stream})\n'
         f'print("SECRETzz-registered SECRETzz-other " * 9000, file=sys.{stream})\n'
-        f'print("after", file=sys.{stream}, flush=True)\n{then}'
+        f'print("after", file=sys.{stream}, flush=True)\n'
+        'while not os.path.exists(os.path.join(HERE, "seen")):\n'
+        f"    time.sleep(0.01)\n{then}"
     )
-    done = _run(tmp_path, _provision)
+
+    async def scenario(tools: GatewayTools) -> Any:
+        """It answers only once all it wrote was read: pmcp stops reading then."""
+        started = await tools.provision({"server_name": "quiet"})
+        job = installer.get_job_manager().get_job(started.job_id)
+        assert job is not None
+        await eventually(lambda: f"[{stream}] after" in job.output_lines, timeout=30)
+        (npx.directory / "seen").touch()
+        return await _finished(tools, started.job_id)
+
+    done = _run(tmp_path, scenario)
     assert done.status == ("failed" if "exit" in then else "complete")
     assert done.output_tail == [
         f"[{stream}] before",

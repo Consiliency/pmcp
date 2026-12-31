@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 
 from pydantic import SecretStr, ValidationError
 
@@ -1591,9 +1591,10 @@ def _said_by_project(
     return {**said, **own_env} if source == "project" else said
 
 
-def listed_for(
-    server: "ManifestServerConfig | None", config: ResolvedServerConfig | None
-) -> "ManifestServerConfig | None":
+_Listed = TypeVar("_Listed", bound="ManifestServerConfig | None")
+
+
+def listed_for(server: _Listed, config: ResolvedServerConfig | None) -> _Listed:
     """The manifest's entry ``server`` as it counts for the configured entry of its
     name, if there is one: THE answer to which key that gets, for every gate."""
     from pmcp.manifest.loader import users_own
@@ -2238,7 +2239,8 @@ def load_configs(
                 normalized = normalized.model_copy()
                 normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
-            decides = project_decides(listed, config, source)
+            # As it runs: a relative program is one of the file's own directory.
+            decides = project_decides(listed, normalized, source)
             overlay_vars = users_overlay_vars(listed)
             key_lookup, keyless = credentials, False
             if decides and listed is not None:

@@ -23,6 +23,7 @@ from pmcp.config.loader import (
     manifest_server_to_config,
     package_pins,
     parse_config_bytes,
+    project_decides,
     was_looked_up,
 )
 from pmcp.credential_state import (
@@ -39,6 +40,7 @@ from pmcp.manifest.loader import (
     _find_project_manifest,
     credential_storage_key,
     load_manifest,
+    users_overlay_vars,
 )
 from pmcp.parsing import load_json, load_yaml
 from pmcp.policy.policy import PROJECT_POLICY_PATHS
@@ -150,7 +152,11 @@ def _keys(
         if kind and was_looked_up(entry, name):
             name = (name in fills and credential_storage_key(server)) or name
             gets.setdefault(_SOURCES.get(kind, ""), []).append(name)
-        elif server and server.extra_env_sources.get(name) in OPERATOR_OVERLAYS:
+        elif (
+            server
+            and server.extra_env_sources.get(name) in OPERATOR_OVERLAYS
+            and not entry.project_decides
+        ):
             gets.setdefault(" from your own overlay", []).append(name)
     kept = [*entry.unused_vars, *(entry.overlay_vars if entry.project_decides else ())]
     lines, reason = [], entry.credential_unavailable
@@ -166,7 +172,7 @@ def _keys(
     for place, names in gets.items():
         lines.append(f"gets {'' if place else 'your stored '}{listed(names)}{place}")
         if pins and not place:
-            lines[-1] += f", and this version gets it: {pins}"
+            lines[-1] += f" (version {pins})"
     return lines + ([_NOT_GIVEN + listed(kept)] if kept else [])
 
 
@@ -200,6 +206,8 @@ def _started(server: ServerConfig, root: Path) -> ResolvedServerConfig:
     except CredentialUnavailableError as exc:
         run = LocalMcpServerConfig(command=server.command, args=server.args)
         entry = ResolvedServerConfig(name=server.name, source="manifest", config=run)
+        entry.project_decides = project_decides(server)
+        entry.overlay_vars = users_overlay_vars(server)
         entry.credential_unavailable = exc.reason
         return entry
 
@@ -330,8 +338,9 @@ def list_project_file(content: bytes, path: Path) -> list[str]:
         return ["This file sets up no server."]
     if any(_NOT_GIVEN in line for line in lines):
         lines += [
-            "A server for which a project's file says more than its name does not get",
-            "your key. To give this project one, run in its directory:",
+            "A server for which a project's file says more than its name does not get what",
+            "you stored. Export it where pmcp starts. Its own key, and if that is this",
+            "project's also the rest, can be stored in the project's directory instead:",
             "  pmcp secrets set NAME --scope project",
         ]
     return [

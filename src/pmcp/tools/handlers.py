@@ -5103,8 +5103,7 @@ class GatewayTools:
             self._auth_env_options(server_name, env_var, entry), entry or server
         ):
             return False
-        decides = self._project_decides(server, entry)
-        if server is None or not (decides or has_further_vars(server_name)):
+        if server is None or not has_further_vars(server_name):
             return True
         try:
             config = entry or manifest_server_to_config(server, self._project_root)

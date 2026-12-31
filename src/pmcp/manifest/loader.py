@@ -1863,11 +1863,12 @@ def _replaced_with_key(
     old: ServerConfig | None, new: ServerConfig, origin: str, overlay: str
 ) -> ServerConfig:
     """An overlay's entry ``new`` in the place of ``old``: one of a project with
-    the key that the operator's own overlay gave ``old``.
+    what the operator's own overlay set for ``old``.
 
-    An overlay replaces a whole entry. The key says to the project's why it gets
-    none (:func:`users_overlay_vars`), and ``under`` keeps ``old`` for a program of
-    the operator's own. A later overlay of the operator says itself which key it uses.
+    An overlay replaces a whole entry. These variables say to the project's what it
+    does not get (:func:`users_overlay_vars`), and ``under`` keeps ``old`` for a
+    program of the operator's own. Only a key that the new entry does not name is
+    left out. A later overlay of the operator says itself what it uses.
     """
     env = _overlay_env(new, new.extra_env, origin, overlay)
     entry = _with_origin(replace(new, extra_env=env), origin)
@@ -1878,15 +1879,20 @@ def _replaced_with_key(
     own = operator_key(old, resolves=True) if old is not None else None
     if old is None or origin in OPERATOR_OVERLAYS:
         return entry
+    others = {*child_credential_names(old)} - {*child_credential_names(entry)}
+    if own is not None:
+        others |= {own[0].generic, own[0].specific}
+    held = (users_overlay_vars(old) & {*old.extra_env}) - others
+    entry = replace(
+        entry,
+        extra_env={**{n: old.extra_env[n] for n in held}, **entry.extra_env},
+        extra_env_sources={
+            **{n: old.extra_env_sources[n] for n in held},
+            **entry.extra_env_sources,
+        },
+    )
     if own is None:
-        held = users_overlay_vars(old) & {*child_credential_names(entry)}
-        kept = {n: old.extra_env[n] for n in held & {*old.extra_env}}
-        given = {n: old.extra_env_sources[n] for n in kept}
-        return replace(
-            entry,
-            extra_env={**kept, **entry.extra_env},
-            extra_env_sources={**given, **entry.extra_env_sources},
-        )
+        return entry
     marking, keys = own
     generic = generic_env_var(entry)
     if generic == marking.generic:
