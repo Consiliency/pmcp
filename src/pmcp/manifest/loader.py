@@ -373,6 +373,9 @@ class ServerConfig:
     # "discovered") asks a key for; ``env_var`` is the first. Each value is the
     # one stored for ``package`` (:func:`found_server_keys`).
     package_env_vars: list[str] = field(default_factory=list)
+    # The user's side's entry that this one of a project's overlay replaced. Set by
+    # the manifest build, never by the file (:func:`users_own`).
+    under: ServerConfig | None = None
 
 
 def found_server_keys(server: Any) -> dict[str, str] | None:
@@ -540,19 +543,39 @@ def usable_key_env(
     return found
 
 
+def users_own(server: Any) -> Any:
+    """What *server* is for a program or an address of the user's own: a project's
+    overlay does not choose its key, so the entry on the user's side counts, or one
+    without a key. The variables that the project sets for it still count too."""
+    if server is None or server.entry_origin != "project_overlay":
+        return server
+    base = server.under or ServerConfig(
+        server.name, server.description, server.keywords, {}, "", []
+    )
+    # The rest is what `_replaced_with_key` took along from ``under``.
+    sources = {
+        name: source
+        for name, source in server.extra_env_sources.items()
+        if source != "operator_overlay"
+    }
+    return replace(
+        base,
+        extra_env={**base.extra_env, **{n: server.extra_env[n] for n in sources}},
+        extra_env_sources={**base.extra_env_sources, **sources},
+    )
+
+
 def users_overlay_vars(server: Any) -> frozenset[str]:
-    """The key of *server* and its further variables that the operator's own
-    overlay sets: if a project decides about the server, they count as stored. The
-    names are also those of pmcp's own entry; the key has the one it is stored by."""
+    """The variables that the operator's own overlay sets for *server*: if a project
+    decides about the server, they count as stored, and it does not get them. The key
+    has the name it is stored by, too."""
     if server is None:
         return frozenset()
-    entries = (server, shipped_servers().get(server.name, server))
-    names = {n for s in entries for n in (*child_credential_names(s), *s.further_vars)}
     found = {
         name
-        for name in names & {*server.extra_env}
+        for name, value in server.extra_env.items()
         if server.extra_env_sources.get(name) in OPERATOR_OVERLAYS
-        and is_usable_config_value(server.extra_env[name])
+        and is_usable_config_value(value)
     }
     key = found & {*child_credential_names(server)}
     return frozenset(found | {*credential_lookup_keys(server)[: len(key)]})
@@ -1842,13 +1865,14 @@ def _replaced_with_key(
     """An overlay's entry ``new`` in the place of ``old``: one of a project with
     the key that the operator's own overlay gave ``old``.
 
-    An overlay replaces a whole entry. The key is for an entry of the operator's
-    own config that runs another program, and says to the project's why it gets
-    none (:func:`users_overlay_vars`). A later overlay of the operator says itself
-    which key it uses.
+    An overlay replaces a whole entry. The key says to the project's why it gets
+    none (:func:`users_overlay_vars`), and ``under`` keeps ``old`` for a program of
+    the operator's own. A later overlay of the operator says itself which key it uses.
     """
     env = _overlay_env(new, new.extra_env, origin, overlay)
     entry = _with_origin(replace(new, extra_env=env), origin)
+    if origin == "project_overlay":
+        entry = replace(entry, under=old)
     # A reference comes along, whoever may resolve it: the operator's own config
     # entry may.
     own = operator_key(old, resolves=True) if old is not None else None

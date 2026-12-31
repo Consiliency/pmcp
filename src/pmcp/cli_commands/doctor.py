@@ -42,7 +42,7 @@ async def probe_eligible_target(
 ) -> ProbeReport:
     """Resolve only the approved target, then probe a disposable effective copy."""
     from pmcp.client.probe import ProbeReport, probe_modern_server, probe_server
-    from pmcp.config.loader import missing_vars
+    from pmcp.config.loader import listed_for, missing_vars
     from pmcp.manifest.loader import (
         is_usable_credential_value,
         load_manifest,
@@ -105,7 +105,8 @@ async def probe_eligible_target(
         # The loader merges manifest credentials into the runtime env slot,
         # but an absent value is not a typed lookup failure. Gate the effective
         # child env too, including the shared optional-credential predicate.
-        server = load_manifest(project_root=project_root).get_server(config.name)
+        servers = load_manifest(project_root=project_root).servers
+        server = listed_for(servers.get(config.name), config)
         if (
             server is not None
             and requires_credential(server, child_env=effective.env)
@@ -568,7 +569,9 @@ def collect_credential_diagnostics(
     * how many tenant stores are too large to check for such a duplicate.
     """
     from pmcp.config.loader import (
+        listed_for,
         load_config_sources,
+        load_configs,
         main_key_lookup,
         may_hide_op_path,
     )
@@ -621,6 +624,8 @@ def collect_credential_diagnostics(
         )
         servers = {}
 
+    configured = {c.name: c for c in load_configs(project_root=project_root)}
+    servers = {n: listed_for(s, configured.get(n)) or s for n, s in servers.items()}
     user_names = operator_managed_secret_keys()
     leaking: dict[str, list[str]] = {}
     stored_only: set[str] = set()
@@ -740,7 +745,7 @@ def collect_credential_diagnostics(
                 "duplicate-credential checks below cannot see them.",
             )
         )
-    decided = _decided_by_a_project(servers, project_root)
+    decided = _decided_by_a_project(servers, configured)
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
         if not keys or own_overlay_key(server, decides=name in decided) is not None:
@@ -944,13 +949,13 @@ _SOURCE_LABELS = {
 
 
 def _decided_by_a_project(
-    servers: Mapping[str, ServerConfig], project_root: Path | None
+    servers: Mapping[str, ServerConfig],
+    configured: Mapping[str, ResolvedServerConfig],
 ) -> dict[str, ResolvedServerConfig | ServerConfig | None]:
     """The servers that do not get a key the user stored (``project_decides``), with
     what says so: ``None`` for an entry whose key is not looked up."""
-    from pmcp.config.loader import load_configs, project_decides
+    from pmcp.config.loader import project_decides
 
-    configured = {c.name: c for c in load_configs(project_root=project_root)}
     found: dict[str, ResolvedServerConfig | ServerConfig | None] = {
         name: server
         for name, server in servers.items()
@@ -975,6 +980,7 @@ def collect_credential_sources(
     from pmcp.cli_commands.migrate_op import reference_is_id_based
     from pmcp.config.loader import (
         has_further_vars,
+        listed_for,
         load_configs,
         main_key_lookup,
         manifest_server_to_config,
@@ -1031,6 +1037,7 @@ def collect_credential_sources(
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
         config = configured.get(name)
+        server = listed_for(server, config) or server
         decides = config.project_decides if config else project_decides(server)
         if name in held or own_overlay_key(server, decides=decides) is not None:
             continue

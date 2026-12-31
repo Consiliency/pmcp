@@ -735,7 +735,7 @@ def test_the_approval_shows_what_an_overlay_sets_up(box: Box) -> None:
         ],
         "sentry": [
             "npx -y @sentry/mcp-server@1.2.3",
-            "gets your stored SENTRY_AUTH_TOKEN",
+            "gets your stored SENTRY_AUTH_TOKEN, and this version gets it: 1.2.3",
         ],
     }
 

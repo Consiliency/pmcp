@@ -174,6 +174,7 @@ def _extract_required_keys(
     """
     from pmcp.config.loader import (
         is_unresolved_reference,
+        listed_for,
         may_need_stored_key,
     )
 
@@ -224,7 +225,7 @@ def _extract_required_keys(
         if not isinstance(cfg.config, LocalMcpServerConfig):
             continue
 
-        manifest_server = manifest_by_name.get(cfg.name)
+        manifest_server = listed_for(manifest_by_name.get(cfg.name), cfg)
         env_map = cfg.config.env or {}
         server_keys: set[str] = set()
         credential_names = (

@@ -20,6 +20,7 @@ import httpx2
 from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
+    package_pins,
     parse_config_bytes,
     was_looked_up,
 )
@@ -160,8 +161,11 @@ def _keys(
     def listed(names: Iterable[str]) -> str:
         return ", ".join(map(_shown, dict.fromkeys(names)))
 
+    pins = ", ".join(map(_shown, package_pins(run.command, run.args)))
     for place, names in gets.items():
         lines.append(f"gets {'' if place else 'your stored '}{listed(names)}{place}")
+        if pins and not place:
+            lines[-1] += f", and this version gets it: {pins}"
     return lines + ([_NOT_GIVEN + listed(kept)] if kept else [])
 
 
@@ -260,6 +264,8 @@ def _sections(content: bytes) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {".mcp.json": [], "manifest.yaml": []}
     if isinstance(config, dict):
         found[".mcp.json"] = [k for k in ("mcpServers", "autoStart") if config.get(k)]
+    elif isinstance(overlay, dict) and overlay.get("mcpServers"):
+        found[".mcp.json"] = ["mcpServers"]
     # The loader of overlays uses nothing of a file with `mcpServers`.
     if isinstance(overlay, dict) and not overlay.get("mcpServers"):
         servers = overlay.get("servers")

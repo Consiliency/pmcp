@@ -108,6 +108,7 @@ from pmcp.config.loader import (
     set_startup_policy,
     has_further_vars,
     lacking_var,
+    listed_for,
     main_key_lookup,
     project_decides,
     missing_vars,
@@ -354,6 +355,7 @@ from pmcp.manifest.loader import (
     found_server_keys,
     generic_env_var,
     is_usable_config_value,
+    without_users_vars,
     is_usable_credential_value,
     markings,
     operator_key,
@@ -601,6 +603,8 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     run = config.config
     if isinstance(run, RemoteMcpServerConfig):
         return entry.url == run.url and (entry.headers or {}) == (run.headers or {})
+    if config.project_decides:
+        entry = without_users_vars(entry)
     env, declared = dict(run.env or {}), dict(entry.extra_env)
     asked = found_server_keys(entry) or ()
     for name in (entry.env_var, generic_env_var(entry) and entry.secret_key, *asked):
@@ -2097,7 +2101,7 @@ class GatewayTools:
         whether that is what ``config`` registered, and which lookup has it:
         an agent's unless the manifest defines exactly ``config``, so that no
         edit makes an agent's registration count as the manifest's."""
-        entry = self._read_manifest().get_server(config.name)
+        entry = self._listed(config.name, config)
         if entry is not None and _defines(entry, config):
             return entry, True, "manifest"
         discovered = self._discovered_server_configs.get(config.name)
@@ -2322,7 +2326,7 @@ class GatewayTools:
                     prior_status=status,
                     message=(
                         f"Server '{name}' requires authentication. "
-                        f"Set one of: {env_names}{self._hidden_key_hint(name)}"
+                        f"Set one of: {env_names}{self._hidden_key_hint(name, config)}"
                     ),
                     errors=[
                         f"Missing authentication environment variable for '{name}': {env_names}"
@@ -4403,6 +4407,7 @@ class GatewayTools:
                     startup_source=observation.startup_source,
                     startup_skip_reason=observation.startup_skip_reason,
                     startup_env_var=observation.startup_env_var,
+                    missing_env_vars=observation.missing_env_vars or [],
                 )
                 self._apply_credential_observation(info, observation)
                 servers.append(info)
@@ -5038,6 +5043,12 @@ class GatewayTools:
         except CredentialUnavailableError:
             return False
 
+    def _listed(
+        self, name: str, config: ResolvedServerConfig | None
+    ) -> ServerConfig | None:
+        """The manifest's entry as it counts for ``config``, the configured one."""
+        return listed_for(self._read_manifest().get_server(name), config)
+
     def _credential_present(self, env_var: str) -> bool:
         """``is_auth_available`` for ``resolve_startup_configs``: raises a typed failure.
 
@@ -5086,18 +5097,17 @@ class GatewayTools:
         configured: Mapping[str, ResolvedServerConfig],
     ) -> bool:
         """Is a key there, and every further variable the server cannot do without?"""
-        server = self._read_manifest().get_server(server_name)
+        entry = configured.get(server_name)
+        server = self._listed(server_name, entry)
         if not self._check_any_api_key_available(
-            self._auth_env_options(server_name, env_var),
-            configured.get(server_name) or server,
+            self._auth_env_options(server_name, env_var, entry), entry or server
         ):
             return False
-        if server is None or not has_further_vars(server_name):
+        decides = self._project_decides(server, entry)
+        if server is None or not (decides or has_further_vars(server_name)):
             return True
         try:
-            config = configured.get(server_name) or manifest_server_to_config(
-                server, self._project_root
-            )
+            config = entry or manifest_server_to_config(server, self._project_root)
             return config.credential_unavailable is None and not missing_vars(config)
         except CredentialUnavailableError:
             return False
@@ -5108,8 +5118,8 @@ class GatewayTools:
         """The further variable a server lacks although its own key is there, or that
         key if it is not for a server a project configures, and what the user does
         about it. ``gateway.auth_connect`` is not what to ask for then."""
-        server = self._read_manifest().get_server(server_name)
         config, reason = configured.get(server_name), None
+        server = self._listed(server_name, config)
         decides = self._project_decides(server, config)
         if server is None or not (decides or has_further_vars(server_name)):
             return None
@@ -5131,7 +5141,7 @@ class GatewayTools:
             server.env_var is None
             or is_usable_config_value(env.get(server.env_var))
             or self._check_any_api_key_available(
-                self._auth_env_options(server.name, server.env_var),
+                self._auth_env_options(server.name, server.env_var, config),
                 config or server,
             )
         )
@@ -5146,8 +5156,8 @@ class GatewayTools:
     def _missing_auth_step(self, server_name: str) -> str:
         """What to do now about a start that was skipped for ``missing_auth``. A
         value may have been stored since then."""
-        server = self._read_manifest().get_server(server_name)
         configured = self._load_all_configured_servers()
+        server = self._listed(server_name, configured.get(server_name))
         decides = self._project_decides(server, configured.get(server_name))
         ask = self._ask_for_key(server_name, server, decides)
         if server is None or not (decides or has_further_vars(server_name)):
@@ -5254,7 +5264,12 @@ class GatewayTools:
         output.credential_reason = reason
         return output
 
-    def _auth_env_options(self, server_name: str, env_var: str | None) -> list[str]:
+    def _auth_env_options(
+        self,
+        server_name: str,
+        env_var: str | None,
+        config: ResolvedServerConfig | None = None,
+    ) -> list[str]:
         """Return acceptable secret-store keys for a server.
 
         Includes the server's namespaced storage key (``secret_key``) ahead of
@@ -5264,7 +5279,7 @@ class GatewayTools:
         service's key.
         """
         options: list[str] = []
-        manifest_server = self._read_manifest().get_server(server_name)
+        manifest_server = self._listed(server_name, config)
         if env_var in {marking.generic for marking in markings(manifest_server)}:
             env_var = None
         for key in credential_lookup_keys(manifest_server):
@@ -5277,10 +5292,10 @@ class GatewayTools:
     def _has_own_key(self, server_name: str) -> bool:
         """Does the server have a key that wins over the store: in its MCP config
         entry, or in the operator's overlay?"""
-        server = self._read_manifest().get_server(server_name)
+        configured = self._load_configured_servers().get(server_name)
+        server = self._listed(server_name, configured)
         if server is None:
             return False
-        configured = self._load_configured_servers().get(server_name)
         if configured is not None and own_key(server, configured) is not None:
             return True
         marked = markings(server)
@@ -5374,10 +5389,12 @@ class GatewayTools:
             next_step=self._package_key_next_step(server_name, missing),
         )
 
-    def _hidden_key_hint(self, server_name: str) -> str:
+    def _hidden_key_hint(
+        self, server_name: str, config: ResolvedServerConfig | None = None
+    ) -> str:
         """Said where a server has no key, and a value in pmcp's own environment,
         which is none, hides one that is set below it."""
-        server = self._read_manifest().get_server(server_name)
+        server = self._listed(server_name, config)
         for key in credential_lookup_keys(server):
             # Only a remote server's header is ever answered from a tenant's store.
             tenants = None if getattr(server, "url", None) else TenantStoreNames()
@@ -5413,7 +5430,7 @@ class GatewayTools:
         found nothing, so a caller reports ``credential_unavailable`` and never
         collapses it into ``missing_auth`` (Consiliency/pmcp#489 round 1).
         """
-        manifest_server = self._read_manifest().get_server(server_name)
+        manifest_server = self._listed(server_name, configured)
         if not manifest_server or not manifest_server.env_var:
             return None
 
@@ -5422,7 +5439,9 @@ class GatewayTools:
         if not configured_requires_credential(manifest_server, configured):
             return None
 
-        auth_env_options = self._auth_env_options(server_name, manifest_server.env_var)
+        auth_env_options = self._auth_env_options(
+            server_name, manifest_server.env_var, configured
+        )
         child_names = [*auth_env_options, *child_credential_names(manifest_server)]
 
         # The store lookups only check process env and the PMCP secret stores
@@ -6234,7 +6253,7 @@ class GatewayTools:
                         message=(
                             f"Server '{server_name}' requires authentication. "
                             f"Set one of: {env_names}"
-                            f"{self._hidden_key_hint(server_name)}"
+                            f"{self._hidden_key_hint(server_name, configured)}"
                         ),
                         errors=[
                             f"Missing authentication environment variable for '{server_name}': {env_names}"
@@ -6655,9 +6674,9 @@ class GatewayTools:
         """
         if self._held_entry(server_name, configured_servers) is not None:
             return (False, None, None)
-        manifest_server = manifest.get_server(server_name)
+        configured = configured_servers.get(server_name)
+        manifest_server = listed_for(manifest.get_server(server_name), configured)
         if manifest_server:
-            configured = configured_servers.get(server_name)
             requires_api_key = (
                 requires_credential(manifest_server)
                 if configured is None
@@ -7501,7 +7520,7 @@ class GatewayTools:
                     message=(
                         f"Server '{server_name}' requires authentication. "
                         f"Set one of: {', '.join(auth_env_options)}"
-                        f"{self._hidden_key_hint(server_name)}"
+                        f"{self._hidden_key_hint(server_name, configured)}"
                     ),
                     needs_api_key=True,
                     env_var=credential_name(manifest_server),
@@ -8122,7 +8141,8 @@ class GatewayTools:
             )
 
         manifest = self._read_manifest()
-        server_config = manifest.get_server(server_name)
+        entry = configured.get(server_name)
+        server_config = listed_for(manifest.get_server(server_name), entry)
         found = self._discovered_server_configs.get(server_name)
         if (
             found is not None
@@ -8136,7 +8156,6 @@ class GatewayTools:
         declared_storage_key = (
             credential_storage_key(server_config) if server_config else None
         )
-        entry = configured.get(server_name)
         header_vars = collect_remote_header_env_vars(
             getattr(entry.config if entry else server_config, "headers", None)
         )
@@ -9068,7 +9087,7 @@ class GatewayTools:
         # it does or not. Its package is downloaded, and only `node` or `python`
         # runs with it.
         own_env = getattr(resolved_config.config, "env", None)
-        listed = self._read_manifest().get_server(server_name)
+        listed = self._listed(server_name, resolved_config)
         named = named_variables(listed) if listed is not None else set()
         named.update(resolved_config.further_vars)
         env_file = is_uvx and (
