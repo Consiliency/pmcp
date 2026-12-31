@@ -2033,8 +2033,8 @@ class ManagedClient:
     transport_shutdown: asyncio.Event | None = None
     # The SSE event limit, in bytes, that pmcp gave this connection's
     # transport (`pmcp.client.sse_limits`): the one reading of the setting
-    # made for this connection. None when the transport takes no
-    # such argument -- legacy SSE, streamable HTTP before SDK 2.3 -- and for
+    # made for this connection. None when the transport gets no
+    # such argument from pmcp -- legacy SSE -- and for
     # stdio: pmcp then configured nothing, whatever the SDK does by itself.
     sse_event_limit: int | None = None
     # Set, to the limit that was enforced, once an SSE event passed it on
@@ -5691,8 +5691,7 @@ class ClientManager:
 
         # Read first, so an unusable setting stops the connect before
         # anything is resolved or opened. The limit is passed only when the
-        # installed `streamable_http_client` declares the keyword (SDK 2.3.0
-        # and later); the call below is made once, with or without it.
+        # installed `streamable_http_client` declares the keyword; the call below is made once, with or without it.
         # Read once: this one number goes to the transport, to the
         # connection's own record and into the report.
         limit = sse_limit_bytes()

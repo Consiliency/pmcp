@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **pmcp needs Python 3.12 or newer.** This concerns you if pmcp runs on Python 3.10 or 3.11, for example the system Python of Debian 12 or Ubuntu 22.04. There, `pip install --upgrade pmcp` and `uv tool upgrade pmcp` report no error and stay on the last 7.x, which gets no more fixes. For a uv tool, run `uv tool install --python 3.12 pmcp`; uv downloads that Python if you have none. For pip, make a new environment with Python 3.12 or newer. [Steps](MIGRATING.md#pmcp-needs-python-312-or-newer)
 
+### Changed
+
+- pmcp needs the MCP Python SDK 2.4.1 or newer, and `httpx2` 2.10 or newer. A new installation on Python 3.11 or newer already got this SDK; the container image and a checkout with `uv.lock` had 2.2.0. There, three things change. `PMCP_MAX_SSE_EVENT_SIZE_BYTES` now counts for every streamable HTTP server, where the log said `enforcement=unsupported`. A request on an `initialize` connection that is JSON but no JSON-RPC message is refused with the code `-32600`, the text `Body must be a single JSON-RPC message` and, if it has one, its `id`; it was `-32602` with a list of errors. And the answer to `initialize` has no empty `experimental` in its `capabilities` any more.
+
 ### Removed
 
 - Support for Python 3.10 and 3.11. Python 3.10 has reached its end of life.

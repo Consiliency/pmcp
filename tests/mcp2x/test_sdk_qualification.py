@@ -1,13 +1,14 @@
-"""Released-SDK qualification: what mcp 2.2.0 and 2.3.0 each do for pmcp.
+"""Released-SDK qualification: what the locked mcp release does for pmcp.
 
 Every case is exercised on the installed SDK and compared with the outcome
-recorded for that exact release in `MATRIX`. A release with no row fails; an
-outcome that is unsupported on a release is asserted there, never skipped.
+recorded for that exact release in `MATRIX`. Another release fails; an
+outcome that is unsupported is asserted, never skipped. The outcomes of 2.2.0
+and 2.3.0 are in ``docs/qualification/v14-wire-matrix.json``.
 
 What is real and what is a double:
 
 * The gateway cases drive the real gateway HTTP app with a wire client.
-  `get_tool_input_schema` (SDK 2.3 only) is left unset, so every
+  `get_tool_input_schema` is left unset, so every
   ``Mcp-Param-*`` result here comes from the SDK's ``tools/list`` fallback.
   pmcp's own tools declare no ``x-mcp-header``; the annotated cases add one
   annotation to copies of the real tool schemas.
@@ -74,8 +75,7 @@ from tests.test_mcp_sse_limits import (
 )
 
 SDK = importlib.metadata.version("mcp")
-FLOOR = "2.2.0"
-CANDIDATE = "2.3.0"
+QUALIFIED = "2.4.1"
 EXPECTED_SDK_ENV = "PMCP_TEST_EXPECT_MCP_SDK"
 RECEIPT_ENV = "PMCP_TEST_SDK_QUALIFICATION_RECEIPT"
 
@@ -129,79 +129,82 @@ Key = tuple[str, str, str, str]
 Outcome = tuple[str, str]
 
 
-def _both(observation: str, support: str) -> dict[str, Outcome]:
-    return {FLOOR: (observation, support), CANDIDATE: (observation, support)}
-
-
-#: (role, peer era, transport, case) -> release -> (observation, support).
-MATRIX: dict[Key, dict[str, Outcome]] = {
+#: (role, peer era, transport, case) -> (observation, support) on `QUALIFIED`.
+MATRIX: dict[Key, Outcome] = {
     # --- pmcp as gateway, 2026-07-28 per-request wire ----------------------
-    (GATEWAY, MODERN_ERA, STREAMABLE, "discovery/server-discover"): _both(
-        "served", SUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "discovery/server-discover"): (
+        "served",
+        SUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "handler/custom-request"): _both(
-        "routed", SUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "handler/custom-request"): ("routed", SUPPORTED),
+    (GATEWAY, MODERN_ERA, STREAMABLE, "handler/initialize-override"): (
+        "registration_refused",
+        UNSUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "handler/initialize-override"): _both(
-        "registration_refused", UNSUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "extension/declaration"): (
+        "advertised",
+        SUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "extension/declaration"): _both(
-        "advertised", SUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/schema-hook"): (
+        "declared_unset",
+        SUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/schema-hook"): {
-        FLOOR: ("absent", UNSUPPORTED),
-        CANDIDATE: ("declared_unset", SUPPORTED),
-    },
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/shipped-schema"): _both(
-        "no_declared_header_unvalidated", UNSUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/shipped-schema"): (
+        "no_declared_header_unvalidated",
+        UNSUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/annotated-match"): _both(
-        "accepted_dispatched", SUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/annotated-match"): (
+        "accepted_dispatched",
+        SUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/annotated-mismatch"): _both(
-        "rejected_header_mismatch", SUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/annotated-mismatch"): (
+        "rejected_header_mismatch",
+        SUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/annotated-missing-header"): _both(
-        "rejected_header_mismatch", SUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/annotated-missing-header"): (
+        "rejected_header_mismatch",
+        SUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/fallback-policy-scope"): _both(
-        "policy_hidden_tool_unvalidated", UNSUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/fallback-policy-scope"): (
+        "policy_hidden_tool_unvalidated",
+        UNSUPPORTED,
     ),
-    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/fallback-audit"): _both(
-        "unaudited", UNSUPPORTED
+    (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/fallback-audit"): (
+        "unaudited",
+        UNSUPPORTED,
     ),
     # --- pmcp as gateway, initialize/session wire --------------------------
-    (GATEWAY, LEGACY_ERA, STREAMABLE, "handler/custom-request"): _both(
-        "routed", SUPPORTED
+    (GATEWAY, LEGACY_ERA, STREAMABLE, "handler/custom-request"): ("routed", SUPPORTED),
+    (GATEWAY, LEGACY_ERA, STREAMABLE, "extension/declaration"): (
+        "advertised",
+        SUPPORTED,
     ),
-    (GATEWAY, LEGACY_ERA, STREAMABLE, "extension/declaration"): _both(
-        "not_advertised", UNSUPPORTED
+    (GATEWAY, LEGACY_ERA, STREAMABLE, "discovery/server-discover"): (
+        "method_not_found",
+        UNSUPPORTED,
     ),
-    (GATEWAY, LEGACY_ERA, STREAMABLE, "discovery/server-discover"): _both(
-        "method_not_found", UNSUPPORTED
+    (GATEWAY, LEGACY_ERA, STREAMABLE, "initialize/experimental-capability"): (
+        "omitted",
+        SUPPORTED,
     ),
-    (GATEWAY, LEGACY_ERA, STREAMABLE, "initialize/experimental-capability"): {
-        FLOOR: ("empty_object", SUPPORTED),
-        CANDIDATE: ("omitted", SUPPORTED),
-    },
     # --- pmcp as downstream client -----------------------------------------
-    (DOWNSTREAM, MODERN_ERA, STREAMABLE, "negotiation/modern-only-peer"): _both(
-        "refused_no_discovery", UNSUPPORTED
+    (DOWNSTREAM, MODERN_ERA, STREAMABLE, "negotiation/modern-only-peer"): (
+        "refused_no_discovery",
+        UNSUPPORTED,
     ),
-    (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/keyword"): {
-        FLOOR: ("absent", UNSUPPORTED),
-        CANDIDATE: ("declared", SUPPORTED),
-    },
-    (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/at-limit"): _both(
-        "delivered", SUPPORTED
+    (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/keyword"): ("declared", SUPPORTED),
+    (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/at-limit"): (
+        "delivered",
+        SUPPORTED,
     ),
-    (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/over-limit"): {
-        FLOOR: ("delivered_unenforced", UNSUPPORTED),
-        CANDIDATE: ("typed_failure_closed_no_replay", SUPPORTED),
-    },
-    (DOWNSTREAM, LEGACY_ERA, SSE, "sse-limit/keyword"): _both("absent", UNSUPPORTED),
-    (DOWNSTREAM, LEGACY_ERA, SSE, "sse-limit/over-limit"): _both(
-        "delivered_unenforced", UNSUPPORTED
+    (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/over-limit"): (
+        "typed_failure_closed_no_replay",
+        SUPPORTED,
+    ),
+    (DOWNSTREAM, LEGACY_ERA, SSE, "sse-limit/keyword"): ("declared_unset", SUPPORTED),
+    (DOWNSTREAM, LEGACY_ERA, SSE, "sse-limit/over-limit"): (
+        "delivered_unenforced",
+        UNSUPPORTED,
     ),
 }
 
@@ -211,14 +214,12 @@ Observe = Callable[[Key, str], None]
 
 
 def _expected(key: Key) -> Outcome:
-    outcomes = MATRIX[key]
-    if SDK not in outcomes:
+    if SDK != QUALIFIED:
         pytest.fail(
-            f"mcp {SDK} has no qualification row for {'/'.join(key)}: only "
-            f"{sorted(outcomes)} are qualified. Qualify the release and add "
-            "its outcomes before installing it."
+            f"mcp {SDK} is not qualified for {'/'.join(key)}: only {QUALIFIED} "
+            "is. Qualify the release and record its outcomes before locking it."
         )
-    return outcomes[SDK]
+    return MATRIX[key]
 
 
 @pytest.fixture
@@ -249,11 +250,9 @@ def observe(request: pytest.FixtureRequest) -> Observe:
 
 
 def test_installed_release_is_qualified() -> None:
-    """The imported SDK is one of the two qualified releases, and the one a
-    run that names its release asked for."""
-    assert SDK in (FLOOR, CANDIDATE), (
-        f"mcp {SDK} is not a qualified release ({FLOOR}, {CANDIDATE})"
-    )
+    """The imported SDK is the qualified release, and the one a run that
+    names its release asked for."""
+    assert SDK == QUALIFIED, f"mcp {SDK} is not the qualified release ({QUALIFIED})"
     wanted = os.environ.get(EXPECTED_SDK_ENV)
     if wanted is not None:
         assert SDK == wanted, f"this run must import mcp {wanted}, not {SDK}"
@@ -263,19 +262,12 @@ def test_installed_release_is_qualified() -> None:
 def test_matrix_is_well_formed() -> None:
     assert not SUPPORTED_OBSERVATIONS & UNSUPPORTED_OBSERVATIONS
     classes = {SUPPORTED: SUPPORTED_OBSERVATIONS, UNSUPPORTED: UNSUPPORTED_OBSERVATIONS}
-    for key, outcomes in MATRIX.items():
-        assert set(outcomes) == {FLOOR, CANDIDATE}, key
-        for release, (observation, support) in outcomes.items():
-            assert observation in classes[support], (key, release)
-    # A limit the caller sets is enforced on the candidate's streamable
-    # transport only: never on the floor and never on legacy SSE.
-    for transport, releases in (
-        (STREAMABLE, {FLOOR: UNSUPPORTED, CANDIDATE: SUPPORTED}),
-        (SSE, {FLOOR: UNSUPPORTED, CANDIDATE: UNSUPPORTED}),
-    ):
-        for case in ("sse-limit/keyword", "sse-limit/over-limit"):
-            outcomes = MATRIX[(DOWNSTREAM, LEGACY_ERA, transport, case)]
-            assert {r: s for r, (_, s) in outcomes.items()} == releases, case
+    for key, (observation, support) in MATRIX.items():
+        assert observation in classes[support], key
+    # pmcp's limit is enforced on the streamable transport only.
+    for transport, support in ((STREAMABLE, SUPPORTED), (SSE, UNSUPPORTED)):
+        row = MATRIX[(DOWNSTREAM, LEGACY_ERA, transport, "sse-limit/over-limit")]
+        assert row[1] == support, transport
     # Both roles and both eras are present.
     assert {(role, era) for role, era, _, _ in MATRIX} == {
         (role, era)
@@ -412,9 +404,9 @@ def test_custom_handler_extension_and_discovery(
 
         session, initialized = _legacy_session(client)
         capabilities = initialized["capabilities"]
-        assert "extensions" not in capabilities
+        assert capabilities["extensions"] == {EXTENSION: {"revision": "1"}}
         observe(
-            (GATEWAY, LEGACY_ERA, STREAMABLE, "extension/declaration"), "not_advertised"
+            (GATEWAY, LEGACY_ERA, STREAMABLE, "extension/declaration"), "advertised"
         )
         observe(
             (GATEWAY, LEGACY_ERA, STREAMABLE, "initialize/experimental-capability"),
@@ -496,17 +488,12 @@ def _assert_header_mismatch(response: httpx2.Response) -> None:
 def test_schema_hook_is_candidate_only(
     gateway: GatewayServer, observe: Observe
 ) -> None:
-    """`get_tool_input_schema` exists from SDK 2.3.0, and pmcp never sets it."""
-    declared = "get_tool_input_schema" in inspect.signature(Server.__init__).parameters
+    """The SDK has `get_tool_input_schema`, and pmcp never sets it."""
+    assert "get_tool_input_schema" in inspect.signature(Server.__init__).parameters
     gateway._create_server()
-    server = gateway._server
-    if declared:
-        assert server.get_tool_input_schema is None  # type: ignore[union-attr]
-    else:
-        assert not hasattr(server, "get_tool_input_schema")
+    assert gateway._server.get_tool_input_schema is None  # type: ignore[union-attr]
     observe(
-        (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/schema-hook"),
-        "declared_unset" if declared else "absent",
+        (GATEWAY, MODERN_ERA, STREAMABLE, "mcp-param/schema-hook"), "declared_unset"
     )
 
 
@@ -741,20 +728,13 @@ async def test_streamable_http_event_limit(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, observe: Observe
 ) -> None:
     """The production streamable-HTTP path over the installed SDK's own
-    transport, with the limit set to 4096 bytes. The candidate enforces it:
-    typed failure, connection closed, next call on a new connection, nothing
-    replayed. The floor cannot be given a limit, says so, and delivers the
-    larger event whole."""
+    transport, with the limit set to 4096 bytes, which it enforces: typed
+    failure, connection closed, next call on a new connection, nothing
+    replayed."""
     monkeypatch.setenv(SETTING, str(LIMIT))
     caplog.set_level(logging.INFO)
-    enforced = "max_sse_event_size" in (
-        inspect.signature(real_streamable_http_client).parameters
-    )
-    assert sse_limits.accepts_limit_keyword(real_streamable_http_client) is enforced
-    observe(
-        (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/keyword"),
-        "declared" if enforced else "absent",
-    )
+    assert sse_limits.accepts_limit_keyword(real_streamable_http_client)
+    observe((DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/keyword"), "declared")
 
     assert manager_module.streamable_http_client is real_streamable_http_client
     fixture = _Fixture(monkeypatch, f"mcp SDK {SDK} streamable_http_client")
@@ -766,33 +746,21 @@ async def test_streamable_http_event_limit(
     fixture.tool("small", lambda request_id, params: text_result_frame(request_id))
     try:
         managed = await fixture.connect()
-        state = "supported" if enforced else "unsupported"
         assert _reports(caplog) == [
             f"[{NAME}] SSE event limit: transport=streamable-http mcp_sdk={SDK} "
-            f"limit_bytes={LIMIT} enforcement={state}"
+            f"limit_bytes={LIMIT} enforcement=supported"
         ]
-        passed = fixture.opened[0]["kwargs"]
-        assert passed.get("max_sse_event_size") == (LIMIT if enforced else None)
-        assert ("max_sse_event_size" in passed) is enforced
-        assert managed.sse_event_limit == (LIMIT if enforced else None)
+        assert fixture.opened[0]["kwargs"]["max_sse_event_size"] == LIMIT
+        assert managed.sse_event_limit == LIMIT
 
         result = await asyncio.wait_for(fixture.call("exact"), WAIT)
         assert _text_of(result) == expected["exact"]
         observe((DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/at-limit"), "delivered")
 
-        if enforced:
-            await _overflow_is_typed_and_not_replayed(fixture, managed)
-            observation = "typed_failure_closed_no_replay"
-        else:
-            result = await asyncio.wait_for(fixture.call("big"), WAIT)
-            assert _text_of(result) == expected["big"]
-            assert managed.status.status == ServerStatusEnum.ONLINE
-            assert fixture.manager._clients[NAME] is managed
-            assert len(fixture.opened) == 1
-            assert fixture.server.calls.count("tools/call:big") == 1
-            observation = "delivered_unenforced"
+        await _overflow_is_typed_and_not_replayed(fixture, managed)
         observe(
-            (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/over-limit"), observation
+            (DOWNSTREAM, LEGACY_ERA, STREAMABLE, "sse-limit/over-limit"),
+            "typed_failure_closed_no_replay",
         )
     finally:
         await fixture.close()
@@ -889,15 +857,14 @@ class _LegacySseServer(httpx2.AsyncBaseTransport):
 async def test_legacy_sse_takes_no_limit(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, observe: Observe
 ) -> None:
-    """The legacy HTTP+SSE transport is unchanged on both releases: it takes
-    no limit, pmcp reports that, and an event larger than the configured
-    limit arrives whole. Entered through `ClientManager`, over the installed
-    SDK's own `sse_client`."""
+    """The SDK's legacy HTTP+SSE transport takes a limit, but pmcp gives it
+    none and reports that: an event larger than the configured limit arrives
+    whole. Entered through `ClientManager`, over the installed SDK's own
+    `sse_client`."""
     monkeypatch.setenv(SETTING, str(LIMIT))
     caplog.set_level(logging.INFO)
-    assert "max_sse_event_size" not in inspect.signature(real_sse_client).parameters
-    assert not sse_limits.accepts_limit_keyword(real_sse_client)
-    observe((DOWNSTREAM, LEGACY_ERA, SSE, "sse-limit/keyword"), "absent")
+    assert sse_limits.accepts_limit_keyword(real_sse_client)
+    observe((DOWNSTREAM, LEGACY_ERA, SSE, "sse-limit/keyword"), "declared_unset")
 
     server = _LegacySseServer()
     expected: dict[str, str] = {}
