@@ -48,20 +48,34 @@ pip install pmcp
 
 ```
 
+### Upgrading from 7.0
+
+7.1.0 concerns you if you approved a project's `.mcp.json` or
+`.pmcp/manifest.yaml`, and your own `~/.pmcp/manifest.yaml`, `~/.mcp.json` or
+`-c` file says something about the same server. A server that the project
+configures gets no variables or arguments from your own overlay any more, and a
+project's overlay changes nothing about a server in your own config files. If you
+work with project files, the upgrade is recommended.
+[MIGRATING.md](MIGRATING.md) shows how to find these servers, and how to roll
+back to 7.0.0.
+
 ### Upgrading from 6.x
-
-From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
-configures gets its key from that project or from the environment, no longer from
-your own store. For each one you use, run `pmcp secrets set NAME --scope project` once in the project's directory.
-If you approved no such file, this does not concern you.
-[MIGRATING.md](MIGRATING.md) shows how to find the servers that need it, and how
-to roll back to 6.0.0. To stay on 6.x for now, pin `pmcp<7`.
-
-### Upgrading from 5.x
 
 You can install the newest version in one step: do what this section and the
 one above say.
 
+From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
+configures gets its key from that project or from the environment, no longer from
+your own store. For each one you use, run
+`pmcp secrets set NAME --scope project` once in the project's directory.
+If you approved no such file, this does not concern you.
+The [6.x → 7.0 guide](MIGRATING.md#upgrading-from-6x-to-70) shows how to find the
+servers that need it, and how to roll back to 6.0.0. To stay on 6.x for now, pin `pmcp<7`.
+
+### Upgrading from 5.x
+
+You can install the newest version in one step: do what this section and the
+two above say.
 
 In 6.0.0 a call whose tool failed has `ok: false`, and the MCP result around it
 `isError: true`, so programs that read gateway answers may have to change. 27
@@ -74,7 +88,7 @@ section for each change and how to roll back to 5.0.0. To stay on 5.x for now, p
 ### Upgrading from 4.x
 
 You can install the newest version in one step: do what this section and the
-two above say.
+three above say.
 
 5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
 catalog, `github`, `playwright` and `postgres` among them, stay off until you
@@ -87,7 +101,7 @@ to roll back to 4.0.1. To stay on 4.x for now, pin `pmcp<5`.
 
 ### Upgrading from 3.x
 
-First read the archived guide below, then the three sections above: you can
+First read the archived guide below, then the four sections above: you can
 install the newest version in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP

@@ -1,3 +1,84 @@
+# Upgrading from 7.0 to 7.1
+
+pmcp 7.1.0 sets clearer limits between your own files and those of a project. **You are affected
+only if both say something about the same server,** or if you use first-party Skills:
+
+- `pmcp trust list` shows a project's `.mcp.json` or `.pmcp/manifest.yaml`, and
+- your own `~/.pmcp/manifest.yaml`, `~/.mcp.json` or `-c` file has an entry or a variable for one of
+  the servers in it.
+
+Everyone else can upgrade without any of the steps below. If you work with project files, the
+upgrade is recommended. The [CHANGELOG](CHANGELOG.md) has every change. If you run an older version,
+start with the table in [the guide for 7.0](#which-guides-you-need-for-70).
+
+## What to do for 7.1
+
+1. **See which servers are affected.** In the directory of each project whose file you approved,
+   run the new version once, without installing it:
+
+   ```bash
+   uvx pmcp@7.1.0 secrets check
+   uvx pmcp@7.1.0 trust approve --dry-run .pmcp/manifest.yaml
+   ```
+
+   The first lists, under `unavailable_servers`, each server that 7.1.0 does not start, and what to
+   do. It names one missing value per server at a time, so run it again after step 2. The second,
+   for a project that has this file, approves nothing. It says `your own config has one` for each
+   server that 7.1.0 starts as your own file has it, without what the project's file adds. Both
+   look at the variables of your shell, not at those of the gateway's service.
+
+2. **Correct them:**
+
+   | You see | What to do |
+   |---|---|
+   | a variable that is `stored, not used` | Your own `~/.pmcp/manifest.yaml` sets it, and a server that a project configures no longer gets it. Export it where the gateway starts. If the server's key is the project's, you can instead run `pmcp secrets set NAME --scope project` in the project's directory. |
+   | `own_command_line` | The arguments are from your own `~/.pmcp/manifest.yaml`, and the project's file adds something to them. Write the full `command` and `args` in the project's `.mcp.json`, or take out what the project's file says about the server. Then approve the file again. |
+   | `your own config has one` | If your server needs what the project's file sets, write it in your own entry. Otherwise do nothing. |
+
+   7.0.0 accepts all of this too, so you can do it before the upgrade.
+   [The README](README.md#a-server-that-a-project-configures) has the rules in full.
+
+3. **Install 7.1.0** as [the guide for 7.0](#install-700) says, and restart the gateway. To stay on
+   7.0 for now, pin `pmcp==7.0.0`. Check that `pmcp --version` prints `pmcp 7.1.0` or later.
+
+4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
+   release: the packaged `gateway-health` skill explains `own_command_line`. Review the files, then
+   [print the pin and export it](#first-party-skills-need-the-700-manifest-pin). For 7.1.0 it is
+   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`.
+
+Two more things, for few people:
+
+- If you once put a `registry-cache.json` into `~/.cache/pmcp`, pmcp no longer reads it, and
+  `gateway.search_registry` sends its search words to the registry. You can delete the file. To send
+  none, [deny the tool](#gatewaysearch_registry-sends-its-search-words-to-the-registry).
+- `pmcp trust approve` refuses a `.pmcp/manifest.yaml` with `mcpServers` in it also when the file is
+  YAML. 7.0.0 approved it, but used nothing of it.
+
+## Rolling back to 7.0.0
+
+Install 7.0.0 by its exact version, in the way you installed pmcp, and restart the gateway:
+
+```bash
+uv tool install --force 'pmcp==7.0.0'
+# or, in the environment that has pmcp:
+pip install 'pmcp==7.0.0'
+uv pip install 'pmcp==7.0.0'
+# then
+systemctl --user restart pmcp
+pmcp --version
+```
+
+Where a client or service runs `uvx pmcp@7.1.0`, write `uvx pmcp@7.0.0`. What you did in step 2 can
+stay. Three things are as before again:
+
+- The variables and arguments of your own `~/.pmcp/manifest.yaml` reach a server that a project
+  configures, and a project's overlay counts for a server in your own config files.
+- A project's entry that repeats the command line of your own overlay needs a
+  [key of the project](#a-project-that-configures-a-server-gives-it-the-key).
+- 7.0.0 has its own Skills pin,
+  `9ed8b325394b7de92ec5ae265c470e3e31d1fcdb736d8a947ff8cb6e2e3d496e`.
+
+
 # Upgrading from 6.x to 7.0
 
 pmcp 7.0.0 is a major release because some project files that work in 6.0.0 need one more command:
@@ -6,7 +87,11 @@ a server that a project configures gets its key from that project, no longer fro
 Skills, you can upgrade without any other step. If you work with project files, the upgrade is
 recommended.
 
-This file has three guides: this one, the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
+**The install commands in this guide now install 7.1.0 or later.** So read the
+[guide for 7.1](#upgrading-from-70-to-71) too. It is short, and most people are not affected.
+
+This file has four guides: [the one for 7.1](#upgrading-from-70-to-71), this one, the
+[5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
 [4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
 CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four questions:
 **Am I affected?**, **What changed**, **What to do**, and **How to verify**. The
@@ -16,26 +101,28 @@ CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four 
 
 | You run now | Read and do, in this order |
 |---|---|
-| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70) |
+| 7.0.0 | Not this guide: read [the one for 7.1](#upgrading-from-70-to-71) |
+| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70), then [the guide for 7.1](#what-to-do-for-71) |
 | a build from `main` after 6.0.0 | The same. You may have done some of the steps already |
-| 5.0.0 | The guides for 6.0 and 7.0, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
-| 4.0.0 or 4.0.1 | All three guides, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 5.0.0 | The guides for 6.0, 7.0 and 7.1, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 4.0.0 or 4.0.1 | All guides in this file, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
 
 ### From 4.x or 5.x to 7.0
 
-You can install 7.0.0 in one step. Do the steps of each guide that applies:
+You can install the newest version, 7.1.0, in one step. Do the steps of each guide that applies:
 
 1. Before the install: from 4.x, the steps that the [4.x to 5.0 guide](#before-you-install) lists.
    Its commands that name 5.0.0 work as they stand, and later versions keep what they save. Then
    the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60) and
-   [Before you upgrade to 7.0](#before-you-upgrade-to-70).
+   [Before you upgrade to 7.0](#before-you-upgrade-to-70), and steps 1 and 2 of
+   [the guide for 7.1](#what-to-do-for-71).
 2. Install and restart once, as [Install 7.0.0](#install-700) says, and store the
    [second variable](#install-600) that four servers need since 6.0.0.
 3. After it: the last steps of the [guide for 5.0](#after-the-upgrade), if you come from 4.x, and
    those [for 6.0](#after-the-upgrade-to-60). Take the Skills pin from
-   [this guide](#first-party-skills-need-the-700-manifest-pin).
+   [the guide for 7.1](#what-to-do-for-71).
 
 To go back later, use the rollback section for the version you had:
 [5.0.0](#rolling-back-to-500) or [4.0.1](#rolling-back-to-401). For 4.0.1, first do what the
@@ -50,12 +137,12 @@ you did for 7.0 can stay. Only the Skills pin is another one for each version: t
    run the new version once, without installing it:
 
    ```bash
-   uvx pmcp@7.0.0 secrets check
-   uvx pmcp@7.0.0 trust approve --dry-run .mcp.json
+   uvx pmcp@7.1.0 secrets check
+   uvx pmcp@7.1.0 trust approve --dry-run .mcp.json
    ```
 
-   The first lists, under `unavailable_servers`, each server that 7.0.0 does not start, with the
-   command to run. It names one missing value per server at a time, so run it again after step 2,
+   The first lists, under `unavailable_servers`, each server that this version does not start, with
+   the command to run. It names one missing value per server at a time, so run it again after step 2,
    until it lists none. The second approves nothing. It shows what the file sets up, and which keys each
    server gets. For a manifest overlay, give `.pmcp/manifest.yaml`. Both look at the variables of
    your shell: a key that only the gateway's service exports is not seen here, but still counts.
@@ -78,7 +165,7 @@ you did for 7.0 can stay. Only the Skills pin is another one for each version: t
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.1.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 6.x for now, use `uv tool install --force 'pmcp<7'`, `pip install 'pmcp<7'`,
    `uv pip install 'pmcp<7'` or `uvx pmcp@6.0.0`, and pin `pmcp<7` in any requirements file or
@@ -215,7 +302,7 @@ systemctl --user restart pmcp
 pmcp --version
 ```
 
-Where a client or service runs `uvx pmcp@7.0.0`, write `uvx pmcp@6.0.0` and restart it. With
+Where a client or service runs `uvx pmcp` with a later version, write `uvx pmcp@6.0.0` and restart it. With
 `uv tool`, that version then stays pinned. To upgrade again, run `uv tool install --force pmcp`.
 
 ### Undo what you changed for 7.0
@@ -239,7 +326,7 @@ through a chat client, and use none of the servers in
 [this table](#catalog-servers-get-more-of-your-stored-values) and no first-party Skills, you can
 upgrade without any other step.
 
-**The install commands in this guide now install 7.0.0 or later.** So read the
+**The install commands in this guide now install 7.1.0 or later.** So read the
 [guide for 7.0](#upgrading-from-6x-to-70) too. It says how to
 [do both in one step](#from-4x-or-5x-to-70).
 
@@ -254,7 +341,7 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
 | 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60), then the one [for 7.0](#upgrade-checklist-for-70) |
 | a build from `main` after 5.0.0 | The same. You may have done some of the steps already |
 | 6.0.0 | Not this guide: read [the one for 7.0](#upgrading-from-6x-to-70) |
-| 4.0.0 or 4.0.1 | All three guides, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 4.0.0 or 4.0.1 | All guides in this file, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
 
@@ -297,7 +384,7 @@ You can install the newest version in one step, but every guide in between appli
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.1.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
    `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
@@ -539,7 +626,7 @@ allow each one, and a gateway over HTTP without a login serves only the computer
 it runs on. Some keys have a new name, and some settings that were ignored now
 stop the start.
 
-**The install commands in this guide now install 7.0.0 or later.** So read the
+**The install commands in this guide now install 7.1.0 or later.** So read the
 guides [for 6.0](#upgrading-from-5x-to-60) and [for 7.0](#upgrading-from-6x-to-70)
 too. The last one says how to [do all in one step](#from-4x-or-5x-to-70).
 
@@ -735,7 +822,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.1.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not

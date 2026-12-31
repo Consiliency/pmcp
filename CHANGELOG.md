@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.1.0] - 2026-12-31
+
+### Upgrade notes
+
+This concerns you if you approved a project's `.mcp.json` or `.pmcp/manifest.yaml` and your own
+`~/.pmcp/manifest.yaml`, `~/.mcp.json` or `-c` file says something about the same server, or if you
+use first-party Skills. If you work with project files, the upgrade is recommended.
+[MIGRATING.md](MIGRATING.md) shows how to find these servers, what to do, and the way back to 7.0.0.
+
+- **First-party Skills need the 7.1.0 manifest pin.** The packaged `gateway-health` skill explains the new reason `own_command_line`, so the pin changes, as with every release. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. With the old pin, `skills/list` is empty.
+
 ### Changed
 
 - **A server that a project configures gets no variable that only your own overlay sets.** This was so for its key and the further variables that the catalog lists; now it is so for every variable in the `server_env` or `extra_env` of your `~/.pmcp/manifest.yaml`. The server does not start without it, because it may be a limit or an address, and the answer to a start names it. You are affected if such a server has a variable of its own in your overlay, and an approved file of a project also says more about it than its name. Export the variable where the gateway starts. If the server's key is the project's, you can instead run `pmcp secrets set NAME --scope project` in its directory. [Details](README.md#a-server-that-a-project-configures)
@@ -3935,7 +3946,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v7.0.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v7.1.0...HEAD
+[7.1.0]: https://github.com/Consiliency/pmcp/compare/v7.0.0...v7.1.0
 [7.0.0]: https://github.com/Consiliency/pmcp/compare/v6.0.0...v7.0.0
 [6.0.0]: https://github.com/Consiliency/pmcp/compare/v5.0.0...v6.0.0
 [5.0.0]: https://github.com/Consiliency/pmcp/compare/v4.0.1...v5.0.0
