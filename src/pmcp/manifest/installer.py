@@ -24,8 +24,6 @@ from pmcp.child_output import (
 )
 from pmcp.argument_errors import exception_text, safe_exc_info
 from pmcp.env_store import (
-    credential_value,
-    credential_value_sourced,
     resolve_scope_path,
     package_key_values,
     sanitized_subprocess_env,
@@ -34,8 +32,10 @@ from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
 from pmcp.config.loader import (
     add_further_vars,
+    catalog_key_lookup,
     consumer_source_kind,
     has_further_vars,
+    project_decides,
     manifest_auth_check,
     missing_vars,
     var_hint,
@@ -60,6 +60,7 @@ from pmcp.manifest.loader import (
     requires_credential,
     is_usable_credential_value,
     key_argument,
+    users_overlay_vars,
     with_usable_key,
     withheld_env_vars,
 )
@@ -1049,7 +1050,7 @@ def _install_spawn_config(
     :class:`CredentialUnavailableError` for a typed lookup failure or a static
     reference failure (grammar, source, token file).
     """
-    server_config = with_usable_key(server_config)
+    listed, server_config = server_config, with_usable_key(server_config)
     own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
     sources: dict[str, str] = {}
     opted_in = bool(getattr(server_config, "resolve_secret_refs", False)) and (
@@ -1072,11 +1073,14 @@ def _install_spawn_config(
         # store) raises CredentialUnavailableError out of the first key's
         # lookup: the spawn is refused, never made without the credential or
         # with the legacy key's (Consiliency/pmcp#487).
+        find = catalog_key_lookup(listed, project_root)
         for key in credential_lookup_keys(server_config):
-            value = credential_value_sourced(key, root=project_root)
+            value = find(key)
             if value:
                 own_env[env_var] = str(value)
-                sources[env_var] = consumer_source_kind(server_config, value.source)
+                sources[env_var] = consumer_source_kind(
+                    server_config, getattr(value, "source", "unknown")
+                )
                 looked_up = True
                 break
     spawn = ResolvedServerConfig(
@@ -1091,6 +1095,8 @@ def _install_spawn_config(
             server_config, server_config.command, server_config.args
         ),
         found=found_keys is not None,
+        project_decides=project_decides(listed),
+        overlay_vars=users_overlay_vars(listed),
     )
     add_further_vars(spawn, server_config, project_root)
     if looked_up:
@@ -1146,7 +1152,10 @@ async def check_api_key(
 
 def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> None:
     """:func:`check_api_key` for the server's own ``env_var``."""
-    if not requires_credential(server_config):
+    required = requires_credential(server_config)
+    # Without a required key it starts, unless a project's server cannot get the one
+    # that is stored: that is said here, and not by a failed install.
+    if not required and not project_decides(server_config):
         return
 
     env_var = server_config.env_var
@@ -1162,7 +1171,8 @@ def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> N
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
     env_var = credential_name(server_config) or env_var
-    if not any(credential_value(key, root=project_root) for key in lookup_keys):
+    there = any(map(catalog_key_lookup(server_config, project_root), lookup_keys))
+    if required and not there:
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
             env_var=env_var,

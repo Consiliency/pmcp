@@ -2035,7 +2035,13 @@ def test_an_overlay_placeholder_is_not_put_back_for_a_deleted_key(
 def test_only_the_operators_own_value_replaces_a_deleted_key(
     host: Host, origin: str | None, kept: bool
 ) -> None:
-    host.write_store(f"{NAMESPACED}={KEY}\n")
+    def write(text: str) -> None:
+        if origin == "project_overlay":  # it gets a key of the project
+            (host.root / ".env.pmcp").write_text(text)
+        else:
+            host.write_store(text)
+
+    write(f"{NAMESPACED}={KEY}\n")
     _start(host)
     server = load_manifest(project_root=host.root).get_server("brightdata")
     assert server is not None
@@ -2046,15 +2052,15 @@ def test_only_the_operators_own_value_replaces_a_deleted_key(
     )
     config = manifest_server_to_config(server, host.root)
     assert _env(config) == {LEGACY: KEY}
-    host.write_store("UNRELATED=x\n")
+    write("UNRELATED=x\n")
     current, found = with_current_credential(config, host.root)
     assert not found
     assert _env(current) == ({LEGACY: _OWN} if kept else {})
     # A key stored again wins again; the deleted one never comes back.
-    host.write_store(f"{NAMESPACED}={KEY2}\n")
+    write(f"{NAMESPACED}={KEY2}\n")
     again, found = with_current_credential(current, host.root)
     assert found and _env(again) == {LEGACY: KEY2}
-    host.write_store("UNRELATED=x\n")
+    write("UNRELATED=x\n")
     assert _env(with_current_credential(again, host.root)[0]) == _env(current)
 
 

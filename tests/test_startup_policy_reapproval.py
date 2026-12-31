@@ -434,7 +434,8 @@ def test_startup_and_trust_approve_share_one_scope_constant(
     monkeypatch.setattr(trust_store, "PROJECT_SCOPE", "SENTINEL_SHARED_SCOPE")
 
     # `pmcp trust approve <file>`.
-    approved = tmp_path / "approved.json"
+    approved = tmp_path / "other" / ".mcp.json"
+    approved.parent.mkdir()
     approved.write_bytes(b"{}\n")
     cli._run_trust_approve(argparse.Namespace(path=str(approved)))
     approve_rec = next(

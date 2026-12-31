@@ -261,7 +261,7 @@ class TestProvisionRoutingAllServers:
         monkeypatch.setattr(
             tools,
             "_check_any_api_key_available",
-            lambda env_vars: False,
+            lambda *_args: False,
         )
 
         result = await tools.provision({"server_name": server.name})

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, cast
 from urllib.parse import urlparse
 
 from pmcp.auth import (
@@ -18,6 +19,7 @@ from pmcp.argument_errors import plain_name
 from pmcp.credential_state import (
     CONFIG_UNREADABLE,
     HELD_NAME_REASONS,
+    PROJECT_CONFIGURED,
     VariableReason,
     next_step_for,
     with_next_step,
@@ -28,6 +30,7 @@ from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_head
 
 if TYPE_CHECKING:
     from pmcp.client.probe import ProbeReport
+    from pmcp.manifest.loader import ServerConfig
     from pmcp.types import ResolvedServerConfig
 
 
@@ -564,12 +567,15 @@ def collect_credential_diagnostics(
       is not mistaken for revoking the credential;
     * how many tenant stores are too large to check for such a duplicate.
     """
-    from pmcp.config.loader import load_config_sources, may_hide_op_path
+    from pmcp.config.loader import (
+        load_config_sources,
+        main_key_lookup,
+        may_hide_op_path,
+    )
     from pmcp.env_store import (
         TENANT_SCAN_MAX_BYTES,
         CredentialUnavailableError,
         credential_layers,
-        credential_value_sourced,
         environment_holds,
         operator_managed_secret_keys,
         tenant_store_names,
@@ -734,19 +740,24 @@ def collect_credential_diagnostics(
                 "duplicate-credential checks below cannot see them.",
             )
         )
+    decided = _decided_by_a_project(servers, project_root)
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
-        if not keys or own_overlay_key(server) is not None:
+        if not keys or own_overlay_key(server, decides=name in decided) is not None:
             continue
         label = _manifest_name(name)
         layers = {
             key: credential_layers(key, root=project_root, tenants=tenants)
             for key in keys
         }
+        by_project = decided.get(name)
+        if name in decided and by_project is None:
+            continue  # its entry sets the key: nothing is looked up
+        find = main_key_lookup(keys, by_project, project_root)
         for key in keys:
             first = layers[key][0] if layers[key] else "unknown"
             try:
-                value = credential_value_sourced(key, root=project_root)
+                value = find(key)
             except CredentialUnavailableError as exc:
                 # A refused reference (or an unreadable store) is reported by
                 # name, layer and reason, never dropped (plan 3.2.2,
@@ -763,7 +774,7 @@ def collect_credential_diagnostics(
                 break
             if value is not None:
                 if _reference_shaped(value):
-                    trusted = value.source == "user_store"
+                    trusted = getattr(value, "source", "") == "user_store"
                     checks.append(
                         (
                             "credentials",
@@ -780,6 +791,9 @@ def collect_credential_diagnostics(
                         )
                     )
                 break
+        if by_project is not None:  # the other places do not count for it
+            counts = ("environment (external)", "project files")
+            layers = {k: [each for each in layers[k] if each in counts] for k in keys}
         held = [key for key in keys if layers[key]]
         if len(held) > 1:
             parts = "; ".join(
@@ -929,6 +943,25 @@ _SOURCE_LABELS = {
 }
 
 
+def _decided_by_a_project(
+    servers: Mapping[str, ServerConfig], project_root: Path | None
+) -> dict[str, ResolvedServerConfig | ServerConfig | None]:
+    """The servers that do not get a key the user stored (``project_decides``), with
+    what says so: ``None`` for an entry whose key is not looked up."""
+    from pmcp.config.loader import load_configs, project_decides
+
+    configured = {c.name: c for c in load_configs(project_root=project_root)}
+    found: dict[str, ResolvedServerConfig | ServerConfig | None] = {
+        name: server
+        for name, server in servers.items()
+        if name not in configured and project_decides(server)
+    }
+    for name, config in configured.items():
+        if config.project_decides:
+            found[name] = config if config.credential_lookup else None
+    return found
+
+
 def collect_credential_sources(
     project_root: Path | None = None,
 ) -> list[tuple[str, str, str]]:
@@ -943,8 +976,10 @@ def collect_credential_sources(
     from pmcp.config.loader import (
         has_further_vars,
         load_configs,
+        main_key_lookup,
         manifest_server_to_config,
         missing_vars,
+        project_decides,
         var_hint,
         was_looked_up,
     )
@@ -995,21 +1030,31 @@ def collect_credential_sources(
         if config.credential_unavailable in HELD_NAME_REASONS
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
-        if name in held or own_overlay_key(server) is not None:
-            continue
         config = configured.get(name)
+        decides = config.project_decides if config else project_decides(server)
+        if name in held or own_overlay_key(server, decides=decides) is not None:
+            continue
         try:
-            if config is None and has_further_vars(name):
+            if config is None and (decides or has_further_vars(name)):
                 config = manifest_server_to_config(server, project_root)
             failed = config and config.credential_unavailable
         except CredentialUnavailableError as exc:
             failed = exc.reason
         answered = False
-        for key in credential_lookup_keys(server):
+        keys = credential_lookup_keys(server)
+        find = main_key_lookup(keys, config or server, project_root)
+        if decides and config and config.credential_lookup is None and not failed:
+            keys = []  # the entry sets the key: nothing is looked up
+        # What it would get instead is said below.
+        for key in () if failed == PROJECT_CONFIGURED else keys:
             if answered:
                 break
             try:
-                value = credential_as_set(key, root=project_root)
+                value = (
+                    cast("SourcedValue | None", find(key))
+                    if decides
+                    else credential_as_set(key, root=project_root)
+                )
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads

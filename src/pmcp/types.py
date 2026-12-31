@@ -122,7 +122,9 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
             "PMCP refuses to start the server. Either it could not determine the "
             "server's credential (for example its user store exists but cannot be "
             "read), and starts nothing without the credential or with a fallback "
-            "value; or the server's MCP config entry cannot be used "
+            "value; or the key it has is not for a server that a project "
+            "configures (project_configured); or the server's MCP config entry "
+            "cannot be used "
             "(command_required, entry_unusable, config_unreadable, "
             "overlay_reference_unused, url_not_set), and nothing "
             "else is started under its name."
@@ -725,6 +727,9 @@ class ResolvedServerConfig(BaseModel):
     #: A project's file says more about this server than its name, so the user's
     #: stored values of ``further_vars`` are not for it. Not serialized.
     project_decides: bool = Field(default=False, exclude=True)
+    #: Which of its variables the user's own overlay sets. They count as stored if
+    #: a project decides (``manifest.loader.users_overlay_vars``). Not serialized.
+    overlay_vars: frozenset[str] = Field(default=frozenset(), exclude=True)
     #: The ``further_vars`` that have a value which this server does not get, and
     #: why (never the value). Not serialized.
     unused_vars: dict[str, str] = Field(default_factory=dict, exclude=True)

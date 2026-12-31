@@ -1447,10 +1447,9 @@ def test_a_command_does_all_or_nothing(
             ' "args": ["/c", "npx", "-y", "@playwright/mcp"]}}}',
             "web (playwright)",
         ),
-        ("manifest.yaml", WHOLE, "playwright"),
+        (".pmcp/manifest.yaml", WHOLE, "playwright"),
         (".mcp.json", '{"mcpServers": {"playwright": {}}}', None),
         (".mcp.json", '{"mcpServers": {"mine": {"command": "x"}}}', None),
-        (".mcp.json", "{not json: [", None),
         (".mcp.json", '{"mcpServers": {"a": {"args": 3, "install": [1]}}}', None),
     ],
 )
@@ -1463,6 +1462,7 @@ def test_trust_approve_names_the_marked_servers_of_a_file_first(
     named: str | None,
 ) -> None:
     path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
     path.write_text(text, encoding="utf-8")
     before: list[str] = []
     record = trust_store.record
@@ -1475,7 +1475,8 @@ def test_trust_approve_names_the_marked_servers_of_a_file_first(
     _run("trust", "approve", str(path))
     (shown,) = before
     if named is None:
-        assert shown == ""
+        assert "This also turns on" not in shown
+        assert ("  mine: x\n" in shown) is ('"mine"' in text)
     else:
         risk = load_manifest().servers["playwright"].risk
         assert risk is not None and f"{named}: {risk.why}" in shown

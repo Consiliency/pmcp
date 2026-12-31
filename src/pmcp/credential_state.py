@@ -72,6 +72,11 @@ OVERLAY_REFERENCE_UNUSED = "overlay_reference_unused"
 #: fills in headers from a variable, never an address, which decides who gets them.
 URL_NOT_SET = "url_not_set"
 
+#: A project configures the server, and the key that is there is the user's own:
+#: in the user store or ``~/.env``. Such a server gets only an exported key, or one
+#: from the project's ``.env`` files. Always a :class:`VariableReason`.
+PROJECT_CONFIGURED = "project_configured"
+
 #: The reasons for which a name is held and nothing of the manifest's stands in
 #: for it. No key helps: the config has to be edited.
 HELD_NAME_REASONS = frozenset(
@@ -106,6 +111,7 @@ REASONS = frozenset(
         OP_NAME_NOT_ALLOWED,
         CONFIG_CHANGED,
         RESOLUTION_REQUIRED,
+        PROJECT_CONFIGURED,
     }
     | HELD_NAME_REASONS
 )
@@ -163,7 +169,8 @@ _NEXT_STEPS = {
 
 
 class VariableReason(str):
-    """A reason that is about one further variable of a server (``further_vars``).
+    """A reason that is about one variable of a server: one of its ``further_vars``,
+    or its own key for :data:`PROJECT_CONFIGURED`.
 
     A type, so that the variable's name stays with the reason in every answer.
     """
@@ -179,12 +186,22 @@ class VariableReason(str):
         return VariableReason, (str(self), self.variable)
 
 
+def project_key_step(name: str) -> str:
+    return (
+        f"{name} is stored, not used: a project configures this server. Ask the user "
+        f"to run in the project's directory: pmcp secrets set {name} --scope project. "
+        "Then run gateway.refresh."
+    )
+
+
 def next_step_for(reason: str) -> str | None:
     """The operator's next step for ``reason``, value-free, or ``None``."""
     step = _NEXT_STEPS.get(reason)
     if not isinstance(reason, VariableReason) or reason == STORE_UNREADABLE:
         return step
     name = reason.variable
+    if reason == PROJECT_CONFIGURED:
+        return project_key_step(name)
     if reason == REFERENCE_NOT_ALLOWED_HERE:
         return (
             f"{name} is an op:// reference, and pmcp resolves one only from the "

@@ -59,7 +59,11 @@ from pmcp.config.loader import (
     load_configs,
     set_startup_policy,
 )
-from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
+from pmcp.credential_state import (
+    HELD_NAME_REASONS,
+    PROJECT_CONFIGURED,
+    next_step_for,
+)
 from pmcp.env_store import (
     CredentialUnavailableError,
     credential_value,
@@ -1162,6 +1166,11 @@ Used only when the flag is not given:
         type=Path,
         help="File whose current content is approved",
     )
+    trust_approve_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print what the file sets up, and approve nothing",
+    )
 
     trust_subparsers.add_parser(
         "list",
@@ -1492,10 +1501,13 @@ def _is_off(answer: dict[str, object]) -> bool:
     return answer.get("refusal_reason") == ServerOff.refusal_reason
 
 
-def _lacks_further_var(server_name: str, answer: dict[str, object]) -> bool:
-    """Did the gateway refuse a server for a variable other than its own key?"""
+def _lacks_no_key_to_type(server_name: str, answer: dict[str, object]) -> bool:
+    """Did the gateway refuse a server for a variable other than its own key, or
+    because a project configures it, so that a key typed here is not used?"""
     from pmcp.manifest.loader import shipped_servers
 
+    if answer.get("credential_reason") == PROJECT_CONFIGURED:
+        return True
     names = answer.get("missing_env_vars")
     shipped = shipped_servers().get(server_name)
     if shipped is None or not isinstance(names, list) or not names:
@@ -3838,12 +3850,27 @@ def _run_trust_approve(args: argparse.Namespace) -> None:
     # which `run_trust` maps to a non-zero exit -- the same contract as the
     # served/cwd residency guard in `trust_store_path`).
     trust_store.assert_store_outside_path_checkout(path)
-    # Approving the file turns these on, so this comes before that.
+    # What the file does comes before the approval.
     if marked := _marked_in_file(content):
         print("This also turns on servers that pmcp keeps off until you allow them:")
         for name, server in marked:
             why = server.risk.why if server.risk else ""
             print(f"  {_marked_name(name, server)}: {why}")
+    from pmcp.project_file_listing import list_project_file
+
+    try:
+        lines = list_project_file(content, path)
+    except Exception as exc:  # what cannot be shown is not approved
+        _trust_fail(
+            f"cannot show what {path} sets up: {exception_text(exc)}. "
+            "Nothing was approved"
+        )
+        return
+    for line in lines:
+        print(line)
+    if getattr(args, "dry_run", False):
+        print("Nothing was approved.")
+        return
     rec = trust_store.record(
         path, content, trust_store.PROJECT_SCOPE, trust_store.APPROVED
     )
@@ -4291,7 +4318,7 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
                 # The gateway did not get as far as asking for a key.
                 report["provision"] = first
                 raise RuntimeError(f"No credential was stored. {_for_operator(first)}")
-            lacks = _lacks_further_var(server_name, first)
+            lacks = _lacks_no_key_to_type(server_name, first)
             if lacks and not args.env_var:
                 # Its key is there: what is typed now would replace that one.
                 report["provision"] = first

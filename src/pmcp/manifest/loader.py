@@ -540,14 +540,52 @@ def usable_key_env(
     return found
 
 
+def users_overlay_vars(server: Any) -> frozenset[str]:
+    """The key of *server* and its further variables that the operator's own
+    overlay sets: if a project decides about the server, they count as stored. The
+    names are also those of pmcp's own entry; the key has the one it is stored by."""
+    if server is None:
+        return frozenset()
+    entries = (server, shipped_servers().get(server.name, server))
+    names = {n for s in entries for n in (*child_credential_names(s), *s.further_vars)}
+    found = {
+        name
+        for name in names & {*server.extra_env}
+        if server.extra_env_sources.get(name) in OPERATOR_OVERLAYS
+        and is_usable_config_value(server.extra_env[name])
+    }
+    key = found & {*child_credential_names(server)}
+    return frozenset(found | {*credential_lookup_keys(server)[: len(key)]})
+
+
+def without_users_vars(server: Any) -> Any:
+    """*server*, about which a project decides, without :func:`users_overlay_vars`."""
+    held, sources = users_overlay_vars(server), server.extra_env_sources
+    env = {
+        name: value
+        for name, value in server.extra_env.items()
+        if name not in held or sources.get(name) not in OPERATOR_OVERLAYS
+    }
+    return replace(server, extra_env=env) if held else server
+
+
 def with_usable_key(
-    server: Any, *, resolves: bool | None = None, fill_generic: bool = True
+    server: Any,
+    *,
+    resolves: bool | None = None,
+    fill_generic: bool = True,
+    decides: bool | None = None,
 ) -> Any:
     """``server`` with :func:`usable_key_env` applied to what its overlays set.
     For any other server, only text for its key that is none is left out.
 
-    ``resolves``: by default what holds when no config file has the server.
+    ``resolves``, ``decides`` (``config.loader.project_decides``, and then without
+    the operator's key): by default what holds when no config file has the server.
     """
+    from pmcp.config.loader import project_decides
+
+    if project_decides(server) if decides is None else decides:
+        server = without_users_vars(server)
     generic = generic_env_var(server)
     if not generic:
         own = getattr(server, "env_var", None)
@@ -568,8 +606,9 @@ def with_usable_key(
     return replace(server, extra_env=env, extra_env_sources=sources)
 
 
-def own_overlay_key(server: Any) -> str | None:
-    """The key the operator's own overlay gives a server with a generic variable.
+def own_overlay_key(server: Any, *, decides: bool | None = None) -> str | None:
+    """The key the operator's own overlay gives a server with a generic variable,
+    unless a project ``decides`` about it (as for :func:`with_usable_key`).
 
     It wins over the store, as a key in the ``env`` of an MCP config entry does,
     and counts as the server's key at every gate. A project's overlay cannot
@@ -578,7 +617,7 @@ def own_overlay_key(server: Any) -> str | None:
     generic = generic_env_var(server)
     if not generic or getattr(server, "url", None):
         return None
-    return with_usable_key(server).extra_env.get(generic)
+    return with_usable_key(server, decides=decides).extra_env.get(generic)
 
 
 def operator_key(
@@ -1803,17 +1842,27 @@ def _replaced_with_key(
     """An overlay's entry ``new`` in the place of ``old``: one of a project with
     the key that the operator's own overlay gave ``old``.
 
-    An overlay replaces a whole entry, and without this the stored key would
-    silently take the place of the operator's. A later overlay of the operator
-    says itself which key it uses.
+    An overlay replaces a whole entry. The key is for an entry of the operator's
+    own config that runs another program, and says to the project's why it gets
+    none (:func:`users_overlay_vars`). A later overlay of the operator says itself
+    which key it uses.
     """
     env = _overlay_env(new, new.extra_env, origin, overlay)
     entry = _with_origin(replace(new, extra_env=env), origin)
     # A reference comes along, whoever may resolve it: the operator's own config
     # entry may.
     own = operator_key(old, resolves=True) if old is not None else None
-    if old is None or own is None or origin in OPERATOR_OVERLAYS:
+    if old is None or origin in OPERATOR_OVERLAYS:
         return entry
+    if own is None:
+        held = users_overlay_vars(old) & {*child_credential_names(entry)}
+        kept = {n: old.extra_env[n] for n in held & {*old.extra_env}}
+        given = {n: old.extra_env_sources[n] for n in kept}
+        return replace(
+            entry,
+            extra_env={**kept, **entry.extra_env},
+            extra_env_sources={**given, **entry.extra_env_sources},
+        )
     marking, keys = own
     generic = generic_env_var(entry)
     if generic == marking.generic:
@@ -1823,11 +1872,10 @@ def _replaced_with_key(
             env[name] = key
             sources[name] = old.extra_env_sources.get(written, "unknown")
         entry = replace(entry, extra_env=env, extra_env_sources=sources)
-    if operator_key(old) is not None and operator_key(entry) is None:
+    if operator_key(old) is not None:
         logger.warning(
             f"{overlay} replaces {_server_label(new.name)} with an entry that "
-            "cannot use the key your own overlay sets: it gets the stored key, if "
-            "there is one"
+            "cannot use the key your own overlay sets"
         )
     return entry
 
@@ -2310,7 +2358,11 @@ _OverlayDocument = tuple[
 
 
 def _parse_overlay_document(
-    path: Path, content: bytes, failures: list[str] | None = None
+    path: Path,
+    content: bytes,
+    failures: list[str] | None = None,
+    *,
+    project: bool = False,
 ) -> _OverlayDocument:
     """Parse overlay bytes, fail-soft. ``path`` is for messages only.
 
@@ -2330,6 +2382,9 @@ def _parse_overlay_document(
     ``server_version`` is the same kind of patch for ``version``: it pins an
     existing server's client without restating its install matrix, and it
     cannot create a server either (Consiliency/pmcp#294).
+
+    ``project``: the file is a project's. One that has ``mcpServers`` is an MCP
+    config, and approved as that, so no link makes an overlay of it.
     """
     try:
         data = load_yaml(content, source="manifest overlay")
@@ -2350,6 +2405,10 @@ def _parse_overlay_document(
         )
         if failures is not None:
             failures.append("not-a-mapping")
+        return {}, {}, {}, {}
+
+    if project and data.get("mcpServers"):
+        logger.warning(f"Skipping manifest overlay {path}: it has 'mcpServers'")
         return {}, {}, {}, {}
 
     servers: dict[str, ServerConfig] = {}
@@ -2893,7 +2952,9 @@ def _build_manifest(
                 overlay_clis,
                 overlay_server_env,
                 overlay_server_version,
-            ) = _parse_overlay_document(overlay_path, source.content, failures)
+            ) = _parse_overlay_document(
+                overlay_path, source.content, failures, project=label == "project"
+            )
             if failures:
                 cacheable = False
             if (

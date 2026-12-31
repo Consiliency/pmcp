@@ -573,6 +573,7 @@ _TEXTS_BY_FIELD = {
     ("manager", "self._schedule_cancelled_notification"): None,
     ("auth", "follow_up"): "next_step",
     ("credential_state", "_NEXT_STEPS"): "next_step",
+    ("credential_state", "return"): "next_step",
     ("errors", "ERROR_SUGGESTIONS"): "errors",
     ("provision_gate", "return"): "message",
     # A part of the refusal of a server that is off.

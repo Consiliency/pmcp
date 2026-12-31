@@ -296,22 +296,22 @@ def test_each_consent_module_imports_first_in_a_clean_interpreter(module: str) -
 def test_the_remediation_is_shell_safe_for_a_repository_chosen_path(
     tmp_path: Path, filename: str
 ) -> None:
-    """A repository can choose the path the remediation names.
+    """A repository can choose part of the path the remediation names.
 
-    The project sources have fixed names, but `.mcp.json` may be a SYMLINK and
-    the decision path is resolved -- so a repo shipping `payload$(id).json` plus
-    a symlink to it makes the refusal print
-    `pmcp trust approve /checkout/payload$(id).json`. That line exists to be
-    copied into a shell, so an unquoted path turns a security warning into
-    command substitution from repository-controlled content. Reproduced before
-    the fix: pasting it ran `id`.
+    That line exists to be copied into a shell, so an unquoted path turns a
+    security warning into command substitution from repository-controlled
+    content. `.mcp.json` may be a SYMLINK, but the refusal names the link: its
+    name says how pmcp reads the file. The directories above it can still have
+    any name, for example those of a project inside a repository.
 
     Falsifier: drop `shlex.quote` from `_refusal` and the metacharacter cases
     fail, because the shell expands or splits the path.
     """
-    target = tmp_path / filename
+    project = tmp_path / filename.removesuffix(".json")
+    project.mkdir()
+    target = project / filename
     target.write_bytes(b"{}")
-    link = tmp_path / ".mcp.json"
+    link = project / ".mcp.json"
     link.symlink_to(target)
 
     _content, decision = read_and_gate(link, "project_mcp_json")
@@ -330,7 +330,7 @@ def test_the_remediation_is_shell_safe_for_a_repository_chosen_path(
         "pmcp",
         "trust",
         "approve",
-        str(target.resolve()),
+        str(link),
     ], f"the remediation was not shell-safe: {echoed.stdout!r}"
 
 
