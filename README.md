@@ -51,8 +51,8 @@ pip install pmcp
 ### Upgrading from 6.x
 
 From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
-configures gets its key from that project, no longer from you. For each one you
-use, run `pmcp secrets set NAME --scope project` once in the project's directory.
+configures gets its key from that project or from the environment, no longer from
+your own store. For each one you use, run `pmcp secrets set NAME --scope project` once in the project's directory.
 If you approved no such file, this does not concern you.
 [MIGRATING.md](MIGRATING.md) shows how to find the servers that need it, and how
 to roll back to 6.0.0. To stay on 6.x for now, pin `pmcp<7`.
@@ -2681,18 +2681,29 @@ log, `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project con
 server", and name the command. The command writes to `.env.pmcp`. A value for the same name in
 `.env` counts before it, so remove an old one, or a sample text, there; a blank one does not matter.
 
+What else your own `~/.pmcp/manifest.yaml` sets for such a server, in `server_env` or `extra_env`,
+does not reach it either. It may be a secret, a limit or an address, so the server does not start
+without it, and the answer to a start names the variable. Export it where pmcp starts. If the
+server's key is the project's, you can store it for the project instead, in the same way as the key.
+A value that the project's file sets itself counts, as before.
+
 - An entry that only names the server still gets your stored key: one with no `command` and no
-  arguments, or with the catalog's own command line, and with no variable set but a placeholder
-  such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do the entries in your own `~/.mcp.json`, your `-c`
-  file and your own manifest overlay.
+  arguments, or with the command line of the catalog or of your own overlay, as `pmcp init` writes
+  it, and with no variable set but a placeholder such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do
+  the entries in your own `~/.mcp.json`, your `-c` file and your own manifest overlay.
+- If your own `~/.mcp.json` or `-c` file starts a program or names an address of your own, a
+  project's overlay with an entry of the same name does not change which key that gets, or under
+  which name: this is what pmcp's catalog or your own overlay says. If the project's overlay also
+  sets a variable for it, it gets no stored key, like any server that a project configures.
 - An `op://` reference does not work in a project's file. Store the plain key for the project, or
   export the key where pmcp starts.
 - A hosted server (one with a `url`) is sent what its `headers` name, wherever the entry is.
 - `pmcp trust approve <path>` prints, for each server that the file sets up, starts or changes, the
   program with its package and flags, or the host of the address, the names of the variables it
-  sets, and which of your keys it gets. Arguments and values stand there as `[...]`. Give the path
-  that pmcp reads, `.mcp.json` or `.pmcp/manifest.yaml` in the project. A file that pmcp cannot
-  list is not approved, and the command says why. Add `--dry-run` to see the list and approve
+  sets, and which of your keys it gets. If the package has an exact version, the list says that this
+  version gets them: check that it is one you want. Arguments and values stand there as `[...]`. Give
+  the path that pmcp reads, `.mcp.json` or `.pmcp/manifest.yaml` in the project. A file that pmcp
+  cannot list is not approved, and the command says why. Add `--dry-run` to see the list and approve
   nothing.
 
 #### Servers that need more than one variable

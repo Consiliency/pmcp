@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 
 from pydantic import SecretStr, ValidationError
 
@@ -230,14 +230,17 @@ def build_startup_observation_snapshot(
             startup_source=config.source,
         )
     for skipped in resolution.skipped:
+        missing, reason = skipped.missing_env_vars or [], skipped.credential_reason
+        if isinstance(reason, VariableReason) and reason == PROJECT_CONFIGURED:
+            missing = [reason.variable]
         snapshot[skipped.name] = StartupObservation(
             name=skipped.name,
             startup_policy="skipped",
             startup_source=skipped.source,
             startup_skip_reason=skipped.reason.value,
             startup_env_var=skipped.env_var,
-            missing_env_vars=skipped.missing_env_vars or [],
-            credential_reason=skipped.credential_reason,
+            missing_env_vars=missing,
+            credential_reason=reason,
             remedy=skipped.remedy,
         )
     return snapshot
@@ -1553,6 +1556,13 @@ def _settle_own_key(
     return _OwnKey(config, server, fills)
 
 
+def package_pins(command: str, args: Sequence[str]) -> set[str]:
+    """What the command line says about the package's version, but for ``latest``."""
+    bare = _args_without_pin(command, args)
+    pins = {re.sub("^(@|==)", "", a[len(b) :]) for a, b in zip(args, bare)}
+    return pins - {"", "latest"}
+
+
 def _pins_a_version(command: str, args: Sequence[str]) -> bool:
     """No other pin than an exact version or ``latest``? A tag or a range may be
     another version, and ``x.tgz`` or ``.`` a file."""
@@ -1560,9 +1570,7 @@ def _pins_a_version(command: str, args: Sequence[str]) -> bool:
     from pmcp.validation import is_valid_package_version
 
     exact = is_version if command == "uvx" else is_valid_package_version
-    bare = _args_without_pin(command, args)
-    pins = {re.sub("^(@|==)", "", a[len(b) :]) for a, b in zip(args, bare)}
-    return all(exact(pin) for pin in pins - {"", "latest"})
+    return all(map(exact, package_pins(command, args)))
 
 
 def _line(of: Any) -> list[str]:
@@ -1583,6 +1591,17 @@ def _said_by_project(
     return {**said, **own_env} if source == "project" else said
 
 
+_Listed = TypeVar("_Listed", bound="ManifestServerConfig | None")
+
+
+def listed_for(server: _Listed, config: ResolvedServerConfig | None) -> _Listed:
+    """The manifest's entry ``server`` as it counts for the configured entry of its
+    name, if there is one: THE answer to which key that gets, for every gate."""
+    from pmcp.manifest.loader import users_own
+
+    return users_own(server) if config is not None and config.own_program else server
+
+
 def project_decides(
     server: "ManifestServerConfig | None",
     own: McpServerConfig | None = None,
@@ -1591,9 +1610,10 @@ def project_decides(
     """Does a project's ``.mcp.json`` or overlay say more about the local server
     ``server`` than its name? THE rule for who gets what the user stored.
 
-    More is anything but the catalog's own command line, and its variables left
-    blank or a placeholder, which counts as not set. ``own``: the configured entry,
-    as its file has it, from ``source``.
+    More is anything but the command line of the catalog or of the user's own
+    overlay, and its variables left blank or a placeholder, which counts as not set.
+    ``own``: the configured entry, as its file has it, from ``source``; ``server`` is
+    then its :func:`listed_for`.
     """
     from pmcp.manifest.loader import is_usable_config_value, shipped_servers
 
@@ -1601,8 +1621,7 @@ def project_decides(
         return False
     if own is None and server.url:
         return False  # its headers name what it gets
-    runs_own = own is not None and own.command and source != "project"
-    if server.entry_origin == "project_overlay" and not runs_own:
+    if server.entry_origin == "project_overlay":
         return True
     catalogs = shipped_servers().get(server.name, server)
     if own is not None and source == "project":
@@ -1611,6 +1630,8 @@ def project_decides(
             named = _line(own) == _line(catalogs) and _pins_a_version(
                 own.command, own.args
             )
+            # ``pmcp init`` writes the line of the user's own overlay, if it has one.
+            named |= [own.command, *own.args] == [server.command, *server.args]
         if not named or own.cwd:
             return True
     known = {catalogs.env_var, catalogs.secret_key, *catalogs.further_vars}
@@ -1685,18 +1706,25 @@ def add_further_vars(
     own: LocalMcpServerConfig | None = None,
 ) -> None:
     """Give ``entry`` the further variables that pmcp's catalog lists for ``server``.
+    If a project decides about it, what else the user's own overlay sets for it is
+    held back in the same way.
 
     ``own``: the configured entry, as its file has it. One that runs another program
     gets only what is exported, and another argument may stand for a required one.
     """
-    from pmcp.manifest.loader import shipped_servers
+    from pmcp.manifest.loader import child_credential_names, shipped_servers
 
     shipped, run = shipped_servers().get(entry.name), entry.config
-    if server is None or shipped is None or not isinstance(run, LocalMcpServerConfig):
+    if server is None or not isinstance(run, LocalMcpServerConfig):
         return
+    if entry.project_decides:
+        others = entry.overlay_vars.difference(child_credential_names(server))
+        entry.further_vars = dict.fromkeys(sorted(others), False)
     replaced = server.entry_origin == "project_overlay"
-    listed = shipped.further_vars if replaced else server.further_vars
-    if not listed:
+    listed = shipped.further_vars if shipped and replaced else server.further_vars
+    if shipped is None or not listed:
+        if entry.further_vars and entry.credential_unavailable is None:
+            fill_further_vars(entry, project_root)
         return
     catalogs, runs = _line(shipped), _line(run)
     # The first word after ``-y``: with ``-p`` any program may follow.
@@ -1704,7 +1732,7 @@ def add_further_vars(
         [words[0], *words[2 if words[1:2] in (["-y"], ["--yes"]) else 1 :][:1]]
         for words in (catalogs, runs)
     )
-    entry.further_vars = {
+    entry.further_vars |= {
         name: need and runs == catalogs if same == package else None
         for name, need in listed.items()
     }
@@ -1782,7 +1810,8 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
                 raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
         except CredentialUnavailableError as exc:
             unread = exc.reason == STORE_UNREADABLE
-            if required or (unread and not shipped_servers()[config.name].env_var):
+            shipped = shipped_servers().get(config.name)
+            if required or (unread and not (shipped and shipped.env_var)):
                 raise CredentialUnavailableError(
                     VariableReason(exc.reason, name)
                 ) from None
@@ -1813,11 +1842,11 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
 
 def _key_from_project(config: ResolvedServerConfig) -> bool:
     """Is the server's main key from a project's file?"""
-    from pmcp.manifest.loader import shipped_servers
-
-    key = shipped_servers()[config.name].env_var or ""
-    kind = config.credential_sources.get(key)
-    return kind in ("project_files", "auth_connect_project")
+    return any(
+        kind in ("project_files", "auth_connect_project")
+        for name, kind in config.credential_sources.items()
+        if name not in config.further_vars
+    )
 
 
 def has_further_vars(name: str) -> bool:
@@ -1854,13 +1883,18 @@ def missing_vars(config: ResolvedServerConfig) -> list[str]:
 
 def var_hint(config: ResolvedServerConfig, name: str) -> str:
     """What the user does about the ``name`` of :func:`missing_vars`."""
-    if config.project_decides and not _key_from_project(config):
+    from pmcp.env_store import repository_may_supply
+
+    projects = _key_from_project(config) and repository_may_supply(name)
+    if config.project_decides and not projects:
         # The project's files count only for a server whose own key they have.
         stored = "stored, not used" if is_held_back(config, name) else "not set"
         return (
             f"{name} is {stored}: a project configures this server. Ask the user to "
             "export it where the gateway starts."
         )
+    if is_held_back(config, name):
+        return project_key_step(name)
     return store_hint(name, "project" if _key_from_project(config) else "user")
 
 
@@ -1871,8 +1905,8 @@ def store_hint(name: str, scope: str) -> str:
 
 def is_store_hint(text: str) -> bool:
     """Is ``text``, as a whole, what :func:`var_hint` or ``project_key_step`` says
-    about a variable? Then nothing in it is from a server or a user, but for the
-    name of a key that a project's entry names itself."""
+    about a variable? Then nothing in it is from a server or a user, but for a name
+    that a project's entry or the user's own overlay has itself."""
     from pmcp.manifest.loader import credential_lookup_keys, shipped_servers
 
     found = re.search(r"pmcp secrets set ([A-Z][A-Z0-9_]*) --scope project", text)
@@ -2072,6 +2106,7 @@ def load_configs(
         own_overlay_key,
         usable_key_env,
         users_overlay_vars,
+        users_own,
         with_declared_names,
         withheld_env_vars,
         without_users_vars,
@@ -2105,6 +2140,17 @@ def load_configs(
 
     hosted = _hosted_servers(manifest_servers or {})
 
+    def own_program(config: McpServerConfig, source: str) -> bool:
+        runs = isinstance(config, RemoteMcpServerConfig) or bool(config.command)
+        return source != "project" and runs
+
+    def listed_as(
+        name: str, config: McpServerConfig, source: str
+    ) -> "ManifestServerConfig | None":
+        """:func:`listed_for`, before the entry is resolved."""
+        listed = (manifest_servers or {}).get(name)
+        return users_own(listed) if own_program(config, source) else listed
+
     def held(
         name: str,
         source: ConfigSourceName,
@@ -2133,10 +2179,12 @@ def load_configs(
         for name in names:
             lost.setdefault(name, source)
 
-    def note_hidden_key(name: str, config: McpServerConfig, path: Path) -> None:
+    def note_hidden_key(
+        name: str, config: McpServerConfig, source: ConfigSourceName, path: Path
+    ) -> None:
         """An entry not used because an earlier file has the name: said aloud if
         it holds the key of a server that acts on a live account."""
-        listed = manifest_servers.get(name) if manifest_servers else None
+        listed = listed_as(name, config, source)
         generic = generic_env_var(listed)
         if not generic or not isinstance(config, LocalMcpServerConfig):
             return
@@ -2186,12 +2234,13 @@ def load_configs(
             # manifest is unavailable; the overlay check normally skips such an
             # entry long before this point.
             unavailable: str | None = None
-            listed = manifest_servers.get(name) if manifest_servers else None
+            listed = listed_as(name, config, source)
             if normalized.env:
                 normalized = normalized.model_copy()
                 normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
-            decides = project_decides(listed, config, source)
+            # As it runs: a relative program is one of the file's own directory.
+            decides = project_decides(listed, normalized, source)
             overlay_vars = users_overlay_vars(listed)
             key_lookup, keyless = credentials, False
             if decides and listed is not None:
@@ -2272,6 +2321,7 @@ def load_configs(
                 else (),
                 key_argument=_key_argument(listed, local_merged.args),
                 project_decides=decides and not keyless,
+                own_program=own_program(config, source),
                 overlay_vars=overlay_vars,
             )
             entry.credential_unavailable = unavailable  # with the variable's name
@@ -2301,9 +2351,10 @@ def load_configs(
             config=resolved_config,
             auth_check_refused=_refused_auth_check(name, config),
             trust_tool_hints=trusted_hints,
+            own_program=own_program(config, source),
         )
         entry.credential_unavailable = _static_reference_failure(entry)
-        listed = manifest_servers.get(name) if manifest_servers else None
+        listed = listed_as(name, config, source)
         if listed is not None:
             _add_manifest_headers(listed, entry)
             env_is_ignored = '"env"' in config.other_fields and any(
@@ -2392,7 +2443,7 @@ def load_configs(
                     logger.debug(
                         f"Skipping user server '{name}' - already defined in project config"
                     )
-                    note_hidden_key(name, config, user_path)
+                    note_hidden_key(name, config, "user", user_path)
         hidden = _names_hidden_by(user_path, user_config, hosted)
         note_unusable("user", user_path, user_config, hidden)
 
@@ -2430,7 +2481,7 @@ def load_configs(
                         configs.append(resolved)
                         seen_servers.add(name)
                 else:
-                    note_hidden_key(name, config, resolved_custom_path)
+                    note_hidden_key(name, config, "custom", resolved_custom_path)
         hidden = _names_hidden_by(resolved_custom_path, custom_config, hosted)
         note_unusable("custom", resolved_custom_path, custom_config, hidden)
 
@@ -3853,7 +3904,7 @@ def resolve_startup_configs(
             # genuinely-required, credential-less configured duplicate reach
             # eager_configs with no MISSING_AUTH check at all (Consiliency/pmcp#114
             # board review finding 1).
-            manifest_server=manifest_by_name.get(config.name),
+            manifest_server=listed_for(manifest_by_name.get(config.name), config),
         )
 
     for name, server in manifest_by_name.items():

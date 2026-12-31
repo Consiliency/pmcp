@@ -1133,7 +1133,7 @@ async def check_api_key(
             the legacy key (Consiliency/pmcp#487)
     """
     _check_main_key(server_config, project_root)
-    if not has_further_vars(server_config.name):
+    if not (has_further_vars(server_config.name) or project_decides(server_config)):
         return
     try:
         spawn = _install_spawn_config(server_config, project_root)

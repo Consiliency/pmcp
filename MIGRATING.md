@@ -55,7 +55,8 @@ you did for 7.0 can stay. Only the Skills pin is another one for each version: t
    ```
 
    The first lists, under `unavailable_servers`, each server that 7.0.0 does not start, with the
-   command to run. The second approves nothing. It shows what the file sets up, and which keys each
+   command to run. It names one missing value per server at a time, so run it again after step 2,
+   until it lists none. The second approves nothing. It shows what the file sets up, and which keys each
    server gets. For a manifest overlay, give `.pmcp/manifest.yaml`. Both look at the variables of
    your shell: a key that only the gateway's service exports is not seen here, but still counts.
 
@@ -160,7 +161,7 @@ stays approved.
 - a server address in which there is no host.
 
 pmcp also no longer uses a project's `.pmcp/manifest.yaml` that has `mcpServers` in it, and logs a
-warning. The command refuses such a file, or says that it sets up no server.
+warning. The command refuses such a file.
 
 **What to do.** Give the command the path that pmcp reads, also if that is a link:
 

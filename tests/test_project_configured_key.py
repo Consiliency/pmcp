@@ -735,7 +735,7 @@ def test_the_approval_shows_what_an_overlay_sets_up(box: Box) -> None:
         ],
         "sentry": [
             "npx -y @sentry/mcp-server@1.2.3",
-            "gets your stored SENTRY_AUTH_TOKEN",
+            "gets your stored SENTRY_AUTH_TOKEN (version 1.2.3)",
         ],
     }
 
@@ -931,8 +931,13 @@ def test_a_file_that_says_two_things_is_not_approved(
         ".mcp.json": [overlay, auto | overlay, {"mcpServers": {}} | overlay],
         OVERLAY: [config | overlay],
     }
-    for document in documents.get(name, [config, overlay]):
-        path.write_text(json.dumps(document))
+    texts = [
+        json.dumps(document) for document in documents.get(name, [config, overlay])
+    ]
+    if name == OVERLAY:
+        texts += [yaml.safe_dump(document) for document in (config, config | overlay)]
+    for text in texts:
+        path.write_text(text)
         with pytest.raises(SystemExit) as stop:
             _approve(path)
         assert stop.value.code == 1
