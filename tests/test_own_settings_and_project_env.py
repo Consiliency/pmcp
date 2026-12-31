@@ -380,11 +380,11 @@ def test_the_files_of_the_project_that_was_asked_for_count(
     box: Box, tmp_path: Path
 ) -> None:
     """Not those of the working directory."""
-    _have(box, "~/.env", KEYS["grafana"])
     _projects(box, *_all_names("grafana"))
     other = tmp_path / "other"
     other.mkdir()
     box.monkeypatch.chdir(other)
+    _have(box, "~/.env", KEYS["grafana"])
     assert _given(box, "grafana") == {*_all_names("grafana")}
 
 

@@ -2422,7 +2422,7 @@ def load_configs(
             overlay_vars = users_overlay_vars(listed)
             own_settings = has_own_settings(listed, decides, project_root, normalized)
             key_lookup, keyless = credentials, False
-            if own_settings or (not decides and has_users_key(name, project_root)):
+            if own_settings or has_users_key(name, project_root):
                 key_lookup = _only_a_projects_key(name, project_root)
             if decides and listed is not None:
                 listed = without_users_vars(listed)
