@@ -628,7 +628,9 @@ GRID_COVERAGE = {
     # Which project's files count for a further variable: tests/test_further_vars.py.
     "pmcp.config.loader:fill_further_vars": "startup config",
     "pmcp.config.loader:_credential_value_for": "startup config",
-    "pmcp.config.loader:load_configs": "startup config",
+    # The one lookup of a key that a project may not get: main_key_lookup and
+    # catalog_key_lookup return it, and load_configs uses it for each entry.
+    "pmcp.config.loader:_key_lookup": "startup config",
     "pmcp.config.loader:manifest_server_to_config": "startup config",
     "pmcp.config.loader:with_current_credential": "lifecycle connect",
     "pmcp.tools.handlers:GatewayTools._check_api_key_available": "credential check",
@@ -636,8 +638,8 @@ GRID_COVERAGE = {
     # raise a typed failure for the resolver to contain (Consiliency/pmcp#487).
     "pmcp.tools.handlers:GatewayTools._credential_present": "config_status availability",
     # The lifecycle resolver's availability walk and its typed-state query.
-    # _check_any_api_key_available and _credential_unavailable_reason use this.
-    "pmcp.tools.handlers:GatewayTools._key_lookup": "lifecycle connect",
+    "pmcp.tools.handlers:GatewayTools._check_any_api_key_available": "lifecycle connect",
+    "pmcp.tools.handlers:GatewayTools._credential_unavailable_reason": "lifecycle connect",
     "pmcp.env_store:credential_unavailable_reason": "lifecycle connect",
     "pmcp.cli_commands.doctor:collect_credential_diagnostics": "doctor credentials",
     "pmcp.cli_commands.doctor:collect_credential_sources": "doctor sources",

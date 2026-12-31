@@ -3229,7 +3229,7 @@ async def run_upgrade(args: argparse.Namespace) -> None:
         print(f"error: unsupported --method={method}", file=sys.stderr)
         sys.exit(2)
 
-    if getattr(args, "dry_run", False):
+    if args.dry_run:
         print(f"[dry-run] would run: {' '.join(cmd)}")
         return
 
@@ -3858,7 +3858,15 @@ def _run_trust_approve(args: argparse.Namespace) -> None:
             print(f"  {_marked_name(name, server)}: {why}")
     from pmcp.project_file_listing import list_project_file
 
-    for line in list_project_file(content, path):
+    try:
+        lines = list_project_file(content, path)
+    except Exception as exc:  # what cannot be shown is not approved
+        _trust_fail(
+            f"cannot show what {path} sets up: {exception_text(exc)}. "
+            "Nothing was approved"
+        )
+        return
+    for line in lines:
         print(line)
     if getattr(args, "dry_run", False):
         print("Nothing was approved.")

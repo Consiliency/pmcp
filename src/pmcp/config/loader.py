@@ -1530,7 +1530,9 @@ def _settle_own_key(
     resolves = opted_in or not catalogs or reads_references(line)
     given = config.env or {}
     env = usable_key_env(listed, given, resolves=resolves, fill_generic=not exported)
-    server = with_usable_key(listed, resolves=resolves, fill_generic=not exported)
+    server = with_usable_key(
+        listed, resolves=resolves, fill_generic=not exported, decides=False
+    )
     if exported and generic in given and generic not in {**server.extra_env, **env}:
         env[generic] = given[generic]  # as written: it hides the exported one
     has = {**server.extra_env, **env}
@@ -1617,16 +1619,34 @@ def project_decides(
 
 
 def main_key_lookup(
-    keys: Sequence[str], decides: bool, project_root: Path | None
+    keys: Sequence[str],
+    of: "ResolvedServerConfig | ManifestServerConfig | None",
+    project_root: Path | None,
 ) -> Callable[[str], str | None]:
-    """The lookup for a server's own key, which is stored under one of ``keys``:
-    THE one for every start, gate and answer.
+    """The lookup for the own key of the server ``of``, which is stored under one of
+    ``keys``: THE one for every start, gate and answer.
 
-    ``decides`` (:func:`project_decides`): such a server gets a key that is exported,
-    else one from the project's own ``.env`` files, which then count before the
-    user's. One of the user's is never used: a lookup that finds only that raises
-    :class:`CredentialUnavailableError` with ``PROJECT_CONFIGURED`` and its name.
+    If a project decides about the server (:func:`project_decides`), it gets a key
+    that is exported, else one from the project's own ``.env`` files, which then
+    count before the user's. One of the user's is never used, stored or in their own
+    overlay: a lookup that finds only that raises :class:`CredentialUnavailableError`
+    with ``PROJECT_CONFIGURED`` and its name.
     """
+    from pmcp.manifest.loader import users_overlay_vars
+
+    if isinstance(of, ResolvedServerConfig):
+        return _key_lookup(keys, of.project_decides, of.overlay_vars, project_root)
+    held = users_overlay_vars(of)
+    return _key_lookup(keys, project_decides(of), held, project_root)
+
+
+def _key_lookup(
+    keys: Sequence[str],
+    decides: bool,
+    held: Collection[str],
+    project_root: Path | None,
+) -> Callable[[str], str | None]:
+    """:func:`main_key_lookup`. ``held``: what the user's own overlay sets."""
     find = _credential_value_for(project_root)
     if not decides:
         return find
@@ -1635,19 +1655,21 @@ def main_key_lookup(
     def projects(key: str) -> str | None:
         if environment_holds(key) == "external":
             return find(key)
-        return credential_value_sourced(key, environ=False, root=project_root)
+        return credential_value_sourced(
+            key, environ=False, root=project_root, past_blank=True
+        )
 
     def lookup(key: str) -> str | None:
         if (value := projects(key)) or any(map(projects, keys)):
             return value
         for name in keys:
             try:
-                held = find(name)
+                users = name in held or find(name)
             except CredentialUnavailableError as exc:
                 if exc.reason == STORE_UNREADABLE:
                     raise
-                held = name
-            if held:
+                users = name
+            if users:
                 raise CredentialUnavailableError(
                     VariableReason(PROJECT_CONFIGURED, name)
                 )
@@ -1724,6 +1746,8 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
     from pmcp.secret_refs import is_reference_shaped
 
     def stored(name: str) -> bool:
+        if name in config.overlay_vars:
+            return True
         try:
             value = credential_value_sourced(
                 name, startup_files=False, root=project_root
@@ -1748,7 +1772,11 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
         projects = _key_from_project(config) and not exported
         try:
             value = credential_value_sourced(
-                name, environ=not projects, startup_files=projects, root=project_root
+                name,
+                environ=not projects,
+                startup_files=projects,
+                root=project_root,
+                past_blank=True,
             )
             if (exported or projects) and is_reference_shaped(value):
                 raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
@@ -1761,7 +1789,7 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
             unused = f"not used: credential_unavailable ({exc.reason})"
             why = f"does not get {name}: credential_unavailable ({exc.reason})"
         else:
-            if value is None and config.project_decides and projects and stored(name):
+            if value is None and config.project_decides and stored(name):
                 unused = _PROJECT_DECIDES
             elif value is None and projects and stored(name):
                 unused = _PROJECTS_KEY
@@ -1837,23 +1865,22 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
 
 
 def _store_hint(name: str, scope: str) -> str:
-    return f"Ask the user to run: pmcp secrets set {name} --scope {scope}"
+    where = " in the project's directory" if scope == "project" else ""
+    return f"Ask the user to run{where}: pmcp secrets set {name} --scope {scope}"
 
 
 def is_store_hint(text: str) -> bool:
     """Is ``text``, as a whole, what :func:`var_hint` or ``project_key_step`` says
-    about a variable of pmcp's catalog? Then nothing in it is from a server or a
-    user."""
+    about a variable? Then nothing in it is from a server or a user, but for the
+    name of a key that a project's entry names itself."""
     from pmcp.manifest.loader import credential_lookup_keys, shipped_servers
 
-    return any(
-        text
-        in (
-            *(_store_hint(name, s) for s in ("user", "project")),
-            project_key_step(name),
-        )
+    found = re.search(r"pmcp secrets set ([A-Z][A-Z0-9_]*) --scope project", text)
+    return (found is not None and text == project_key_step(found[1])) or any(
+        text == _store_hint(name, scope)
         for server in shipped_servers().values()
         for name in (*server.further_vars, *credential_lookup_keys(server))
+        for scope in ("user", "project")
     )
 
 
@@ -2044,8 +2071,10 @@ def load_configs(
         generic_env_var,
         own_overlay_key,
         usable_key_env,
+        users_overlay_vars,
         with_declared_names,
         withheld_env_vars,
+        without_users_vars,
     )
     from pmcp.secret_refs import is_reference_shaped
 
@@ -2162,18 +2191,20 @@ def load_configs(
                 normalized = normalized.model_copy()
                 normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
-            overlay_key = None if opted_in else own_overlay_key(listed)
             decides = project_decides(listed, config, source)
+            overlay_vars = users_overlay_vars(listed)
             key_lookup, keyless = credentials, False
             if decides and listed is not None:
-                key_lookup = main_key_lookup(
-                    credential_lookup_keys(listed), True, project_root
+                listed = without_users_vars(listed)
+                key_lookup = _key_lookup(
+                    credential_lookup_keys(listed), True, overlay_vars, project_root
                 )
                 # It signs in by OAuth: no key is looked up, and none is missing.
                 keyless = _is_plain_mcp_remote(
                     listed, held(name, source, "", normalized)
                 )
                 key_lookup = _no_credentials if keyless else key_lookup
+            overlay_key = None if opted_in else own_overlay_key(listed, decides=False)
             normalized, listed, fills = _settle_own_key(
                 normalized, listed, opted_in, project_root
             )
@@ -2184,7 +2215,7 @@ def load_configs(
                 entry.auth_check_refused = _refused_auth_check(name, config)
                 return entry
             defaults = manifest_servers
-            if listed is not None and fills is not None:
+            if listed is not None:
                 defaults = {name: listed}
             merge_sources: dict[str, str] = {}
             defaults_merged = True
@@ -2241,6 +2272,7 @@ def load_configs(
                 else (),
                 key_argument=_key_argument(listed, local_merged.args),
                 project_decides=decides and not keyless,
+                overlay_vars=overlay_vars,
             )
             entry.credential_unavailable = unavailable  # with the variable's name
             if entry.credential_unavailable is None:
@@ -2669,11 +2701,11 @@ def provisioned_registry_usable() -> bool:
 
 
 def startup_skip_level(skipped: StartupSkip) -> int:
-    """The level of that line: a warning when only an edit of the entry helps
-    and nothing else would tell the operator why the server stopped working."""
+    """The level of that line: a warning when only the operator can help and
+    nothing else would tell them why the server stopped working."""
     # The load warned about an unusable entry or file, with what is wrong.
-    held = skipped.credential_reason in (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED)
-    return logging.WARNING if held else logging.INFO
+    told = (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED, PROJECT_CONFIGURED)
+    return logging.WARNING if skipped.credential_reason in told else logging.INFO
 
 
 def log_startup_skips(
@@ -2817,11 +2849,12 @@ def _manifest_server_to_config(
     from pmcp.manifest.loader import (
         found_server_keys,
         own_overlay_key,
+        users_overlay_vars,
         with_usable_key,
         withheld_env_vars,
     )
 
-    server = with_usable_key(server)
+    listed, server = server, with_usable_key(server)
     lookup: CredentialLookup | None = None
     fallback: CredentialFallback | None = None
     found_keys = found_server_keys(server)
@@ -2936,7 +2969,8 @@ def _manifest_server_to_config(
         withheld_env=withheld_env_vars(server, server.command, server.args),
         found=found_keys is not None,
         key_argument=_key_argument(server, server.args),
-        project_decides=project_decides(server),
+        project_decides=project_decides(listed),
+        overlay_vars=users_overlay_vars(listed),
     )
     add_further_vars(resolved, server, project_root)
     if looked_up and lookup is not None:
@@ -3219,7 +3253,7 @@ def with_current_credential(
         config.credential_unavailable = _static_reference_failure(config)
         return config, len(values) == len(lookup.env_vars)
     if lookup is not None:
-        find = main_key_lookup(lookup.keys, config.project_decides, project_root)
+        find = main_key_lookup(lookup.keys, config, project_root)
         for key in lookup.keys:
             value = find(key) or None
             if value:
@@ -3346,8 +3380,7 @@ def catalog_key_lookup(
     """:func:`main_key_lookup` for a server without an entry of the user's."""
     from pmcp.manifest.loader import credential_lookup_keys
 
-    keys = credential_lookup_keys(server)
-    return main_key_lookup(keys, project_decides(server), project_root)
+    return main_key_lookup(credential_lookup_keys(server), server, project_root)
 
 
 def manifest_server_to_config(
@@ -3726,7 +3759,9 @@ def resolve_startup_configs(
             # must not refuse an entry that never depends on it
             # (Consiliency/pmcp#489 round 1, ASTRA-1).
             auth_available = False
-            if source == "configured":
+            # One about which a project decides is asked for by its config too:
+            # by name, the user's stores would answer (:func:`main_key_lookup`).
+            if source == "configured" or config.project_decides:
                 own_env = _local_env(config) or {}
                 auth_available = any(
                     is_usable_config_value(own_env.get(key))

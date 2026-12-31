@@ -46,6 +46,14 @@ def trust_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path
     yield home
 
 
+def project_file(tmp_path: Path, content: bytes) -> Path:
+    """A file that pmcp reads: `approve` shows it first, and refuses any other."""
+    path = tmp_path / "project" / ".mcp.json"
+    path.parent.mkdir()
+    path.write_bytes(content)
+    return path
+
+
 def run_cli(*argv: str) -> None:
     """Run one ``pmcp`` invocation exactly as ``main()`` would dispatch it."""
     with patch("sys.argv", ["mcp-gateway", *argv]):
@@ -75,8 +83,7 @@ def test_approve_records_the_file_and_makes_its_content_approved(
     trust_home: Path, tmp_path: Path
 ) -> None:
     """`approve` writes a record the store's own predicate then honours."""
-    target = tmp_path / "server.json"
-    target.write_bytes(b'{"ok": true}')
+    target = project_file(tmp_path, b'{"ok": true}')
 
     run_cli("trust", "approve", str(target))
 
@@ -92,17 +99,16 @@ def test_approve_replaces_the_record_when_the_file_changes(
     trust_home: Path, tmp_path: Path
 ) -> None:
     """Re-approving edited content replaces the digest; it does not append."""
-    target = tmp_path / "server.json"
-    target.write_bytes(b"first")
+    target = project_file(tmp_path, b'{"autoStart": []}')
     run_cli("trust", "approve", str(target))
 
-    target.write_bytes(b"second")
+    target.write_bytes(b'{"mcpServers": {}}')
     run_cli("trust", "approve", str(target))
 
     records = trust_store.list_records()
     assert len(records) == 1
-    assert trust_store.is_approved(target, b"second") is True
-    assert trust_store.is_approved(target, b"first") is False
+    assert trust_store.is_approved(target, b'{"mcpServers": {}}') is True
+    assert trust_store.is_approved(target, b'{"autoStart": []}') is False
 
 
 def test_approve_on_a_missing_file_exits_non_zero_and_records_nothing(
@@ -123,13 +129,10 @@ def test_approve_records_the_absolute_path_for_a_relative_argument(
     trust_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store is keyed on the resolved path however the operator spelled it."""
-    work = tmp_path / "work"
-    work.mkdir()
-    target = work / "server.json"
-    target.write_bytes(b"payload")
-    monkeypatch.chdir(work)
+    target = project_file(tmp_path, b"{}")
+    monkeypatch.chdir(target.parent)
 
-    run_cli("trust", "approve", "server.json")
+    run_cli("trust", "approve", ".mcp.json")
 
     records = trust_store.list_records()
     assert [rec.absolute_path for rec in records] == [target.resolve()]
@@ -139,8 +142,7 @@ def test_list_names_the_path_and_the_decision(
     trust_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`list` is the operator's read of the store, so it must print both."""
-    target = tmp_path / "server.json"
-    target.write_bytes(b"payload")
+    target = project_file(tmp_path, b"{}")
     run_cli("trust", "approve", str(target))
     capsys.readouterr()
 
@@ -166,23 +168,21 @@ def test_revoke_removes_the_record_so_the_content_is_no_longer_approved(
     trust_home: Path, tmp_path: Path
 ) -> None:
     """`revoke` returns the path to absent, which `is_approved` reports as False."""
-    target = tmp_path / "server.json"
-    target.write_bytes(b"payload")
+    target = project_file(tmp_path, b"{}")
     run_cli("trust", "approve", str(target))
-    assert trust_store.is_approved(target, b"payload") is True
+    assert trust_store.is_approved(target, b"{}") is True
 
     run_cli("trust", "revoke", str(target))
 
     assert trust_store.list_records() == []
-    assert trust_store.is_approved(target, b"payload") is False
+    assert trust_store.is_approved(target, b"{}") is False
 
 
 def test_revoke_of_an_unrecorded_path_exits_non_zero_and_keeps_other_records(
     trust_home: Path, tmp_path: Path
 ) -> None:
     """Revoking nothing reports failure rather than a misleading success."""
-    approved = tmp_path / "approved.json"
-    approved.write_bytes(b"payload")
+    approved = project_file(tmp_path, b"{}")
     run_cli("trust", "approve", str(approved))
 
     with pytest.raises(SystemExit) as exc_info:

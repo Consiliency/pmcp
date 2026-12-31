@@ -740,17 +740,20 @@ def collect_credential_diagnostics(
                 "duplicate-credential checks below cannot see them.",
             )
         )
-    by_project = _configured_by_a_project(servers, project_root)
+    decided = _decided_by_a_project(servers, project_root)
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
-        if not keys or own_overlay_key(server) is not None:
+        if not keys or own_overlay_key(server, decides=name in decided) is not None:
             continue
         label = _manifest_name(name)
         layers = {
             key: credential_layers(key, root=project_root, tenants=tenants)
             for key in keys
         }
-        find = main_key_lookup(keys, name in by_project, project_root)
+        by_project = decided.get(name)
+        if name in decided and by_project is None:
+            continue  # its entry sets the key: nothing is looked up
+        find = main_key_lookup(keys, by_project, project_root)
         for key in keys:
             first = layers[key][0] if layers[key] else "unknown"
             try:
@@ -788,7 +791,7 @@ def collect_credential_diagnostics(
                         )
                     )
                 break
-        if name in by_project:  # the other places do not count for it
+        if by_project is not None:  # the other places do not count for it
             counts = ("environment (external)", "project files")
             layers = {k: [each for each in layers[k] if each in counts] for k in keys}
         held = [key for key in keys if layers[key]]
@@ -940,19 +943,23 @@ _SOURCE_LABELS = {
 }
 
 
-def _configured_by_a_project(
+def _decided_by_a_project(
     servers: Mapping[str, ServerConfig], project_root: Path | None
-) -> set[str]:
-    """The servers that do not get a key the user stored (``project_decides``)."""
+) -> dict[str, ResolvedServerConfig | ServerConfig | None]:
+    """The servers that do not get a key the user stored (``project_decides``), with
+    what says so: ``None`` for an entry whose key is not looked up."""
     from pmcp.config.loader import load_configs, project_decides
 
     configured = {c.name: c for c in load_configs(project_root=project_root)}
-    decided = {name for name, config in configured.items() if config.project_decides}
-    return decided | {
-        name
+    found: dict[str, ResolvedServerConfig | ServerConfig | None] = {
+        name: server
         for name, server in servers.items()
         if name not in configured and project_decides(server)
     }
+    for name, config in configured.items():
+        if config.project_decides:
+            found[name] = config if config.credential_lookup else None
+    return found
 
 
 def collect_credential_sources(
@@ -1023,10 +1030,10 @@ def collect_credential_sources(
         if config.credential_unavailable in HELD_NAME_REASONS
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
-        if name in held or own_overlay_key(server) is not None:
-            continue
         config = configured.get(name)
         decides = config.project_decides if config else project_decides(server)
+        if name in held or own_overlay_key(server, decides=decides) is not None:
+            continue
         try:
             if config is None and (decides or has_further_vars(name)):
                 config = manifest_server_to_config(server, project_root)
@@ -1035,7 +1042,9 @@ def collect_credential_sources(
             failed = exc.reason
         answered = False
         keys = credential_lookup_keys(server)
-        find = main_key_lookup(keys, decides, project_root)
+        find = main_key_lookup(keys, config or server, project_root)
+        if decides and config and config.credential_lookup is None and not failed:
+            keys = []  # the entry sets the key: nothing is looked up
         # What it would get instead is said below.
         for key in () if failed == PROJECT_CONFIGURED else keys:
             if answered:

@@ -1199,7 +1199,9 @@ def test_a_further_reference_that_cannot_be_resolved_is_named(
 @ONLY_A_FURTHER_ONE
 @pytest.mark.parametrize("scope", ["user", "project"])
 def test_status_prints_pmcps_own_command(name: str, scope: str) -> None:
-    hint = f"Ask the user to run: pmcp secrets set {REQUIRED[name]} --scope {scope}"
+    where = " in the project's directory" if scope == "project" else ""
+    run = f"pmcp secrets set {REQUIRED[name]} --scope {scope}"
+    hint = f"Ask the user to run{where}: {run}"
     entry = {"name": name, "auth_state": "missing_auth", "next_step": hint}
     shown = cli._sanitize_cli_payload({"servers": [entry]})["servers"][0]
     assert shown == entry

@@ -533,8 +533,9 @@ logs a warning at the start. `/health` and `/metrics` answer at every address.
   `.mcp-gateway-policy.yaml` (or `.json`) checked into a repository is **not**
   trusted until you approve it with `pmcp trust approve <absolute path>`; until then it is
   ignored, and approval is keyed to the file's exact bytes, so editing an
-  approved file revokes the approval. The command prints what the file sets up;
-  with `--dry-run` it does only that. See the *v13 trust boundary* section of
+  approved file revokes the approval. The command prints what the file sets up,
+  and approves no file for which it cannot; with `--dry-run` it only prints. See
+  the *v13 trust boundary* section of
   [`SECURITY.md`](SECURITY.md) for the full model.
 - Secrets you export in the shell that starts PMCP are inherited by child MCP
   server processes; protect them accordingly. Keys that PMCP itself loads from a
@@ -2262,7 +2263,8 @@ Notes:
   The exception is a server whose manifest entry has `env_var_generic: true` (in
   the catalog `square` and `line`): a key in your own overlay, under its
   `env_var` or its `secret_key`, wins over the store and is enough for all of
-  these, as it is in an MCP config entry. For `square` and `line`, a project's
+  these, as it is in an MCP config entry, unless a project configures the server.
+  For `square` and `line`, a project's
   overlay cannot give or choose the key, also when it is approved. A key in the
   project's own `.env` or `.env.pmcp` is used if you have set none, or if the
   project [configures the server](#a-server-that-a-project-configures), as for
@@ -2654,28 +2656,34 @@ PMCP reads these files itself; a downstream server is given only the credentials
 #### A server that a project configures
 
 If a project's `.mcp.json` or `.pmcp/manifest.yaml` says more about a local server than its name,
-the server does not get the key you stored for yourself. "More" is another command, argument, `cwd`
-or variable, or a version that is not exact. Its key then comes from the environment that pmcp was
-started with, or from the project's own `.env` or `.env.pmcp`. Store one there, in the project's
-directory:
+the server does not get your own key: neither one you stored nor one that your own
+`~/.pmcp/manifest.yaml` sets. "More" is another command, argument, `cwd` or variable, or a version
+that is not exact. Its key then comes from the environment that pmcp was started with, or from the
+project's own `.env` or `.env.pmcp`. Store one there, in the project's directory:
 
 ```bash
 pmcp secrets set GITHUB_PERSONAL_ACCESS_TOKEN --scope project
 ```
 
-Then run `gateway.refresh`. Until you do, a server whose key is only in your user store or in
-`~/.env` does not start, also if it would work without a key. The answers, the log,
-`pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server",
-and name the command.
+Then run `gateway.refresh`. Until you do, a server whose key is only in your user store, in
+`~/.env` or in your overlay does not start, also if it would work without a key. The answers, the
+log, `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this
+server", and name the command. The command writes to `.env.pmcp`. A value for the same name in
+`.env` counts before it, so remove an old one, or a sample text, there; a blank one does not matter.
 
 - An entry that only names the server still gets your stored key: one with no `command` and no
   arguments, or with the catalog's own command line, and with no variable set but a placeholder
   such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do the entries in your own `~/.mcp.json`, your `-c`
   file and your own manifest overlay.
+- An `op://` reference does not work in a project's file. Store the plain key for the project, or
+  export the key where pmcp starts.
 - A hosted server (one with a `url`) is sent what its `headers` name, wherever the entry is.
-- `pmcp trust approve <path>` prints, for each server of the file, the command or address, the
-  names of the variables it sets, and which of your stored keys it can get. Add `--dry-run` to see
-  this and approve nothing.
+- `pmcp trust approve <path>` prints, for each server that the file sets up, starts or changes, the
+  program with its package and flags, or the host of the address, the names of the variables it
+  sets, and which of your keys it gets. Arguments and values stand there as `[...]`. Give the path
+  that pmcp reads, `.mcp.json` or `.pmcp/manifest.yaml` in the project. A file that pmcp cannot
+  list is not approved, and the command says why. Add `--dry-run` to see the list and approve
+  nothing.
 
 #### Servers that need more than one variable
 
@@ -2693,7 +2701,7 @@ pmcp secrets set SLACK_TEAM_ID --scope user
 - It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
   (its `env_var`) comes from there too: then those files count, and your store does not.
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
-  variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back, as
+  variable, argument, `cwd` or a version that is not exact, PMCP holds your own value back, as
   it does with [your stored key](#a-server-that-a-project-configures). The server then does not
   start until you export the value, or store it for the project if the server's main variable comes
   from the project's `.env` files too. The answer, the log, `pmcp secrets check` and `pmcp doctor`
@@ -3397,7 +3405,8 @@ pmcp auth connect github --scope user     # prompts for the credential, if one i
 # stored, also if the server then does not start (--json: read provision.ok); exit 1
 # means not stored. Like a value given to `secrets set`, it is visible in `ps` output.
 # A server that runs uses the new key after gateway.restart_server. With --scope project,
-# a key of the same name in your user store wins again once the gateway restarts.
+# a key of the same name in your user store wins again once the gateway restarts, unless
+# the project configures the server itself.
 pmcp auth connect github --credential "$NEW_KEY"
 # A catalog server that is off needs `pmcp trust approve-server` before it starts. Its key
 # is stored with --credential also before that; without --credential the command exits 1.

@@ -43,6 +43,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import shlex
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -162,8 +165,10 @@ def _approval_path(target: Path, source: Path | None) -> str:
     approves that other file. Reproduced before this existed.
 
     In order:
-    * a printable target is named as-is (the normal case; unchanged);
-    * otherwise the unresolved SOURCE is named, e.g. `<checkout>/.mcp.json`.
+    * a printable target with the name the file is read by is named as-is (the
+      normal case);
+    * otherwise the unresolved SOURCE is named, e.g. `<checkout>/.mcp.json`: its
+      name tells `pmcp trust approve` how pmcp reads the file, so what to show.
       `trust_store.record` resolves what it is given, so approving the source
       records the correct target. A repository chooses the symlink target, not
       the checkout directory, so the source is printable in practice.
@@ -175,14 +180,10 @@ def _approval_path(target: Path, source: Path | None) -> str:
     `source` is display text only: never opened, never resolved, so it cannot
     open a second check-then-use window beside the gate's single resolution.
     """
-    rendered = str(target)
-    if rendered.isprintable():
-        return rendered
-    if source is not None:
-        named = str(Path(source).absolute())
-        if named.isprintable():
-            return named
-    return rendered
+    named = target if source is None else Path(source).absolute()
+    if named.parts[-2:] == target.parts[-2:] and str(target).isprintable():
+        return str(target)
+    return str(named if str(named).isprintable() else target)
 
 
 def _refusal(
@@ -245,6 +246,24 @@ def gate_bytes(
     )
 
 
+#: What :func:`as_if_approved` lets through: a resolved path and its digest.
+_SHOWN: ContextVar[tuple[Path, str] | None] = ContextVar("shown", default=None)
+
+
+@contextmanager
+def as_if_approved(path: Path, content: bytes) -> Iterator[None]:
+    """In this block the loaders read ``path`` as if ``content`` were approved.
+
+    For ``pmcp trust approve``, which shows what the file sets up before it records
+    anything. It starts no server, and no gateway calls this.
+    """
+    shown = _SHOWN.set((_resolve(path), hashlib.sha256(content).hexdigest()))
+    try:
+        yield
+    finally:
+        _SHOWN.reset(shown)
+
+
 def _gate_resolved(
     target: Path,
     content: bytes,
@@ -269,7 +288,7 @@ def _gate_resolved(
         # that promise is ever broken, the break must not read as permission.
         approved = False
 
-    if approved:
+    if approved or _SHOWN.get() == (target, hashlib.sha256(content).hexdigest()):
         return ConsentDecision(
             allowed=True,
             path=target,

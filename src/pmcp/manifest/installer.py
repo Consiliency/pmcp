@@ -60,6 +60,7 @@ from pmcp.manifest.loader import (
     requires_credential,
     is_usable_credential_value,
     key_argument,
+    users_overlay_vars,
     with_usable_key,
     withheld_env_vars,
 )
@@ -1049,7 +1050,7 @@ def _install_spawn_config(
     :class:`CredentialUnavailableError` for a typed lookup failure or a static
     reference failure (grammar, source, token file).
     """
-    server_config = with_usable_key(server_config)
+    listed, server_config = server_config, with_usable_key(server_config)
     own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
     sources: dict[str, str] = {}
     opted_in = bool(getattr(server_config, "resolve_secret_refs", False)) and (
@@ -1072,7 +1073,7 @@ def _install_spawn_config(
         # store) raises CredentialUnavailableError out of the first key's
         # lookup: the spawn is refused, never made without the credential or
         # with the legacy key's (Consiliency/pmcp#487).
-        find = catalog_key_lookup(server_config, project_root)
+        find = catalog_key_lookup(listed, project_root)
         for key in credential_lookup_keys(server_config):
             value = find(key)
             if value:
@@ -1094,7 +1095,8 @@ def _install_spawn_config(
             server_config, server_config.command, server_config.args
         ),
         found=found_keys is not None,
-        project_decides=project_decides(server_config),
+        project_decides=project_decides(listed),
+        overlay_vars=users_overlay_vars(listed),
     )
     add_further_vars(spawn, server_config, project_root)
     if looked_up:

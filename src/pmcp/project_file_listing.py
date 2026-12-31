@@ -1,240 +1,316 @@
 """What a project's file sets up, for ``pmcp trust approve``.
 
-For each server of a ``.mcp.json`` or a manifest overlay: its command or address,
-the names of the variables the file sets, and which of the keys that the user
-stored it can get. Values are left out, because one may be a key: only the host of
-an address is shown. Who gets which key is not decided here, but by
-:func:`pmcp.config.loader.project_decides`, as at the start.
+The servers, their commands and their keys are what the loaders make of the file,
+asked as if it were approved (:func:`pmcp.project_consent.as_if_approved`), so the
+list and a later start cannot differ. A value is shown only if it is text that
+cannot be a key by what it is: a program, its package, the name of a flag or of a
+variable, the host of an address. All other text is left out.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
 from pathlib import Path
-from typing import Literal
-from urllib.parse import urlsplit
+from typing import Any
 
-from pmcp.auth import sanitize_auth_diagnostic
+import httpx2
+
 from pmcp.config.loader import (
-    _is_plain_mcp_remote,
+    load_configs,
+    manifest_server_to_config,
     parse_config_bytes,
-    project_decides,
+    was_looked_up,
+)
+from pmcp.credential_state import (
+    PROJECT_CONFIGURED,
+    CredentialUnavailableError,
+    VariableReason,
 )
 from pmcp.env_store import TenantStoreNames, credential_layers, project_scope_root
 from pmcp.home_identity import operator_home
 from pmcp.manifest.loader import (
+    OPERATOR_OVERLAYS,
     ServerConfig,
-    _parse_overlay_document,
-    credential_lookup_keys,
+    _find_project_manifest,
+    credential_storage_key,
     load_manifest,
 )
-from pmcp.parsing import load_json
-from pmcp.provision_gate import operator_safe
+from pmcp.parsing import load_json, load_yaml
+from pmcp.policy.policy import PROJECT_POLICY_PATHS
+from pmcp.project_consent import as_if_approved
+from pmcp.provision_gate import _npm_command_specs, operator_safe
 from pmcp.remote_auth import collect_remote_header_env_vars
-from pmcp.types import (
-    LocalMcpServerConfig,
-    ResolvedServerConfig,
-)
+from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+from pmcp.uv_command import uv_tool_requirements
 from pmcp.validation import is_address_name
 
 #: Stands for text that is not shown.
 CUT = "[...]"
-_LONGEST_WORD = 100
-#: A flag whose value may be a key, and a value that looks like one.
-_KEY_FLAG = re.compile(r"key|token|secret|pass|auth|cred|header|cookie", re.IGNORECASE)
-_KEY_TEXT = re.compile(
-    r"(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_+=]{20,}|[0-9a-fA-F]{8}(-[0-9a-fA-F]+){4}"
+_LONGEST = 100
+_FLAG = re.compile(r"(--[A-Za-z][\w-]{0,39}|-[A-Za-z]|--)(.*)", re.DOTALL)
+#: A host without a scheme, in a variable that is an address by its name.
+_HOST = re.compile(
+    r"(localhost|(\d{1,3}\.){3}\d{1,3}|([\w-]+\.)+[A-Za-z]{2,})(:\d+)?(/.*)?"
 )
 _NOT_GIVEN = "does not get your stored "
+#: Where a value that pmcp looked up is from, if not from the user's own files.
+_SOURCES = {
+    "environment": " from the environment",
+    "project_files": " from the project's .env files",
+    "auth_connect_project": " from the project's .env files",
+}
 
 
-def _address(value: str) -> str:
-    """Scheme, host and port. The rest of an address may contain a key."""
+class CannotListError(ValueError):
+    """pmcp cannot say what the file sets up, so it is not to be approved."""
+
+
+def _shown(text: str) -> str:
+    return operator_safe(text[:_LONGEST]) + (CUT if len(text) > _LONGEST else "")
+
+
+def _address(value: str) -> str | None:
+    """Scheme, host and port, as the HTTP client reads them. The rest of an address
+    may contain a key. ``None``: there is no host in it."""
     try:
-        parts = urlsplit(value if "://" in value else f"//{value}")
-        host, port = parts.hostname, parts.port
-    except ValueError:
-        return CUT
+        url = httpx2.URL(value)
+        host, port = url.raw_host.decode("ascii"), url.port
+    except (httpx2.InvalidURL, ValueError):
+        return None
     if not host:
-        return CUT
-    host = f"[{host}]" if ":" in host else host
-    shown = (f"{parts.scheme}://" if parts.scheme else "") + host
+        return None
+    shown = f"{url.scheme}://" + (f"[{host}]" if ":" in host else host)
     shown += f":{port}" if port else ""
-    more = parts.path.strip("/") or parts.query or parts.fragment
+    more = url.path.strip("/") or url.query or url.fragment
+    # Not cut: a host is where a key goes.
     return operator_safe(shown) + (f"/{CUT}" if more else "")
 
 
-def _sets(name: str, value: str) -> str:
+def _set(name: str, value: str) -> str:
     """A variable, and where it points to if it is an address."""
-    shown = operator_safe(name)
-    if value.strip() and ("://" in value or is_address_name(name.upper())):
-        shown += f"={_address(value)}"
-    return shown
+    address = None
+    if "://" in value:
+        address = _address(value) or CUT
+    elif is_address_name(name.upper()) and _HOST.fullmatch(value):
+        address = (_address(f"http://{value}") or CUT).replace("http://", "", 1)
+    return _shown(name) + (f"={address}" if address else "")
 
 
-def _word(word: str, before: str) -> str:
-    """One word of a command line, without a value that may be a key."""
-    name, equals, value = word.partition("=")
-    if equals and re.fullmatch(r"[\w.-]+", name):
-        return _sets(name, value) if "://" in value else f"{operator_safe(name)}={CUT}"
-    if "://" in word:
-        return _address(word)
-    after_a_flag = before.startswith("-") and _KEY_FLAG.search(before)
-    if (
-        (after_a_flag and not word.startswith("-"))
-        or _KEY_TEXT.fullmatch(word)
-        or sanitize_auth_diagnostic(word, max_length=None) != word
-    ):
-        return CUT
-    return operator_safe(word[:_LONGEST_WORD]) + (
-        CUT if len(word) > _LONGEST_WORD else ""
-    )
+def _command(command: str, args: Iterable[str]) -> str:
+    """The program, its packages and the names of its flags."""
+    words = [word for word in args if isinstance(word, str)]
+    npm, uv = _npm_command_specs(command, words), uv_tool_requirements(command, words)
+    packages = {*(npm or uv or ((), None))[0]}
+    shown = [_shown(command)]
+    for word in words:
+        flag = _FLAG.fullmatch(word)
+        name, value = flag.groups() if flag else ("", word)
+        if word in packages and "://" not in word:
+            shown.append(_shown(word))
+        elif "://" in value:
+            joined = "=" if name and value.startswith("=") else ""
+            address = _address(value.removeprefix("=")) or CUT
+            shown.append(name + joined + address)
+        elif flag:
+            shown.append(name + (f"={CUT}" if value[:1] == "=" else value and CUT))
+        elif shown[-1] != CUT:
+            shown.append(CUT)
+    return " ".join(shown)
 
 
-def _command(words: Iterable[str]) -> str:
-    listed = list(words)
-    return " ".join(map(_word, listed, ["", *listed]))
-
-
-def _stored(names: Iterable[str], root: Path) -> list[str]:
-    """Those of ``names`` that the user stored, in the store or in ``~/.env``."""
-    none = TenantStoreNames()
-    users = {"user store", "environment (home_dotenv)"}
-    return [
-        name
-        for name in dict.fromkeys(names)
-        if users & {*credential_layers(name, root=root, tenants=none)}
-    ]
-
-
-def _sent(headers: Mapping[str, str] | None, root: Path) -> list[str]:
-    """What an address is sent, in lines. It gets what its headers name."""
-    names = collect_remote_header_env_vars(headers)
-    stored = _stored(names, root)
-    marked = [f"{n} (you stored it)" if n in stored else n for n in names]
-    return [f"is sent the values of {', '.join(marked)}"] if marked else []
+def _stored(name: str, root: Path) -> bool:
+    """Did the user store ``name``, in the store or in ``~/.env``?"""
+    layers = credential_layers(name, root=root, tenants=TenantStoreNames())
+    return bool({"user store", "environment (home_dotenv)"} & {*layers})
 
 
 def _keys(
-    server: ServerConfig, decides: bool, root: Path, names: Iterable[str] = ()
+    entry: ResolvedServerConfig, server: ServerConfig | None, root: Path
 ) -> list[str]:
-    """What a program can get of the user's, in lines."""
-    keys = _stored([*names, *credential_lookup_keys(server)], root)
-    if not decides:
-        found = [*keys[:1], *_stored(server.further_vars, root)]
-        return [f"gets your stored {', '.join(found)}"] if found else []
-    return [_NOT_GIVEN + ", ".join(keys)] if keys else []
+    """What the server gets of the user's and the project's, in lines."""
+    run = entry.config
+    if not isinstance(run, LocalMcpServerConfig):
+        names = collect_remote_header_env_vars(run.headers)
+        sent = [_shown(n) + " (you stored it)" * _stored(n, root) for n in names]
+        return [f"is sent the values of {', '.join(sent)}"] if sent else []
+    gets: dict[str, list[str]] = {}
+    fills = entry.credential_lookup.fills if entry.credential_lookup else ()
+    for name in run.env or {}:
+        kind = entry.credential_sources.get(name, "")
+        if kind and was_looked_up(entry, name):
+            name = (name in fills and credential_storage_key(server)) or name
+            gets.setdefault(_SOURCES.get(kind, ""), []).append(name)
+        elif server and server.extra_env_sources.get(name) in OPERATOR_OVERLAYS:
+            gets.setdefault(" from your own overlay", []).append(name)
+    kept = [*entry.unused_vars, *(entry.overlay_vars if entry.project_decides else ())]
+    lines, reason = [], entry.credential_unavailable
+    if isinstance(reason, VariableReason) and reason == PROJECT_CONFIGURED:
+        kept.insert(0, reason.variable)
+    elif reason:
+        lines = [f"does not start now: credential_unavailable ({reason})"]
+
+    def listed(names: Iterable[str]) -> str:
+        return ", ".join(map(_shown, dict.fromkeys(names)))
+
+    for place, names in gets.items():
+        lines.append(f"gets {'' if place else 'your stored '}{listed(names)}{place}")
+    return lines + ([_NOT_GIVEN + listed(kept)] if kept else [])
 
 
 def _entry(
-    name: str,
-    runs: str,
-    env: Mapping[str, str],
-    keys: list[str],
-    more: Iterable[str] = (),
+    entry: ResolvedServerConfig,
+    server: ServerConfig | None,
+    sets: Mapping[str, str],
+    more: list[str],
+    root: Path,
 ) -> list[str]:
-    details = [*more]
-    if env:
+    run, name = entry.config, _shown(entry.name)
+    if isinstance(run, LocalMcpServerConfig):
+        runs = _command(run.command, run.args)
+        more += [f"runs in {_shown(run.cwd)}"] if run.cwd else []
+    elif (runs := _address(run.url) or "") == "":
+        raise CannotListError(f"pmcp cannot read the address of {name}")
+    if sets:
         # The addresses first: they say where a key would go.
-        shown = sorted(
-            (_sets(n, v) for n, v in env.items()), key=lambda s: "=" not in s
+        shown = [_set(name, value) for name, value in sets.items()]
+        more.append(f"sets {', '.join(sorted(shown, key=lambda s: '=' not in s))}")
+    more += _keys(entry, server, root)
+    return [f"  {name}: {runs}", *(f"    {line}" for line in more)]
+
+
+def _started(server: ServerConfig, root: Path) -> ResolvedServerConfig:
+    """What starts for a server that no config file has."""
+    try:
+        return manifest_server_to_config(server, root)
+    except CredentialUnavailableError as exc:
+        run = LocalMcpServerConfig(command=server.command, args=server.args)
+        entry = ResolvedServerConfig(name=server.name, source="manifest", config=run)
+        entry.credential_unavailable = exc.reason
+        return entry
+
+
+#: What a file says about each server: the variables it sets, and more for the list.
+#: ``None``: pmcp does not use the entry.
+_Said = dict[str, tuple[Mapping[str, str], list[str]] | None]
+
+
+def _of_config(content: bytes, path: Path) -> _Said:
+    file = parse_config_bytes(content, path)
+    if file is None:
+        raise CannotListError("pmcp cannot read it as an MCP config")
+    said: _Said = {**dict.fromkeys(file.unusable_entries)}
+    for name in dict.fromkeys([*file.mcpServers, *file.autoStart]):
+        sets = getattr(file.mcpServers.get(name), "env", None) or {}
+        starts = ["starts together with pmcp"] if name in file.autoStart else []
+        said.setdefault(name, (sets, starts))
+    return said
+
+
+def _of_overlay(
+    content: bytes, root: Path, servers: Mapping[str, ServerConfig]
+) -> _Said:
+    if _find_project_manifest(root) is None:
+        raise CannotListError("pmcp does not use it: it leads out of the project")
+    document = _parsed(load_yaml, content)
+    if not isinstance(document, dict):
+        raise CannotListError("pmcp cannot read it as a manifest overlay")
+    entries = document.get("servers")
+    said: _Said = {**dict.fromkeys(entries if isinstance(entries, dict) else ())}
+    before = load_manifest(project_root=operator_home()).servers
+    for name, server in servers.items():
+        if server == before.get(name):
+            continue
+        by, sources = "project_overlay", server.extra_env_sources
+        sets = {n: v for n, v in server.extra_env.items() if sources.get(n) == by}
+        installs = server.install.values() if server.entry_origin == by else ()
+        runs = [server.command, *server.args]
+        others = [a for a in installs if isinstance(a, list) and a and a != runs]
+        argvs = dict.fromkeys(_command(str(argv[0]), argv[1:]) for argv in others)
+        said[name] = (sets, [f"installs with {argv}" for argv in argvs])
+    return said
+
+
+def _parsed(parse: Any, content: bytes) -> Any:
+    try:
+        return parse(content, source="project file")
+    except Exception:  # noqa: BLE001 - whatever is wrong, pmcp reads nothing from it
+        return None
+
+
+def _sections(content: bytes) -> dict[str, list[str]]:
+    """The parts of the file that each loader would use, by the loader's file."""
+    config, overlay = _parsed(load_json, content), _parsed(load_yaml, content)
+    found: dict[str, list[str]] = {".mcp.json": [], "manifest.yaml": []}
+    if isinstance(config, dict):
+        found[".mcp.json"] = [k for k in ("mcpServers", "autoStart") if config.get(k)]
+    if isinstance(overlay, dict):
+        servers = overlay.get("servers")
+        # In a policy, `servers` has two lists of names.
+        entries = isinstance(servers, dict) and any(
+            isinstance(entry, dict) for entry in servers.values()
         )
-        details.append(f"sets {', '.join(shown)}")
-    return [f"  {operator_safe(name)}: {runs}", *(f"    {d}" for d in details + keys)]
-
-
-def _of_config(content: bytes, path: Path, root: Path) -> list[str]:
-    config = parse_config_bytes(content, path)
-    if config is None:
-        return []
-    manifest = load_manifest(project_root=root)
-    source: Literal["project", "user"]
-    source = "project" if project_scope_root(root) else "user"
-    lines: list[str] = []
-    for name, own in config.mcpServers.items():
-        server = manifest.get_server(name)
-        if isinstance(own, LocalMcpServerConfig):
-            keys: list[str] = []
-            entry = ResolvedServerConfig(name=name, source=source, config=own)
-            if server is not None and not _is_plain_mcp_remote(server, entry):
-                keys = _keys(server, project_decides(server, own, source), root)
-            command = own.command or (server.command if server else "")
-            args = own.args or (server.args if server and not own.command else [])
-            runs = _command([command, *args]) if command else "the server of that name"
-            more = [f"runs in {operator_safe(own.cwd)}"] if own.cwd else []
-            lines += _entry(name, runs, own.env or {}, keys, more)
-        else:
-            same = server is not None and own.url == server.url
-            headers = {**((same and server and server.headers) or {})}
-            sent = _sent({**headers, **(own.headers or {})}, root)
-            lines += _entry(name, _address(own.url), {}, sent)
-    return lines
-
-
-def _of_overlay(content: bytes, path: Path, root: Path) -> list[str]:
-    servers, _clis, server_env, versions = _parse_overlay_document(path, content)
-    # Without the project's own overlay, of which this may be an earlier state.
-    known = load_manifest(project_root=operator_home()).servers
-    lines: list[str] = []
-    for name in dict.fromkeys([*servers, *server_env, *versions]):
-        server = servers.get(name) or known.get(name)
-        if server is None:
-            continue  # a patch of an unknown server counts for nothing
-        env = {
-            **(server.extra_env if name in servers else {}),
-            **server_env.get(name, {}),
-        }
-        judged = replace(
-            server,
-            entry_origin="project_overlay" if name in servers else server.entry_origin,
-            extra_env={**server.extra_env, **env},
-            extra_env_sources={
-                **server.extra_env_sources,
-                **dict.fromkeys(env, "project_overlay"),
-            },
-        )
-        command = [server.command, *server.args]
-        runs = _address(server.url) if server.url else _command(command)
-        installs = {
-            _command(argv): None
-            for argv in (server.install.values() if name in servers else ())
-            if argv and list(argv) != command
-        }
-        more = [f"installs with {argv}" for argv in installs]
-        if name in versions:
-            more.append(f"runs version {operator_safe(str(versions[name]))}")
-        if server.url:
-            keys = _sent(server.headers, root)
-        else:
-            catalogs = credential_lookup_keys(known.get(name))
-            keys = _keys(judged, project_decides(judged), root, catalogs)
-        lines += _entry(name, runs, env, keys, more)
-    return lines
+        found["manifest.yaml"] = ["servers"] * entries + [
+            k for k in ("server_env", "server_version") if overlay.get(k)
+        ]
+    return found
 
 
 def list_project_file(content: bytes, path: Path) -> list[str]:
-    """The lines about ``content``, which is what the file at ``path`` has. None for
-    a file of another kind, such as a policy."""
-    root = path.resolve().parent
-    root = root.parent if root.name == ".pmcp" else root
-    try:
-        document = load_json(content, source="project file")
-    except ValueError:
-        document = None
-    if isinstance(document, dict) and "mcpServers" in document:
-        lines = _of_config(content, path, root)
-    elif path.suffix in (".yaml", ".yml"):
-        lines = _of_overlay(content, path, root)
-    else:
-        lines = []
+    """The lines about ``content``, which is what the file at ``path`` has.
+
+    How pmcp reads a file depends on its path alone. Raises
+    :class:`CannotListError` for a path that pmcp does not read, a file it cannot
+    read, and one that says something under another path too: an approval is for the
+    file, whatever link leads to it.
+    """
+    path = path.absolute()
+    overlay = path.parts[-2:] == (".pmcp", "manifest.yaml")
+    policies = [policy.name for policy in PROJECT_POLICY_PATHS]
+    if not overlay and path.name not in (".mcp.json", *policies):
+        raise CannotListError(
+            "pmcp reads no project file of this name. Give the path that pmcp reads: "
+            f".mcp.json, .pmcp/manifest.yaml or {policies[0]} in the project"
+        )
+    reads = _sections(content)
+    reads.pop(path.name, None)
+    if others := [part for parts in reads.values() for part in parts]:
+        raise CannotListError(
+            f"it also has {', '.join(others)}, which pmcp reads from another file of a "
+            "project. Remove what does not belong here"
+        )
+    if path.name in policies:
+        return ["This file is a policy. It sets up no server."]
+    root = path.parent.parent if overlay else path.parent
+    if project_scope_root(root) is None:
+        return ["This is your own file: pmcp uses it without an approval."]
+    with as_if_approved(path, content):
+        configs = {c.name: c for c in load_configs(project_root=root)}
+        servers = load_manifest(project_root=root).servers
+        said = (
+            _of_overlay(content, root, servers)
+            if overlay
+            else _of_config(content, path)
+        )
+        lines: list[str] = []
+        for name, says in said.items():
+            entry, server = configs.get(name), servers.get(name)
+            if says and entry is None and server:
+                entry = _started(server, root)
+            if says is None or entry is None:
+                lines.append(f"  {_shown(str(name))}: pmcp does not use this entry")
+            else:
+                lines += _entry(entry, server, *says, root)
     if not lines:
-        return []
+        return ["This file sets up no server."]
     if any(_NOT_GIVEN in line for line in lines):
         lines += [
             "A server for which a project's file says more than its name does not get",
-            "your stored key. To give this project one, run in its directory:",
+            "your key. To give this project one, run in its directory:",
             "  pmcp secrets set NAME --scope project",
         ]
-    return [f"Servers of this file ({CUT} stands for text that is not shown):", *lines]
+    return [
+        f"Servers of this file ({CUT} stands for text that is not shown):",
+        *lines,
+        "Programs also get other variables that are exported where pmcp starts.",
+    ]

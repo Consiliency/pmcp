@@ -727,6 +727,9 @@ class ResolvedServerConfig(BaseModel):
     #: A project's file says more about this server than its name, so the user's
     #: stored values of ``further_vars`` are not for it. Not serialized.
     project_decides: bool = Field(default=False, exclude=True)
+    #: Which of its variables the user's own overlay sets. They count as stored if
+    #: a project decides (``manifest.loader.users_overlay_vars``). Not serialized.
+    overlay_vars: frozenset[str] = Field(default=frozenset(), exclude=True)
     #: The ``further_vars`` that have a value which this server does not get, and
     #: why (never the value). Not serialized.
     unused_vars: dict[str, str] = Field(default_factory=dict, exclude=True)

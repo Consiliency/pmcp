@@ -21,6 +21,7 @@ from pmcp.config.loader import (
     manifest_server_to_config,
     manifest_servers_in_use,
     missing_vars,
+    project_decides,
     var_hint,
 )
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
@@ -121,8 +122,9 @@ def _servers_in_use(
     configs: list[ResolvedServerConfig], root: Path, custom: Path | None
 ) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
     """``configs``, and the catalog's servers without an entry there that the user
-    turned on (in ``autoStart``, provisioned or allowed) and that have their key.
-    Then why the others of these start nothing: held, or a value cannot be read."""
+    turned on (in ``autoStart``, provisioned or allowed) or a project configures, and
+    that have their key. Then why the others of these start nothing: held, or a value
+    cannot be read."""
     used = load_enabled_auto_start(project_root=root, custom_config_path=custom)
     used = used - load_disabled_auto_start(project_root=root, custom_config_path=custom)
     used |= set(load_provisioned_registry())
@@ -132,6 +134,7 @@ def _servers_in_use(
     failed: dict[str, str] = {}
     with contextlib.suppress(Exception):
         servers = _manifest_for(root).servers
+        used |= {name for name, server in servers.items() if project_decides(server)}
         for name in sorted(used & servers.keys() - {c.name for c in configs}):
             try:
                 config = manifest_server_to_config(servers[name], root)
