@@ -1,15 +1,13 @@
 name: SDK qualification
 
 # Advisory. This workflow is deliberately not a `needs` of `ci-required` in
-# test.yml: it characterises two released mcp SDKs and gates nothing by
-# itself. It runs the wire baseline, the qualification matrix and the SSE
-# limit tests on Python 3.10 against the exact 2.2.0 floor and the exact
-# 2.3.0 candidate, one after the other. It then runs the SDK source
-# inventories and the error-text tests against the 2.3.0 candidate and the
-# exact 2.4.1 that a fresh install resolves to; the locked run in test.yml
-# covers 2.2.0. SDK 2.4 needs Python 3.11, so that leg uses it. uv.lock is
-# read, never written: promoting the lock is a separate, evidence-backed
-# change.
+# test.yml and gates nothing by itself. It shows what a fresh install gets
+# when a new mcp SDK comes out: it takes the newest release that
+# pyproject.toml allows, on Python 3.12, and runs the wire baseline, the
+# qualification matrix, the SSE limit tests, the SDK source inventories and
+# the error-text tests on it. A release newer than the one in uv.lock is
+# expected to fail here until the tests have been reviewed for it. The
+# committed uv.lock does not change: moving it is a separate change.
 on:
   pull_request:
     branches: [main]
@@ -28,10 +26,6 @@ jobs:
   sdk-qualification:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      FLOOR: "2.2.0"
-      CANDIDATE: "2.3.0"
-      NEWEST: "2.4.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,15 +37,14 @@ jobs:
           version: "0.13.12"
           enable-cache: true
 
-      - name: Set up Python 3.10 and 3.11
-        run: uv python install 3.10 3.11
+      - name: Set up Python 3.12
+        run: uv python install 3.12
 
-      # Isolated environments, one per SDK release: every other package is
-      # held at its uv.lock version, and only the `mcp` and `mcp-types` pins
-      # are replaced by the release under test. The floor and the candidate
-      # are on Python 3.10 and differ in the SDK alone.
-      - name: Resolve one environment per SDK release
-        id: resolve
+      # First what a fresh install resolves to, without uv.lock. Then the lock
+      # is moved to exactly that SDK, in this checkout only; another package
+      # moves when the SDK needs it to. Without the exact version uv would keep
+      # an older SDK rather than move a second package.
+      - name: Install the newest SDK release
         run: |
           set -euo pipefail
           # RAW and SAFE for this and the later steps. The `runner` context
@@ -62,184 +55,49 @@ jobs:
             echo "SAFE=$RUNNER_TEMP/sdk-qualification/safe"
           } >> "$GITHUB_ENV"
           mkdir -p "$RAW"
-          uv export --locked --all-extras --no-emit-project --no-hashes \
-            --format requirements-txt -o "$RUNNER_TEMP/locked.txt"
-          test "$(grep -cE '^mcp(-types)?==' "$RUNNER_TEMP/locked.txt")" = 2
-          grep -vE '^mcp(-types)?==' "$RUNNER_TEMP/locked.txt" > "$RUNNER_TEMP/constraints.txt"
-          for release in "$FLOOR" "$CANDIDATE" "$NEWEST"; do
-            python=3.10
-            if [ "$release" = "$NEWEST" ]; then python=3.11; fi
-            uv venv --python "$python" "$RUNNER_TEMP/sdk-$release"
-            uv pip install --python "$RUNNER_TEMP/sdk-$release/bin/python" \
-              --constraint "$RUNNER_TEMP/constraints.txt" \
-              --editable ".[dev,http]" "mcp==$release"
-            uv pip freeze --python "$RUNNER_TEMP/sdk-$release/bin/python" \
-              > "$RAW/resolution-$release.txt"
-          done
+          sdk_pin() { sed -nE 's/^mcp==([0-9][^ ;]*).*/\1/p'; }
+          locked=$(uv export --locked --no-emit-project --no-hashes --quiet \
+            --format requirements-txt | sdk_pin)
+          newest=$(uv pip compile pyproject.toml --all-extras --quiet \
+            --python-version 3.12 --no-header --no-annotate | sdk_pin)
+          echo "::notice::a fresh install gets mcp $newest; uv.lock has $locked"
+          uv lock --upgrade-package "mcp==$newest" \
+            --upgrade-package "mcp-types==$newest"
+          uv sync --locked --all-extras --python 3.12
+          uv pip freeze > "$RAW/resolution.txt"
+          echo "SDK=$newest" >> "$GITHUB_ENV"
 
-      # Serial on purpose, and both legs always run: a floor failure does not
-      # hide the candidate's result. Each leg asserts its SDK and Python
-      # before pytest collects anything, in an environment that carries
-      # nothing from the runner but PATH. No skip can supply a result: the
-      # matrix fails on a row it did not observe.
-      - name: Qualify the floor, then the candidate
+      # Serial on purpose. The SDK and Python are asserted before pytest
+      # collects anything, in an environment that carries nothing from the
+      # runner but PATH. No skip can supply a result: the matrix fails on a
+      # row it did not observe.
+      #
+      # What pmcp shows of an SDK error rests on reviewed inventories of the
+      # SDK's source, which differ per minor. The tests in `inventory` hold
+      # them to the installed release, and check which text a caller sees.
+      - name: Qualify the newest SDK release
         run: |
-          # `-e` is off out here and on inside each leg. The legs are called
-          # as plain commands: bash ignores `-e` in everything run on the
-          # left of `||`, which would let a failed version check fall
-          # through to pytest.
-          set +e
-          qualify() (
-            set -euo pipefail
-            release=$1 label=$2
-            shift 2
-            py="$RUNNER_TEMP/sdk-$release/bin/python"
-            case_dir=$(mktemp -d)
-            mkdir -m 700 "$case_dir"/{home,config,cache,tmp}
-            isolated=(env -i PATH="$(dirname "$py"):/usr/bin:/bin"
-              HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config"
-              XDG_CACHE_HOME="$case_dir/cache" TMPDIR="$case_dir/tmp"
-              PYTHONNOUSERSITE=1 PYTEST_ADDOPTS=
-              PMCP_TEST_EXPECT_MCP_SDK="$release"
-              PMCP_TEST_SDK_QUALIFICATION_RECEIPT="$RAW/$label.rows.json")
-            if [ "$release" = "$CANDIDATE" ]; then
-              # The limit must be proven against the SDK's own transport.
-              isolated+=(PMCP_TEST_REQUIRE_SDK_SSE_LIMIT=1)
-            fi
-            "${isolated[@]}" "$py" -c '
+          set -euo pipefail
+          py="$PWD/.venv/bin/python"
+          case_dir=$(mktemp -d)
+          mkdir -m 700 "$case_dir"/{home,config,cache,tmp}
+          isolated=(env -i PATH="$(dirname "$py"):/usr/bin:/bin"
+            HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config"
+            XDG_CACHE_HOME="$case_dir/cache" TMPDIR="$case_dir/tmp"
+            PYTHONNOUSERSITE=1 PYTEST_ADDOPTS=
+            PMCP_TEST_EXPECT_MCP_SDK="$SDK"
+            PMCP_TEST_SDK_QUALIFICATION_RECEIPT="$RAW/rows.json")
+          "${isolated[@]}" "$py" -c '
           import sys
           from importlib.metadata import version
 
           actual = version("mcp")
           print(actual, sys.version.split()[0], flush=True)
-          if actual != sys.argv[1] or sys.version_info[:2] != (3, 10):
+          if actual != sys.argv[1] or sys.version_info[:2] != (3, 12):
               sys.exit("unexpected SDK or Python version")
-          ' "$release" | tee "$RAW/$label.version.log"
-            "${isolated[@]}" "$py" scripts/pytest_temp.py -- "$@" -q -n 0 \
-              -p no:cacheprovider --junitxml="$RAW/$label.xml"
-          )
-          sse=tests/test_mcp_sse_limits.py
-          qualify "$FLOOR" floor \
-            tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py \
-            "$sse::test_signature_gate_22_and_23" \
-            "$sse::test_invalid_limit_is_value_free" \
-            "$sse::test_legacy_sse_reports_unsupported"
-          floor=$?
-          qualify "$CANDIDATE" candidate \
-            tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py \
-            "$sse"
-          candidate=$?
-          echo "floor exit status: $floor; candidate exit status: $candidate"
-          [ "$floor" -eq 0 ] && [ "$candidate" -eq 0 ]
-
-      # Raw reports stay on the runner: a failing assertion can print test
-      # material. The receipt is rebuilt from fixed fields only: the two
-      # version lines, package pins, JUnit reduced to hashed case names and
-      # outcomes, and the matrix rows, each value checked against a fixed
-      # alphabet. It exists only when both legs passed with no skipped case.
-      - name: Build the metadata-only receipt
-        id: receipt
-        run: |
-          python3 -I -B - "$RAW" "$SAFE" <<'PY'
-          import json
-          import re
-          import sys
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          sys.path.insert(0, "scripts")
-          import ci_reports
-
-          raw, safe = Path(sys.argv[1]), Path(sys.argv[2])
-          fields = ("role", "peer_era", "transport", "sdk", "case",
-                    "observation", "support", "selector")
-          word = re.compile(r"[A-Za-z0-9_./:\[\]-]{1,200}")
-          pin = re.compile(r"[A-Za-z0-9_.-]{1,80}==[0-9][0-9a-z.+!-]{0,63}")
-          safe.mkdir(parents=True)
-          summary = {"schema_version": 1, "run": ci_reports.identity(), "legs": {}}
-          for label, release in (("floor", "2.2.0"), ("candidate", "2.3.0")):
-              sdk, python = (raw / f"{label}.version.log").read_text().split()
-              assert sdk == release and re.fullmatch(r"3\.10\.[0-9]{1,3}", python)
-              junit, cases = ci_reports.sanitize_junit(
-                  ci_reports.bounded_read(raw / f"{label}.xml")
-              )
-              outcomes = {child.tag for case in ET.fromstring(junit) for child in case}
-              assert not outcomes, f"{label}: {sorted(outcomes)}"
-              receipt = json.loads(ci_reports.bounded_read(raw / f"{label}.rows.json"))
-              assert receipt["sdk"] == release and receipt["python"] == python
-              rows = [{name: row[name] for name in fields} for row in receipt["rows"]]
-              assert rows and all(
-                  isinstance(value, str) and word.fullmatch(value)
-                  for row in rows
-                  for value in row.values()
-              )
-              assert {row["sdk"] for row in rows} == {release}
-              pins = sorted(
-                  line
-                  for line in (raw / f"resolution-{release}.txt").read_text().splitlines()
-                  if pin.fullmatch(line)
-              )
-              assert f"mcp=={release}" in pins and f"mcp-types=={release}" in pins
-              (safe / f"junit-{label}.xml").write_bytes(junit)
-              (safe / f"rows-{label}.json").write_text(
-                  json.dumps({"schema_version": 1, "sdk": sdk, "python": python,
-                              "rows": rows}, indent=2, sort_keys=True) + "\n"
-              )
-              (safe / f"resolution-{label}.txt").write_text("\n".join(pins) + "\n")
-              summary["legs"][label] = {
-                  "sdk": sdk, "python": python, "cases": cases, "rows": len(rows)
-              }
-          (safe / "summary.json").write_text(
-              json.dumps(summary, indent=2, sort_keys=True) + "\n"
-          )
-          print(json.dumps(summary["legs"], sort_keys=True))
-          PY
-
-      - name: Retain the receipt
-        if: ${{ steps.receipt.outcome == 'success' && vars.PMCP_CI_DISABLE_REPORTS == '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sdk-qualification-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/sdk-qualification/safe/
-          retention-days: 90
-          if-no-files-found: error
-
-      # What pmcp shows of an SDK error rests on reviewed inventories of the
-      # SDK's source, which differ per minor. These tests hold the inventories
-      # to the installed release, and check which text a caller sees with it.
-      # After the receipt, which covers the two legs above only; it runs even
-      # if they failed. Serial, and both releases always run.
-      - name: Check the SDK inventories and error text
-        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
-        run: |
-          set +e
-          # As `qualify` above: called as a plain command, so that `-e` holds
-          # inside it.
-          inventory() (
-            set -euo pipefail
-            release=$1 python=$2
-            shift 2
-            py="$RUNNER_TEMP/sdk-$release/bin/python"
-            case_dir=$(mktemp -d)
-            mkdir -m 700 "$case_dir"/{home,config,cache,tmp}
-            isolated=(env -i PATH="$(dirname "$py"):/usr/bin:/bin"
-              HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config"
-              XDG_CACHE_HOME="$case_dir/cache" TMPDIR="$case_dir/tmp"
-              PYTHONNOUSERSITE=1 PYTEST_ADDOPTS=)
-            "${isolated[@]}" "$py" -c '
-          import sys
-          from importlib.metadata import version
-
-          actual = version("mcp"), "%d.%d" % sys.version_info[:2]
-          print(*actual, flush=True)
-          if actual != tuple(sys.argv[1:]):
-              sys.exit("unexpected SDK or Python version")
-          ' "$release" "$python"
-            "${isolated[@]}" "$py" scripts/pytest_temp.py -- "$@" -q -n 0 \
-              -p no:cacheprovider
-          )
+          ' "$SDK" | tee "$RAW/version.log"
           http=tests/test_http_transport.py
-          tests=(
+          inventory=(
             "$http::test_every_sdk_direct_message_plumbing_is_registered"
             "$http::test_sdk_direct_plumbing_finds_unregistered_wrappers"
             "$http::test_every_sdk_error_construction_is_classified"
@@ -273,9 +131,76 @@ jobs:
             "$http::test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk"
             tests/test_parse_error_echo.py::test_an_sdk_raised_error_is_withheld_unless_reviewed
           )
-          inventory "$CANDIDATE" 3.10 "${tests[@]}"
-          candidate=$?
-          inventory "$NEWEST" 3.11 "${tests[@]}"
-          newest=$?
-          echo "candidate exit status: $candidate; newest exit status: $newest"
-          [ "$candidate" -eq 0 ] && [ "$newest" -eq 0 ]
+          "${isolated[@]}" "$py" scripts/pytest_temp.py -- \
+            tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py \
+            tests/test_mcp_sse_limits.py "${inventory[@]}" \
+            -q -n 0 -p no:cacheprovider --junitxml="$RAW/junit.xml"
+
+      # Raw reports stay on the runner: a failing assertion can print test
+      # material. The receipt is rebuilt from fixed fields only: the version
+      # line, package pins, JUnit reduced to hashed case names and outcomes,
+      # and the matrix rows, each value checked against a fixed alphabet. It
+      # exists only when the tests passed with no skipped case.
+      - name: Build the metadata-only receipt
+        id: receipt
+        run: |
+          python3 -I -B - "$RAW" "$SAFE" <<'PY'
+          import json
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import ci_reports
+
+          raw, safe = Path(sys.argv[1]), Path(sys.argv[2])
+          fields = ("role", "peer_era", "transport", "sdk", "case",
+                    "observation", "support", "selector")
+          word = re.compile(r"[A-Za-z0-9_./:\[\]-]{1,200}")
+          pin = re.compile(r"[A-Za-z0-9_.-]{1,80}==[0-9][0-9a-z.+!-]{0,63}")
+          safe.mkdir(parents=True)
+          sdk, python = (raw / "version.log").read_text().split()
+          assert re.fullmatch(r"3\.12\.[0-9]{1,3}", python)
+          junit, cases = ci_reports.sanitize_junit(
+              ci_reports.bounded_read(raw / "junit.xml")
+          )
+          outcomes = {child.tag for case in ET.fromstring(junit) for child in case}
+          assert not outcomes, sorted(outcomes)
+          receipt = json.loads(ci_reports.bounded_read(raw / "rows.json"))
+          assert receipt["sdk"] == sdk and receipt["python"] == python
+          rows = [{name: row[name] for name in fields} for row in receipt["rows"]]
+          assert rows and all(
+              isinstance(value, str) and word.fullmatch(value)
+              for row in rows
+              for value in row.values()
+          )
+          assert {row["sdk"] for row in rows} == {sdk}
+          pins = sorted(
+              line
+              for line in (raw / "resolution.txt").read_text().splitlines()
+              if pin.fullmatch(line)
+          )
+          assert f"mcp=={sdk}" in pins and f"mcp-types=={sdk}" in pins
+          (safe / "junit.xml").write_bytes(junit)
+          (safe / "rows.json").write_text(
+              json.dumps({"schema_version": 1, "sdk": sdk, "python": python,
+                          "rows": rows}, indent=2, sort_keys=True) + "\n"
+          )
+          (safe / "resolution.txt").write_text("\n".join(pins) + "\n")
+          summary = {"schema_version": 1, "run": ci_reports.identity(), "sdk": sdk,
+                     "python": python, "cases": cases, "rows": len(rows)}
+          (safe / "summary.json").write_text(
+              json.dumps(summary, indent=2, sort_keys=True) + "\n"
+          )
+          print(json.dumps(summary, sort_keys=True))
+          PY
+
+      - name: Retain the receipt
+        if: ${{ steps.receipt.outcome == 'success' && vars.PMCP_CI_DISABLE_REPORTS == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-qualification/safe/
+          retention-days: 90
+          if-no-files-found: error
