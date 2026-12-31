@@ -307,6 +307,15 @@ def test_a_value_of_the_users_counts(box: Box, place: str, how: str) -> None:
     assert _env(box, "grafana")["GRAFANA_URL"] == "http://users.example"
 
 
+def test_a_blank_export_is_not_said_to_be_the_users_setting(
+    box: Box, caplog: pytest.LogCaptureFixture
+) -> None:
+    _projects(box, *BOTH)
+    box.monkeypatch.setenv("SENTRY_HOST", "")
+    assert not _env(box, "sentry").get("SENTRY_HOST")
+    assert NOT_BESIDE_YOURS not in caplog.text
+
+
 def test_a_projects_own_command_gets_the_projects_address(
     box: Box, approve_project_file: Any
 ) -> None:

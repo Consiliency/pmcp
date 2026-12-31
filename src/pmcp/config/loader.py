@@ -1752,18 +1752,22 @@ def main_key_lookup(
 _PROJECT_KINDS = ("project_files", "auth_connect_project")
 
 
+def _name_a_key(names: Iterable[str]) -> bool:
+    """Are all ``names`` those of keys? A DSN is an address with a key in it."""
+    from pmcp.validation import is_credential_shaped
+
+    return all(is_credential_shaped(n) and not n.endswith("_DSN") for n in names)
+
+
 def _only_a_projects_key(
     keys: Sequence[str], project_root: Path | None
 ) -> Callable[[str], str | None]:
     """:func:`main_key_lookup` for a server with settings of the user's own."""
-    from pmcp.validation import is_credential_shaped
-
     find = _credential_value_for(project_root)
-    # A DSN is an address with a key in it.
-    if all(is_credential_shaped(k) and not k.endswith("_DSN") for k in keys):
+    if _name_a_key(keys):
         return find
 
-    def lookup(key: str) -> str | None:
+    def only_a_key(key: str) -> str | None:
         value = find(key)
         if value and getattr(value, "source", "") in _PROJECT_KINDS:
             text = f"A server does not get {key}. It is {NOT_BESIDE_YOURS}"
@@ -1771,7 +1775,7 @@ def _only_a_projects_key(
             return None
         return value
 
-    return lookup
+    return only_a_key
 
 
 def _key_lookup(
@@ -1942,7 +1946,8 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
                 unused = _PROJECTS_KEY
                 why = f"does not get {name}. It is {unused}"
             elif value is None:
-                if not _key_from_project(config) or not credential_value_sourced(
+                kept = config.own_settings and _key_from_project(config)
+                if not kept or not credential_value_sourced(
                     name, environ=False, root=project_root, past_blank=True
                 ):
                     continue
@@ -3953,8 +3958,8 @@ def resolve_startup_configs(
             auth_available = False
             # One about which a project decides is asked for by its config too:
             # by name, the user's stores would answer (:func:`main_key_lookup`).
-            # So is one with settings of the user's own: the project's files would.
-            asks = not config.own_settings
+            # So is one that does not get an address of the project's files.
+            asks = not config.own_settings or _name_a_key(lookup_keys)
             if source == "configured" or config.project_decides or not asks:
                 own_env = _local_env(config) or {}
                 auth_available = any(
