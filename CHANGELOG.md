@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A server that a project configures gets no variable that only your own overlay sets.** This was so for its key and the further variables that the catalog lists; now it is so for every variable in the `server_env` or `extra_env` of your `~/.pmcp/manifest.yaml`. The server does not start without it, because it may be a limit or an address, and every answer names it. You are affected if such a server has a variable of its own in your overlay, and an approved file of a project also says more about it than its name. Export the variable where the gateway starts. If the server's key is the project's, you can instead run `pmcp secrets set NAME --scope project` in its directory. [Details](README.md#a-server-that-a-project-configures)
+- **Your own program gets the key that your side names.** If your `~/.mcp.json` or `-c` file starts a program, or names an address, under a name for which a project's manifest overlay has an entry too, that entry no longer says which stored key it gets, under which variable or in which header. pmcp's catalog or your own overlay does. If your program relied on the project's entry for this, set the variable in the `env` of your own entry.
+- `pmcp trust approve` says which version gets your stored key, if the file names an exact one.
+- `pmcp trust approve` refuses a project's `.pmcp/manifest.yaml` with `mcpServers` in it also when the file is YAML. It approved one, and said that it sets up no server, which is still so.
+
+### Fixed
+
+- `gateway.health` and `gateway.config_status` list the key in `missing_env_vars` for a server with the `credential_reason` `project_configured`.
+
 ## [7.0.0] - 2026-12-31
 
 ### Upgrade notes

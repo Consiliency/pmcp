@@ -18,6 +18,7 @@ from typing import Any
 import httpx2
 
 from pmcp.config.loader import (
+    listed_for,
     load_configs,
     manifest_server_to_config,
     package_pins,
@@ -317,7 +318,8 @@ def list_project_file(content: bytes, path: Path) -> list[str]:
         )
         lines: list[str] = []
         for name, says in said.items():
-            entry, server = configs.get(name), servers.get(name)
+            entry = configs.get(name)
+            server = listed_for(servers.get(name), entry)
             if says and entry is None and server:
                 entry = _started(server, root)
             if says is None or entry is None:

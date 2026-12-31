@@ -108,6 +108,19 @@ def test_doctor_names_the_key_that_the_users_side_names(
     assert [GITHUB in line for line in lines] == [True], lines
 
 
+def test_the_approval_names_the_key_that_the_users_side_names(
+    box: Box, approve_project_file: Any
+) -> None:
+    """Also where the key has two names, of which pmcp stores one."""
+    entry = {**MINE, "env_var": OTHER}
+    _overlay(box, approve_project_file, {"servers": {"brightdata": entry}})
+    box.config({"brightdata": OWN})
+    box.store(BRIGHTDATA_API_TOKEN="users", **{OTHER: "another"})
+    file = box.project / ".pmcp" / "manifest.yaml"
+    text = "\n".join(list_project_file(file.read_bytes(), file))
+    assert "gets your stored BRIGHTDATA_API_TOKEN" in text and OTHER not in text
+
+
 def test_a_project_names_no_key_for_a_program_that_only_the_user_has(
     box: Box, approve_project_file: Any
 ) -> None:
