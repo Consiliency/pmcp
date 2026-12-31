@@ -2353,9 +2353,8 @@ def test_a_link_beneath_a_registered_error_prints_its_class_alone() -> None:
         raise RuntimeError(f"wrapped {s}") from beneath
     except RuntimeError as error:
         above = error
-    from tests.test_argument_error_echo import _exception_group
 
-    group = _exception_group()("group", [beneath, ValueError(s)])
+    group = ExceptionGroup("group", [beneath, ValueError(s)])
     for error in (beneath, above, group):
         text = exception_text(error) + safe_traceback_text(error)
         assert not any(form in text for form in _forbidden_any_case(s)), text
@@ -2498,7 +2497,6 @@ def test_no_proxy_refusal_reaches_any_renderer(
     from pmcp.argument_errors import exception_text, safe_traceback_text
     from pmcp.auth import sanitize_auth_diagnostic
     from pmcp.client.manager import describe_exception
-    from tests.test_argument_error_echo import _exception_group
 
     s = _GRID_S
     caplog.set_level(logging.DEBUG)
@@ -2516,7 +2514,7 @@ def test_no_proxy_refusal_reaches_any_renderer(
         "safe_traceback_text": safe_traceback_text(error),
         "describe_exception": describe_exception(error),
         "describe_exception(group)": describe_exception(
-            _exception_group()("group", [error])
+            ExceptionGroup("group", [error])
         ),
         "sanitize_auth_diagnostic": sanitize_auth_diagnostic(error, max_length=None),
         "log": "\n".join(_record_text(record) for record in caplog.records),
@@ -3108,7 +3106,6 @@ def test_a_helper_the_sdk_calls_is_the_sdks(helper: str, site: str) -> None:
 
     from pmcp.argument_errors import exception_text, safe_traceback_text
     from pmcp.client.manager import describe_exception
-    from tests.test_argument_error_echo import _exception_group
 
     s = _GRID_S
     path, function = site.split("::")
@@ -3130,7 +3127,7 @@ def test_a_helper_the_sdk_calls_is_the_sdks(helper: str, site: str) -> None:
         "safe_traceback_text": safe_traceback_text(error),
         "describe_exception": describe_exception(error),
         "describe_exception(group)": describe_exception(
-            _exception_group()("group", [error])
+            ExceptionGroup("group", [error])
         ),
     }
     leaked = {k: v[:200] for k, v in texts.items() if s in v}

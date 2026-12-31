@@ -81,6 +81,50 @@ stay. Three things are as before again:
 - 7.0.0 has its own Skills pin,
   `9ed8b325394b7de92ec5ae265c470e3e31d1fcdb736d8a947ff8cb6e2e3d496e`.
 
+## Unreleased (after 7.1.0)
+
+This is on `main` and in no release yet. Some installations of 7.x cannot take it as they are, so it
+belongs in a new major version.
+
+### pmcp needs Python 3.12 or newer
+
+**Am I affected?** You are if pmcp runs on Python 3.10 or 3.11, for example the system Python of
+Debian 12 or Ubuntu 22.04. To see which one it is, run the line for your installation:
+
+```bash
+"$(uv tool dir)/pmcp/bin/python" --version    # a uv tool install
+python3 --version                              # a pip install, in its environment
+```
+
+If you start pmcp with `uvx pmcp`, you are affected when the computer has only an older Python: uv
+uses the one it finds, and the last pmcp that runs on it.
+
+**What changed.** pmcp 7.x also runs on 3.10 and 3.11; the next major version does not. Nothing
+tells you: on an older Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp` and `uvx pmcp`
+report no error and stay on the last 7.x, which gets no more fixes.
+
+**What to do.** For a uv tool, install it again with a newer Python. uv downloads one if you have
+none:
+
+```bash
+uv tool install --python 3.12 pmcp
+```
+
+Where a client or service runs `uvx pmcp`, name the Python there. uv downloads this one too:
+
+```bash
+uvx --python 3.12 pmcp
+```
+
+For pip, make a new environment with Python 3.12 or newer and install pmcp there. If a service or a
+client starts pmcp by its path, give it the new path. Your configuration, approvals and stored keys
+stay as they are. You can do all this before the upgrade: 7.x runs on 3.12 too.
+
+**How to verify.** Restart the gateway. `pmcp --version`, or `uvx --python 3.12 pmcp --version`,
+prints the new version, and the command at the top prints Python 3.12 or newer.
+
+To stay on 7.x for now, pin a version below 8.
+
 
 # Upgrading from 6.x to 7.0
 

@@ -31,7 +31,6 @@ import gc
 import json
 import logging
 import socket
-import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -768,11 +767,6 @@ async def test_a_genuine_cancellation_is_never_turned_into_an_answer(
             await _joined(lifetime, probe.wait_for_release)
         assert outer.cancelled_caught
     else:
-        if source == "task" and sys.version_info < (3, 11):
-            pytest.skip(
-                "a task cannot tell it is being cancelled before Python 3.11 "
-                "(Task.cancelling); there the transport marks the request cut"
-            )
         handler = asyncio.create_task(_joined(lifetime, probe.wait_for_release))
         await asyncio.wait_for(probe.entered.wait(), _HANG_GUARD_S)
         if source == "transport-cut":
@@ -862,34 +856,6 @@ async def test_a_spawn_abandoned_at_shutdown_is_answered_as_an_interruption() ->
         )
     assert caught.value.code == INTERNAL_ERROR
     assert caught.value.message == lifetimes.REQUEST_INTERRUPTED_MESSAGE
-
-
-@pytest.mark.skipif(
-    sys.version_info >= (3, 11),
-    reason="from Python 3.11 a task knows it is being cancelled (Task.cancelling)"
-    " and the cancellation propagates: the `task` case above",
-)
-async def test_before_python_3_11_a_direct_task_cancel_is_answered() -> None:
-    """Current behaviour on Python 3.10, written down rather than changed
-    (PR 515 round 3, G6). Before `Task.cancelling` a task cannot tell that
-    its own `cancel()` was called. A handler whose task is cancelled
-    directly -- not through an anyio scope, and not by the transport, which
-    marks the request cut first -- therefore looks like work that awaited
-    something another party cancelled: the work is cancelled, and the
-    handler answers `INTERNAL_ERROR` instead of ending cancelled. Nothing in
-    this transport cancels a handler's task that way (the SDK and the
-    handler's own deadline use scopes; `serve_within_lifetime` cuts first),
-    and the guard is deliberately not widened for it."""
-    probe = _Probe()
-    lifetime = lifetimes.RequestLifetime(600.0)
-    handler = asyncio.create_task(_joined(lifetime, probe.wait_for_release))
-    await asyncio.wait_for(probe.entered.wait(), _HANG_GUARD_S)
-    handler.cancel()
-    with pytest.raises(MCPError) as caught:
-        await asyncio.wait_for(handler, _HANG_GUARD_S)
-    assert caught.value.code == INTERNAL_ERROR
-    assert caught.value.message == lifetimes.REQUEST_INTERRUPTED_MESSAGE
-    assert (probe.calls, probe.completed, probe.cancelled) == (1, 0, 1)
 
 
 # ---------------------------------------------------------------------------

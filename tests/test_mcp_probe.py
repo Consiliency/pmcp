@@ -340,19 +340,6 @@ for line in sys.stdin:
 """
 
 
-def _exception_group_type() -> type:
-    """The builtin on 3.11+, the backport on 3.10 (as anyio provides it)."""
-    import sys
-
-    if sys.version_info >= (3, 11):
-        import builtins
-
-        return builtins.ExceptionGroup
-    from exceptiongroup import ExceptionGroup
-
-    return ExceptionGroup
-
-
 @pytest.fixture
 def stdio(monkeypatch):
     from pmcp.types import LocalMcpServerConfig
@@ -1019,8 +1006,6 @@ async def test_exception_group_classifies_all_leaves(
 ):
     import pmcp.client.probe as probe
 
-    ExceptionGroup = _exception_group_type()
-
     leaves = [ConnectionError(SECRET), specific]
 
     async def attempt(*args, **kwargs):
@@ -1083,8 +1068,7 @@ async def test_deadline_does_not_leave_task_cancelling(remote):
     async def run():
         assert (await probe_server(config, timeout=0.05)).reason == "timeout"
         task = asyncio.current_task()
-        if hasattr(task, "cancelling"):
-            assert task.cancelling() == 0
+        assert task.cancelling() == 0
         await asyncio.sleep(0)
 
     await asyncio.create_task(run())
@@ -1107,7 +1091,6 @@ def test_probe_rpc_error_keeps_no_peer_values(code):
 
 
 def test_group_reason_precedence_is_order_independent():
-    ExceptionGroup = _exception_group_type()
     from pmcp.client.probe import _failure_reason
     from pmcp.client.result_guard import UnsupportedProtocolVersion
     from itertools import permutations
@@ -1129,7 +1112,6 @@ def test_group_reason_precedence_is_order_independent():
 
 
 def test_deep_exception_group_retains_timeout_classification():
-    ExceptionGroup = _exception_group_type()
     from pmcp.client.probe import _failure_reason
 
     error = httpx2.ReadTimeout(SECRET)

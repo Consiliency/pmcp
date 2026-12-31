@@ -9,8 +9,8 @@ Thank you for your interest in contributing to PMCP (Progressive MCP)!
 git clone https://github.com/Consiliency/pmcp
 cd pmcp
 
-# Install with uv (recommended; CI runs the full suite on Python 3.12, and pmcp
-# supports 3.10 and later)
+# Install with uv (recommended; pmcp needs Python 3.12 or newer, and CI runs
+# the full suite on 3.12)
 uv sync --all-extras -p 3.12
 
 # Or with pip (the tests need the http extra as well as dev)
@@ -39,8 +39,9 @@ uv run --locked python scripts/pytest_temp.py --
 
 # Full suite, parallel with coverage (coverage must stay at or above 60%).
 # Hosted CI's exact commands, including its extra reporting flags, live in
-# .github/workflows/test.yml and release.yml; windows.yml and
-# sdk-qualification.yml run selected tests only.
+# .github/workflows/test.yml and release.yml; windows.yml runs selected tests
+# only. So does sdk-qualification.yml, on the newest MCP SDK that pyproject.toml
+# allows; it is advisory and can fail when a new SDK comes out.
 uv run --locked python scripts/pytest_temp.py -- tests/ -v --tb=short -n auto --dist loadfile --cov --cov-report=xml --cov-report=term-missing
 
 # Run with coverage

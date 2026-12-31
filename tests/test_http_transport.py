@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 from copy import copy
 from textwrap import indent
@@ -850,7 +851,11 @@ def test_envelope_rejection_does_not_echo_caller_value() -> None:
     status, text, headers = _post_all([("grok", body, _MCP_HEADERS)])["grok"]
     assert status == 400
     assert secret not in text and secret not in headers
-    assert '"code":-32602' in text and "Validation error: " in text
+    assert json.loads(text) == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32600, "message": "Body must be a single JSON-RPC message"},
+    }
 
 
 def test_value_free_rejection_rewrites_only_request_built_parts() -> None:

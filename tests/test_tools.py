@@ -4552,24 +4552,10 @@ class TestCapabilityAndProvision:
         assert isinstance(probe_calls["env"], dict)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "raised",
-        [asyncio.TimeoutError, TimeoutError],
-        ids=["asyncio-timeouterror", "builtin-timeouterror"],
-    )
     async def test_update_server_reports_a_probe_timeout_instead_of_raising(
-        self, monkeypatch, raised
+        self, monkeypatch
     ):
-        """A hung update probe must come back as ok=False, on every supported version.
-
-        `_run_update_probe_command` bounds the probe with `bounded_wait` (`asyncio.wait_for` until Consiliency/pmcp#324), and
-        on the 3.10 floor `asyncio.TimeoutError` is NOT the builtin `TimeoutError`
-        and not a subclass of it -- so a handler catching only the builtin lets the
-        timeout escape and `update_server` raises instead of answering. Both classes
-        are exercised because they are the same object on 3.11+ and distinct on
-        3.10; the parametrisation is what keeps the fix from silently doing nothing
-        on the oldest supported version.
-        """
+        """A hung update probe must come back as ok=False."""
         client_manager = MockClientManager(create_mock_tools())
         gateway_tools = GatewayTools(
             client_manager=client_manager,  # type: ignore
@@ -4604,7 +4590,7 @@ class TestCapabilityAndProvision:
         )
 
         async def _hung_probe(command, env=None):
-            raise raised("probe hung")
+            raise TimeoutError("probe hung")
 
         monkeypatch.setattr(gateway_tools, "_run_update_probe_command", _hung_probe)
 
@@ -4615,17 +4601,8 @@ class TestCapabilityAndProvision:
         assert "timed out" in result.message.lower(), result.message
 
     @pytest.mark.asyncio
-    async def test_the_update_probe_normalises_its_timeout_to_the_builtin(
-        self, monkeypatch
-    ):
-        """The asyncio timeout class must not escape the helper.
-
-        `bounded_wait` (like `asyncio.wait_for`) raises `asyncio.TimeoutError`, which on 3.10 is not
-        the builtin and not a subclass of it. The helper converts before the
-        exception reaches any caller, so a caller can catch one type on every
-        supported version -- the same contract `ClientManager._send_request`
-        provides. Covers the path the caller-level test above stubs out.
-        """
+    async def test_the_update_probe_reaps_and_explains_its_timeout(self, monkeypatch):
+        """`bounded_wait` raises without a message; the helper gives it one."""
         gateway_tools = GatewayTools(
             client_manager=MockClientManager(create_mock_tools()),  # type: ignore
             policy_manager=PolicyManager(),
@@ -4651,18 +4628,12 @@ class TestCapabilityAndProvision:
             reaped.append(label)
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
-        # The probe waits with `bounded_wait` since Consiliency/pmcp#324
-        # round 6 (`asyncio.wait_for` can swallow a same-turn cancel).
         monkeypatch.setattr("pmcp.tools.handlers.bounded_wait", _timing_out)
         monkeypatch.setattr("pmcp.tools.handlers._terminate_process_tree", _fake_reap)
 
         with pytest.raises(TimeoutError) as excinfo:
             await gateway_tools._run_update_probe_command(["npx", "pkg", "--help"])
 
-        # The builtin, not the asyncio class -- on 3.10 `type(...) is TimeoutError`
-        # is the whole point and `isinstance` against the asyncio class would pass
-        # for the unfixed code on 3.11+.
-        assert type(excinfo.value) is TimeoutError
         assert "timed out" in str(excinfo.value)
         # The process tree is still reaped before propagating.
         assert reaped == ["update-probe"]

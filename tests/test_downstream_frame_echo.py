@@ -237,7 +237,7 @@ _DOWNSTREAM_LOGIC = textwrap.dedent(
         elif state["shape"] == "json-deep":
             head = '{"jsonrpc":"2.0","id":%s,"error":{"message":"m","data":' % json.dumps(rid)
             # Deep enough that every supported interpreter rejects it: 3.12's
-            # json parses 1500 levels (3.10 and 3.11 do not), and then the
+            # json parses 1500 levels, and then the
             # frame is a valid one and never reaches the stdout-line record.
             # Inline: this function runs as the downstream script's source.
             return (head + "[" * 100_000 + "0" + "]" * 100_000 + ',"code":%s}}' % json.dumps(s)).encode()
@@ -1025,7 +1025,7 @@ async def test_no_caller_argument_reaches_the_log_through_a_transport(
             # The SDK did log the outgoing request -- masked, as every
             # `mcp.*` client record is (rev 26).
             assert any(
-                r.getMessage() == "Sending client message: <...>" for r in records
+                r.getMessage() == "Sending client message: <text>" for r in records
             ), [r.getMessage() for r in records][:20]
     finally:
         await manager.disconnect_server("frames", force=True)

@@ -32,20 +32,13 @@ import json
 import logging
 import math
 import re
-import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib import resources as importlib_resources
+from importlib.resources.abc import Traversable
 from time import monotonic
 from typing import Any, Literal
-
-# importlib.abc.Traversable was deprecated in 3.12 and removed in 3.14; its
-# home since 3.11 is importlib.resources.abc.
-if sys.version_info >= (3, 11):
-    from importlib.resources.abc import Traversable
-else:  # pragma: no cover - Python 3.10
-    from importlib.abc import Traversable
 
 import yaml
 from yaml import events as yaml_events
@@ -720,17 +713,9 @@ DISTRIBUTION = "pmcp"
 _Node = Traversable
 
 
-def _child(node: _Node, *parts: str) -> _Node:
-    """``node`` joined one segment at a time (Python 3.10's Traversable
-    ``joinpath`` takes exactly one)."""
-    for part in parts:
-        node = node.joinpath(part)
-    return node
-
-
 def packaged_root() -> _Node:
     """The installed ``builtin`` directory, through the package reader."""
-    return _child(importlib_resources.files("pmcp.skills"), "builtin")
+    return importlib_resources.files("pmcp.skills").joinpath("builtin")
 
 
 def installed_version() -> str | None:
@@ -914,7 +899,7 @@ def load_package(
 ) -> FirstPartyPackage:
     """Check the manifest pin and the installed distribution/version, then
     validate every static entry. File bodies are not read."""
-    node = _child(root, MANIFEST_NAME)
+    node = root.joinpath(MANIFEST_NAME)
     try:
         with node.open("rb") as handle:
             data = handle.read(limits.max_manifest_bytes + 1)
@@ -987,7 +972,7 @@ def load_package(
 def packaged_manifest_sha256(root: _Node | None = None) -> str:
     """SHA-256 of the installed manifest bytes: the value an operator pins
     after reviewing the packaged content."""
-    node = _child(root or packaged_root(), MANIFEST_NAME)
+    node = (root or packaged_root()).joinpath(MANIFEST_NAME)
     with node.open("rb") as handle:
         return hashlib.sha256(handle.read()).hexdigest()
 
@@ -1004,7 +989,7 @@ class VerifiedFile:
 
 
 def _read_bounded(root: _Node, record: FileRecord, limit: int) -> bytes:
-    node = _child(root, *record.relative)
+    node = root.joinpath(*record.relative)
     try:
         if not node.is_file():
             raise SkillsRefusal("unavailable")

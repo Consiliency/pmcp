@@ -8,7 +8,7 @@ version = "7.1.0"
 description = "PMCP - Progressive MCP: Minimal context bloat with on-demand tool discovery"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 authors = [
     { name = "ViperJuice", email = "viperjuice@users.noreply.github.com" }
 ]
@@ -19,8 +19,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Environment :: Console",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
@@ -54,11 +52,12 @@ dependencies = [
     # future 3.x may reshape either surface again; raising this cap requires
     # re-auditing both the way P2 did for 2.x, not just relaxing the pin.
     #
-    # The 2.x APIs above require at least 2.0.0; the security floor is now
-    # 2.2.0, which excludes GHSA-84m7-p3x7-pcfv's unbounded stateful HTTP
-    # session retention (Consiliency/pmcp#403). min-version-smoke installs
-    # this exact floor and proves a real downstream tool call through pmcp.
-    "mcp>=2.2.0,<3.0.0",
+    # The floor is the release the lock and the full suite use, so that every
+    # install runs on the SDK that was tested. It also excludes
+    # GHSA-84m7-p3x7-pcfv, fixed in 2.2.0 (Consiliency/pmcp#403).
+    # min-version-smoke installs this exact floor and proves a real
+    # downstream tool call through pmcp.
+    "mcp>=2.4.1,<3.0.0",
     # httpx (distinct from httpx2 below) is for cli.py's two diagnostics
     # probes (_probe_sse_endpoint, _probe_http_health), which do a bare
     # `import httpx`. Through mcp 1.x this rode in transitively via mcp's
@@ -74,8 +73,8 @@ dependencies = [
     # owns its own), and pmcp constructs one explicitly with
     # follow_redirects=True to match 1.x's create_mcp_http_client default,
     # since httpx2.AsyncClient's own default is False. The floor matches
-    # mcp 2.0.0's own `Requires-Dist: httpx2>=2.5.0`.
-    "httpx2>=2.5.0,<3.0.0",
+    # mcp 2.4.1's own `Requires-Dist: httpx2>=2.10.0`.
+    "httpx2>=2.10.0,<3.0.0",
     # certifi is auth_check.py's trust roots (Consiliency/pmcp#487): a provider
     # check verifies TLS against a fixed bundle, never SSL_CERT_FILE or
     # SSL_CERT_DIR. Declared directly rather than left transitive through

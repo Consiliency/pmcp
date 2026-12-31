@@ -596,9 +596,8 @@ def _deep_alias_overlay(depth: int) -> str:
 def test_a_deeply_aliased_overlay_loads_as_on_main(
     depth: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Round 1 (codex B1): 500 chained anchors made pickle raise on 3.10/3.11.
-    Whether the result is cached depends on the interpreter (3.12 pickles it),
-    so this asserts only what main guarantees: the load succeeds, twice, and
+    """Round 1 (codex B1). Whether the result is cached depends on pickle's
+    recursion limit, so this asserts only that the load succeeds, twice, and
     nothing logged carries a value."""
     _user_overlay(_deep_alias_overlay(depth))
     with caplog.at_level(logging.DEBUG, logger="pmcp.manifest.loader"):

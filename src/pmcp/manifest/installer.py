@@ -93,7 +93,7 @@ NPX_ANSWER_SECONDS = 600.0
 UVX_STARTUP_SECONDS = 3
 
 # How often the monitor looks at the process and its timers while the output is
-# quiet. An exit is not always announced: on Python 3.11 `Process.wait()` also
+# quiet. An exit is not always announced: on Python 3.12 `Process.wait()` also
 # waits for the pipes to close, which a grandchild can hold open.
 MONITOR_POLL_SECONDS = 1.0
 

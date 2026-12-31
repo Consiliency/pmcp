@@ -631,16 +631,11 @@ def _parse_error_types() -> tuple[type[BaseException], ...]:
     rendered the same way for one rule. python-dotenv does not raise on bad
     input (it logs the line number only).
     """
+    import tomllib
+
     import yaml
 
-    types: list[type[BaseException]] = [yaml.YAMLError, json.JSONDecodeError]
-    try:
-        import tomllib  # Python 3.11+
-
-        types.append(tomllib.TOMLDecodeError)
-    except ImportError:  # pragma: no cover - Python 3.10
-        pass
-    return tuple(types)
+    return (yaml.YAMLError, json.JSONDecodeError, tomllib.TOMLDecodeError)
 
 
 _PARSE_ERRORS: tuple[type[BaseException], ...] = ()

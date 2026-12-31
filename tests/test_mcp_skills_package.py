@@ -164,7 +164,7 @@ async def test_installed_manifest_bytes() -> None:
     installed version, pin, and every member's identity, representation, MIME,
     size and digest -- each member compared byte-for-byte."""
     root = upstream.packaged_root()
-    raw_manifest = upstream._child(root, upstream.MANIFEST_NAME).read_bytes()
+    raw_manifest = root.joinpath(upstream.MANIFEST_NAME).read_bytes()
     pin = hashlib.sha256(raw_manifest).hexdigest()
     assert upstream.packaged_manifest_sha256() == pin
     manifest = json.loads(raw_manifest)
@@ -187,7 +187,7 @@ async def test_installed_manifest_bytes() -> None:
         "skill://pmcp/gateway-health/references/health-fields.md",
     }
     for record in entry.files.values():
-        node = upstream._child(root, *record.relative)
+        node = root.joinpath(*record.relative)
         assert node.is_file(), f"{record.uri} is not in the installed package"
         data = node.read_bytes()
         assert len(data) == record.size, (record.uri, len(data))
@@ -201,7 +201,7 @@ async def test_installed_manifest_bytes() -> None:
         assert verified.text is not None
         assert verified.text.encode("utf-8") == data
     # The entry's own frontmatter is the approved frontmatter, exactly.
-    head = upstream._child(root, *entry.files[entry.uri].relative).read_bytes().decode()
+    head = root.joinpath(*entry.files[entry.uri].relative).read_bytes().decode()
     assert json_equal(load_yaml_core12(split_frontmatter(head)), entry.frontmatter)
 
 
