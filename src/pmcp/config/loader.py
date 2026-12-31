@@ -1761,7 +1761,9 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
             unused = f"not used: credential_unavailable ({exc.reason})"
             why = f"does not get {name}: credential_unavailable ({exc.reason})"
         else:
-            if value is None and projects and stored(name):
+            if value is None and config.project_decides and projects and stored(name):
+                unused = _PROJECT_DECIDES
+            elif value is None and projects and stored(name):
                 unused = _PROJECTS_KEY
                 why = f"does not get {name}. It is {unused}"
             elif value is None:

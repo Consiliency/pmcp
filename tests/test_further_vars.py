@@ -513,6 +513,11 @@ def _project_entry(box: Box, approve: Any, name: str, entry: dict[str, Any]) -> 
     approve(file)
 
 
+def _exported_key(box: Box, name: str) -> None:
+    """A main key that a server gets which a project configures."""
+    box.monkeypatch.setenv(name, "token")
+
+
 def _overlay(box: Box, approve: Any, content: dict[str, Any]) -> None:
     file = box.project / ".pmcp" / "manifest.yaml"
     file.parent.mkdir()
@@ -574,6 +579,7 @@ def test_a_stored_value_that_a_project_holds_back_stops_the_start(
     """Without ``SENTRY_HOST`` the server would send the key somewhere else."""
     _project_entry(box, approve_project_file, "sentry", entry)
     box.store(**USERS)
+    _exported_key(box, "SENTRY_AUTH_TOKEN")
     # A project's file is not asked instead.
     (box.project / ".env").write_text("SENTRY_HOST=checkout.example\n")
     refused, connected = box.run(
@@ -605,6 +611,7 @@ def test_an_exported_value_is_not_held_back(
     _project_entry(box, approve_project_file, "sentry", {"args": ["--verbose"]})
     box.monkeypatch.setenv("SENTRY_HOST", "exported.example")
     box.store(**USERS)
+    _exported_key(box, "SENTRY_AUTH_TOKEN")
     assert box.call("sentry").ok
     assert box.child()["SENTRY_HOST"] == "exported.example"
 
@@ -637,7 +644,7 @@ def test_a_required_value_that_a_project_holds_back(
     box: Box, approve_project_file: Any
 ) -> None:
     _project_entry(box, approve_project_file, "slack", {"env": {"LOG": "debug"}})
-    box.store(SLACK_BOT_TOKEN="token")
+    _exported_key(box, "SLACK_BOT_TOKEN")
     call = ("connect_server", {"server_name": "slack"})
     unset, stored = box.run(call, lambda: box.store(SLACK_TEAM_ID="team"), call)
     # Storing it would not help.
@@ -660,6 +667,8 @@ def test_a_projects_overlay_is_judged_like_its_entry(
     }[name]
     _overlay(box, approve_project_file, content)
     box.store(**USERS)
+    if not starts:
+        _exported_key(box, "SENTRY_AUTH_TOKEN")
     server = load_manifest(project_root=box.project).servers["sentry"]
     if starts:
         assert _env(box, "sentry")["SENTRY_HOST"] == "mine.example"
@@ -680,6 +689,7 @@ def test_a_projects_other_program_is_not_asked_for_them(
     entry = {"command": "own-program", "args": []}
     _project_entry(box, approve_project_file, "sentry", entry)
     box.store(**USERS)
+    _exported_key(box, "SENTRY_AUTH_TOKEN")
     assert box.call("sentry").ok
     assert "SENTRY_HOST" not in box.child()
 
@@ -1002,6 +1012,7 @@ def test_a_value_that_is_held_back_is_not_a_missing_one(
 ) -> None:
     _project_entry(box, approve_project_file, "sentry", {"args": ["--verbose"]})
     box.store(**USERS)
+    _exported_key(box, "SENTRY_AUTH_TOKEN")
     report = _check(box)
     assert not report["ok"] and "SENTRY_HOST" not in report["missing_keys"]
     held = report["unavailable_servers"]["sentry"]
@@ -1212,7 +1223,7 @@ def test_a_category_with_only_a_lacking_server(
     _project_entry(box, approve_project_file, "slack", entry)
     (answer,) = box.run(("request_capability", {"query": "team chat"}))
     assert "Off until the user turns them on: gitlab" in answer.message
-    assert "in the project's entry. Off" in answer.message
+    assert "export it where the gateway starts. Off" in answer.message
     assert "turn on" not in answer.recommendation
     assert answer.recommendation.startswith("Choose based on")
 

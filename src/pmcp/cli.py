@@ -1166,6 +1166,11 @@ Used only when the flag is not given:
         type=Path,
         help="File whose current content is approved",
     )
+    trust_approve_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print what the file sets up, and approve nothing",
+    )
 
     trust_subparsers.add_parser(
         "list",
@@ -3224,7 +3229,7 @@ async def run_upgrade(args: argparse.Namespace) -> None:
         print(f"error: unsupported --method={method}", file=sys.stderr)
         sys.exit(2)
 
-    if args.dry_run:
+    if getattr(args, "dry_run", False):
         print(f"[dry-run] would run: {' '.join(cmd)}")
         return
 
@@ -3845,12 +3850,19 @@ def _run_trust_approve(args: argparse.Namespace) -> None:
     # which `run_trust` maps to a non-zero exit -- the same contract as the
     # served/cwd residency guard in `trust_store_path`).
     trust_store.assert_store_outside_path_checkout(path)
-    # Approving the file turns these on, so this comes before that.
+    # What the file does comes before the approval.
     if marked := _marked_in_file(content):
         print("This also turns on servers that pmcp keeps off until you allow them:")
         for name, server in marked:
             why = server.risk.why if server.risk else ""
             print(f"  {_marked_name(name, server)}: {why}")
+    from pmcp.project_file_listing import list_project_file
+
+    for line in list_project_file(content, path):
+        print(line)
+    if getattr(args, "dry_run", False):
+        print("Nothing was approved.")
+        return
     rec = trust_store.record(
         path, content, trust_store.PROJECT_SCOPE, trust_store.APPROVED
     )

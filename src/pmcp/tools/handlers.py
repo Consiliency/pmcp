@@ -1934,10 +1934,11 @@ class GatewayTools:
 
     def _holds_name_only(self, server_name: str) -> str | None:
         """Why, at the last load, the name was held while a hosted server must
-        not stand in for its entry (``HELD_NAME_REASONS``), else ``None``."""
+        not stand in for its entry (``HELD_NAME_REASONS``), or a stored key was
+        not for the entry (``PROJECT_CONFIGURED``), else ``None``."""
         observation = self._startup_observations.get(server_name)
         reason = getattr(observation, "credential_reason", None)
-        if reason not in HELD_NAME_REASONS:
+        if reason not in (*HELD_NAME_REASONS, PROJECT_CONFIGURED):
             return None
         return None if self._client_manager.is_server_online(server_name) else reason
 

@@ -41,6 +41,7 @@ from pmcp.config.loader import (
     startup_skip_message,
     with_current_credential,
 )
+from pmcp.credential_state import PROJECT_CONFIGURED, CredentialUnavailableError
 from pmcp.errors import GatewayException
 from pmcp.manifest import loader
 from pmcp.manifest.installer import (
@@ -249,6 +250,11 @@ def test_brightdata_still_uses_a_key_stored_under_the_old_name(box: Box) -> None
 
 
 # --- another service's key ----------------------------------------------------
+
+
+def _project_store(box: Box, **values: str) -> None:
+    lines = [f"{key}={value}\n" for key, value in values.items()]
+    (box.project / ".env.pmcp").write_text("".join(lines))
 
 
 def _plant(box: Box, where: str, key: str) -> None:
@@ -1372,7 +1378,12 @@ def test_a_project_overlay_that_replaces_the_entry_does_not_swap_the_key(
         [refused] = box.run(("connect_server", {"server_name": name}))
         assert refused.auth_state == "missing_auth"
         assert box.spawns() == []
-    box.store(**{stored: STORED})
+        # The user's stored key is not for a server that a project configures.
+        box.store(**{stored: OTHER})
+        [refused] = box.run(("connect_server", {"server_name": name}))
+        assert f"pmcp secrets set {stored} --scope project" in refused.next_step
+        assert box.spawns() == []
+    _project_store(box, **{stored: STORED})
     assert box.call(name).ok
     [(argv, child)] = box.spawns()
     assert "--of-the-project" in argv
@@ -1548,7 +1559,9 @@ def _old_entry(name: str, form: str = "of 4.0.1", **more: Any) -> dict[str, Any]
     return {**entry, **more}
 
 
-@pytest.mark.parametrize("operator", ["nothing", "stored", "overlay", "own copy"])
+@pytest.mark.parametrize(
+    "operator", ["nothing", "stored", "in the project", "overlay", "own copy"]
+)
 @pytest.mark.parametrize("place", ["extra_env", "server_env"])
 @pytest.mark.parametrize("form", UNMARKED)
 @pytest.mark.parametrize("name", NAMES)
@@ -1573,7 +1586,9 @@ def test_no_form_of_a_project_overlay_gives_a_key(
     elif operator == "own copy":
         copy = _old_entry(name, extra_env={generic: OWN})
         box.overlay(servers={name: copy})
-    if operator != "nothing":
+    if operator == "in the project":
+        _project_store(box, **{stored: STORED})
+    elif operator != "nothing":
         box.store(**{stored: STORED})
     approve_project_file(_project_overlay(box, **document))
     has_own = operator in ("overlay", "own copy")
@@ -1583,13 +1598,18 @@ def test_no_form_of_a_project_overlay_gives_a_key(
         box.log.unlink(missing_ok=True)
         answers = box.run(_invoke(name), ("restart_server", {"server_name": name}))
         children = [env for _argv, env in box.spawns()]
-        # The entry of 4.0.1 asks for a key; the other two start without one.
+        # The entry of 4.0.1 asks for a key; the other two start without one,
+        # but not while the user has one that this project's server cannot get.
         starts = operator != "nothing" or form != "of 4.0.1"
+        if operator == "stored":
+            starts = False
+            step = f"pmcp secrets set {stored} --scope project"
+            assert step in _text(answers[0])
         assert answers[0].ok is starts
         assert bool(children) is starts
         for child in children:
             assert OTHER not in child.values()
-            key = OWN if has_own else STORED if operator == "stored" else None
+            key = OWN if has_own else STORED if operator != "nothing" else None
             assert child.get(generic) == key
             assert child["LEVEL"] == "1"
     assert f"sets the key of server '{name}': ignored" in caplog.text
@@ -1664,7 +1684,12 @@ def test_a_project_entry_cannot_name_another_stored_key(
     [refused] = box.run(call)
     assert not refused.ok
     assert box.spawns() == []
-    box.store(**{stored: STORED})
+    box.store(**{stored: OTHER})
+    [refused] = box.run(call)
+    assert f"{stored} is stored, not used" in _text(refused)
+    assert ANOTHERS not in _text(refused) and box.spawns() == []
+    with (box.project / ".env.pmcp").open("a") as file:
+        file.write(f"{stored}={STORED}\n")
     [answer] = box.run(call)
     assert answer.ok
     assert box.child()[generic] == STORED
@@ -1701,7 +1726,8 @@ CONFIGURED: list[Callable[[str], dict[str, Any]] | None] = [
 
 
 @pytest.mark.parametrize(
-    "operator", ["nothing", "stored", "exported", "overlay", "own name"]
+    "operator",
+    ["nothing", "stored", "in the project", "exported", "overlay", "own name"],
 )
 @pytest.mark.parametrize("env_var", WRITTEN)
 def test_no_field_of_a_project_entry_changes_the_key(
@@ -1710,8 +1736,11 @@ def test_no_field_of_a_project_entry_changes_the_key(
     operator: str,
     approve_project_file: Callable[[Path], None],
 ) -> None:
-    """The child's key is the one it has without the project's overlay."""
-    if operator != "nothing":
+    """The child's key is the one it has without the project's overlay, or the
+    server is not started: the project does not get a key stored for the user."""
+    if operator == "in the project":
+        _project_store(box, **{SERVERS[name][1]: STORED for name in NAMES})
+    elif operator != "nothing":
         box.store(**{SERVERS[name][1]: STORED for name in NAMES})
     if operator == "overlay":
         box.overlay(server_env={name: {SERVERS[name][1]: OWN} for name in NAMES})
@@ -1738,9 +1767,17 @@ def test_no_field_of_a_project_entry_changes_the_key(
         found: list[Any] = []
         for name in NAMES:
             generic, _stored, _package = SERVERS[name]
-            config = configs.get(name) or manifest_server_to_config(
-                servers[name], box.project
-            )
+            try:
+                config = configs.get(name) or manifest_server_to_config(
+                    servers[name], box.project
+                )
+                if config.credential_unavailable == PROJECT_CONFIGURED:
+                    raise CredentialUnavailableError(config.credential_unavailable)
+            except CredentialUnavailableError as exc:
+                assert exc.reason == PROJECT_CONFIGURED
+                refused.append(name)
+                found.append(...)
+                continue
             run = config.config
             if not isinstance(run, LocalMcpServerConfig) or not run.command:
                 found.append(...)
@@ -1752,8 +1789,11 @@ def test_no_field_of_a_project_entry_changes_the_key(
             found.append(child.get(generic))
         return found
 
+    refused: list[str] = []
     wanted = [keys(own) for own in CONFIGURED]
-    given = {"nothing": None, "stored": STORED}.get(operator, OWN)
+    assert not refused
+    given = {"nothing": None, "stored": STORED, "in the project": STORED}
+    given = given.get(operator, OWN)
     # Another program keeps the exported value, unless a stored name of the
     # operator's own says which key it gets.
     other = OWN if operator == "own name" else OTHER
@@ -1786,7 +1826,9 @@ def test_no_field_of_a_project_entry_changes_the_key(
                     assert got in (want, ...), document
                     compared += got is not ...
             turn += 1
-    assert compared > 60
+    # Next to the user's own entry with its own program nothing is held back.
+    assert compared > (12 if operator in ("stored", "own name") else 60)
+    assert bool(refused) is (operator in ("stored", "own name"))
 
 
 @pytest.mark.parametrize("opted_in", ["entry", "overlay", "nobody"])
@@ -1804,7 +1846,10 @@ def test_a_project_entry_and_a_reference_in_the_operators_overlay(
     entry["extra_env"] = {"SQUARE_ACCESS_TOKEN": reference}
     entry["resolve_secret_refs"] = opted_in == "overlay"
     box.overlay(servers={"square": entry})
-    box.store(SQUARE_ACCESS_TOKEN=STORED)
+    if opted_in == "entry":
+        box.store(SQUARE_ACCESS_TOKEN=STORED)
+    else:
+        _project_store(box, SQUARE_ACCESS_TOKEN=STORED)
     if opted_in == "entry":
         box.config({"square": {"args": [], "resolve_secret_refs": True}})
     approve_project_file(_project_overlay(box, servers={"square": entry}))

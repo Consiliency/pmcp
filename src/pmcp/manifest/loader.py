@@ -1826,8 +1826,7 @@ def _replaced_with_key(
     if operator_key(old) is not None and operator_key(entry) is None:
         logger.warning(
             f"{overlay} replaces {_server_label(new.name)} with an entry that "
-            "cannot use the key your own overlay sets: it gets the stored key, if "
-            "there is one"
+            "cannot use the key your own overlay sets"
         )
     return entry
 

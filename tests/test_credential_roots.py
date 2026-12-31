@@ -605,11 +605,16 @@ def test_the_grid_covers_every_consumer_in_the_inventory() -> None:
                         "credential_value_sourced",
                         "credential_as_set",
                         "credential_lookup",
+                        # The same, for a server that a project may configure.
+                        "main_key_lookup",
+                        "catalog_key_lookup",
                     ):
                         consumers.add(f"{module}:{name}")
     # The gate itself delegates to its provenance variants: not a consumer.
     consumers.discard("pmcp.env_store:credential_value")
     consumers.discard("pmcp.env_store:credential_value_sourced")
+    consumers.discard("pmcp.config.loader:main_key_lookup")
+    consumers.discard("pmcp.config.loader:catalog_key_lookup")
     assert consumers == set(GRID_COVERAGE)
 
 
@@ -623,12 +628,16 @@ GRID_COVERAGE = {
     # Which project's files count for a further variable: tests/test_further_vars.py.
     "pmcp.config.loader:fill_further_vars": "startup config",
     "pmcp.config.loader:_credential_value_for": "startup config",
+    "pmcp.config.loader:load_configs": "startup config",
+    "pmcp.config.loader:manifest_server_to_config": "startup config",
+    "pmcp.config.loader:with_current_credential": "lifecycle connect",
     "pmcp.tools.handlers:GatewayTools._check_api_key_available": "credential check",
     # config_status hands resolve_startup_configs this predicate, which may
     # raise a typed failure for the resolver to contain (Consiliency/pmcp#487).
     "pmcp.tools.handlers:GatewayTools._credential_present": "config_status availability",
     # The lifecycle resolver's availability walk and its typed-state query.
-    "pmcp.tools.handlers:GatewayTools._check_any_api_key_available": "lifecycle connect",
+    # _check_any_api_key_available and _credential_unavailable_reason use this.
+    "pmcp.tools.handlers:GatewayTools._key_lookup": "lifecycle connect",
     "pmcp.env_store:credential_unavailable_reason": "lifecycle connect",
     "pmcp.cli_commands.doctor:collect_credential_diagnostics": "doctor credentials",
     "pmcp.cli_commands.doctor:collect_credential_sources": "doctor sources",
