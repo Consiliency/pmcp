@@ -298,6 +298,25 @@ def test_the_users_overlay_still_reaches_a_server_that_is_only_named(
     assert (child[GITHUB], child["LEVEL"]) == ("users", "users-value")
 
 
+@pytest.mark.parametrize("more", [[], ["--more"]])
+def test_a_project_entry_with_the_line_of_the_users_overlay_only_names_it(
+    box: Box, approve_project_file: Any, more: list[str]
+) -> None:
+    """As ``pmcp init`` writes it."""
+    entry = {**MINE, "env_var": OTHER, "extra_env": {"LEVEL": "users-value"}}
+    box.overlay(servers={"mine": entry})
+    line = {"command": MINE["command"], "args": [*MINE["args"], *more]}
+    _project_entry(box, approve_project_file, "mine", line)
+    box.store(**{OTHER: "users"})
+    if more:
+        (refused,) = box.run(("connect_server", {"server_name": "mine"}))
+        assert not refused.ok and box.spawns() == []
+        return
+    assert box.call("mine").ok
+    child = box.child()
+    assert (child[OTHER], child["LEVEL"]) == ("users", "users-value")
+
+
 # --- what the answers say ---------------------------------------------------------
 
 

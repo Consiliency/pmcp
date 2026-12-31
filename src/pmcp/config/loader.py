@@ -1609,9 +1609,10 @@ def project_decides(
     """Does a project's ``.mcp.json`` or overlay say more about the local server
     ``server`` than its name? THE rule for who gets what the user stored.
 
-    More is anything but the catalog's own command line, and its variables left
-    blank or a placeholder, which counts as not set. ``own``: the configured entry,
-    as its file has it, from ``source``; ``server`` is then its :func:`listed_for`.
+    More is anything but the command line of the catalog or of the user's own
+    overlay, and its variables left blank or a placeholder, which counts as not set.
+    ``own``: the configured entry, as its file has it, from ``source``; ``server`` is
+    then its :func:`listed_for`.
     """
     from pmcp.manifest.loader import is_usable_config_value, shipped_servers
 
@@ -1628,6 +1629,8 @@ def project_decides(
             named = _line(own) == _line(catalogs) and _pins_a_version(
                 own.command, own.args
             )
+            # ``pmcp init`` writes the line of the user's own overlay, if it has one.
+            named |= [own.command, *own.args] == [server.command, *server.args]
         if not named or own.cwd:
             return True
     known = {catalogs.env_var, catalogs.secret_key, *catalogs.further_vars}

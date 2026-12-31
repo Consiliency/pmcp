@@ -2690,7 +2690,8 @@ without it: the answer names the variable, and you export it or store it for the
 way. A value that the project's file sets itself counts, as before.
 
 - An entry that only names the server still gets your stored key: one with no `command` and no
-  arguments, or with the catalog's own command line, and with no variable set but a placeholder
+  arguments, or with the command line of the catalog or of your own overlay, as `pmcp init` writes
+  it, and with no variable set but a placeholder
   such as `${GITHUB_PERSONAL_ACCESS_TOKEN}`. So do the entries in your own `~/.mcp.json`, your `-c`
   file and your own manifest overlay.
 - If your own `~/.mcp.json` or `-c` file starts a program or names an address of your own, a
