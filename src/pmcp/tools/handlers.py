@@ -103,6 +103,7 @@ from pmcp.config.loader import (
     manifest_server_to_config,
     own_key,
     provisioned_registry_path,
+    store_hint,
     resolve_startup_configs,
     set_startup_policy,
     has_further_vars,
@@ -5047,9 +5048,15 @@ class GatewayTools:
         return bool(credential_value(env_var, root=self._project_root))
 
     @staticmethod
-    def _ask_for_key(server_name: str, decides: bool) -> str:
-        scope = ", scope='project'" if decides else ""
-        return f"gateway.auth_connect(server_name='{server_name}'{scope})"
+    def _ask_for_key(
+        server_name: str, server: ServerConfig | None, decides: bool
+    ) -> str:
+        if not decides:
+            return f"gateway.auth_connect(server_name='{server_name}')"
+        name = credential_storage_key(server) if server else None
+        if name and is_address_name(name):  # `auth_connect` may not take it
+            return store_hint(name, "project")
+        return f"gateway.auth_connect(server_name='{server_name}', scope='project')"
 
     def _check_any_api_key_available(
         self,
@@ -5142,7 +5149,7 @@ class GatewayTools:
         server = self._read_manifest().get_server(server_name)
         configured = self._load_all_configured_servers()
         decides = self._project_decides(server, configured.get(server_name))
-        ask = self._ask_for_key(server_name, decides)
+        ask = self._ask_for_key(server_name, server, decides)
         if server is None or not (decides or has_further_vars(server_name)):
             return ask
         lacks = self._lacking_var(server_name, configured)
@@ -6238,7 +6245,9 @@ class GatewayTools:
                         auth_methods=self._auth_methods_for_server(server_name),
                         auth_metadata=self._auth_metadata_for_server(manifest_server),
                         next_step=self._ask_for_key(
-                            server_name, configured.project_decides
+                            server_name,
+                            manifest_server,
+                            configured.project_decides,
                         ),
                     ),
                     "configured",
@@ -6384,7 +6393,9 @@ class GatewayTools:
                             auth_methods=self._auth_methods_for_server(server_name),
                             auth_metadata=self._auth_metadata_for_server(server_config),
                             next_step=self._ask_for_key(
-                                server_name, project_decides(server_config)
+                                server_name,
+                                server_config,
+                                project_decides(server_config),
                             ),
                         ),
                         source,
@@ -6495,7 +6506,7 @@ class GatewayTools:
         an MCP config usually has its own.
         """
         name = config.name
-        next_step = GatewayTools._ask_for_key(name, config.project_decides)
+        next_step = GatewayTools._ask_for_key(name, entry, config.project_decides)
         if config.credential_lookup is None or entry is None:
             return next_step
         if entry.api_key_optional_when and not entry.url:
@@ -7503,7 +7514,9 @@ class GatewayTools:
                     auth_state="missing_auth",
                     auth_metadata=self._auth_metadata_for_server(manifest_server),
                     next_step=self._ask_for_key(
-                        server_name, configured.project_decides
+                        server_name,
+                        manifest_server,
+                        configured.project_decides,
                     ),
                 )
 
@@ -7687,7 +7700,9 @@ class GatewayTools:
                     auth_state="missing_auth",
                     auth_metadata=self._auth_metadata_for_server(server_config),
                     next_step=self._ask_for_key(
-                        server_name, project_decides(server_config)
+                        server_name,
+                        server_config,
+                        project_decides(server_config),
                     ),
                 )
 
@@ -7900,7 +7915,9 @@ class GatewayTools:
                 auth_methods=self._auth_methods_for_server(server_name),
                 auth_state="missing_auth",
                 next_step=e.next_step
-                or self._ask_for_key(server_name, project_decides(server_config)),
+                or self._ask_for_key(
+                    server_name, server_config, project_decides(server_config)
+                ),
                 auth_metadata=self._auth_metadata_for_server(server_config),
             )
 

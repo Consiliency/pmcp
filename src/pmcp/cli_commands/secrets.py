@@ -23,6 +23,7 @@ from pmcp.config.loader import (
     missing_vars,
     project_decides,
     var_hint,
+    was_looked_up,
 )
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
@@ -174,7 +175,6 @@ def _extract_required_keys(
     from pmcp.config.loader import (
         is_unresolved_reference,
         may_need_stored_key,
-        was_looked_up,
     )
 
     if configs is None:
@@ -909,10 +909,21 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             keys = {*required_by_server.get(config.name, ()), *missing}
             required_by_server[config.name] = sorted(keys)
     required_keys = sorted({*required_keys, *further})
+    # The key that such a server got may be one that the lookup above does not find.
+    got = {
+        config.name: config.credential_lookup.keys
+        for config in used
+        if config.project_decides
+        and config.credential_lookup
+        and any(was_looked_up(config, n) for n in config.credential_lookup.fills)
+    }
+    others = [keys for name, keys in required_by_server.items() if name not in got]
+    found = {key for keys in got.values() for key in keys}.difference(*others, further)
     missing_keys = sorted(
         key
         for key in required_keys
-        if key in further or (not _satisfied(key) and key not in unavailable)
+        if key in further
+        or (key not in found and not _satisfied(key) and key not in unavailable)
     )
     unavailable_required = {
         key: unavailable[key] for key in required_keys if key in unavailable
@@ -941,7 +952,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "available_keys": sorted(
             k
             for k in set(user_values) | set(project_values) | set(required_keys)
-            if _available(k) and k not in missing_keys
+            if (k in found or _available(k)) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
         # The stored keys of packages that an agent found.

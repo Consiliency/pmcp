@@ -9,6 +9,7 @@ variable, the host of an address. All other text is left out.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -24,6 +25,7 @@ from pmcp.config.loader import (
 )
 from pmcp.credential_state import (
     PROJECT_CONFIGURED,
+    URL_NOT_SET,
     CredentialUnavailableError,
     VariableReason,
 )
@@ -92,17 +94,22 @@ def _set(name: str, value: str) -> str:
     address = None
     if "://" in value:
         address = _address(value) or CUT
-    elif is_address_name(name.upper()) and _HOST.fullmatch(value):
-        address = (_address(f"http://{value}") or CUT).replace("http://", "", 1)
+    elif value and (is_address_name(name.upper()) or name.upper().endswith("_PROXY")):
+        host = _address(f"http://{value}") if _HOST.fullmatch(value) else None
+        address = (host or CUT).replace("http://", "", 1)
     return _shown(name) + (f"={address}" if address else "")
 
 
-def _command(command: str, args: Iterable[str]) -> str:
+def _command(command: str, args: Iterable[str], root: Path) -> str:
     """The program, its packages and the names of its flags."""
     words = [word for word in args if isinstance(word, str)]
     npm, uv = _npm_command_specs(command, words), uv_tool_requirements(command, words)
     packages = {*(npm or uv or ((), None))[0]}
-    shown = [_shown(command)]
+    # The path of the project may have a blank. Else what is after one is no program.
+    inside = command.removeprefix(f"{root.resolve()}{os.sep}")
+    program = "".join(inside.split(None, 1)[:1])
+    here = "./" if inside != command else ""
+    shown = [_shown(here + program)] + [CUT] * (program != inside)
     for word in words:
         flag = _FLAG.fullmatch(word)
         name, value = flag.groups() if flag else ("", word)
@@ -166,8 +173,10 @@ def _entry(
     root: Path,
 ) -> list[str]:
     run, name = entry.config, _shown(entry.name)
+    if entry.credential_unavailable == URL_NOT_SET:
+        return [f"  {name}: does not start: its address has a variable, not filled in"]
     if isinstance(run, LocalMcpServerConfig):
-        runs = _command(run.command, run.args)
+        runs = _command(run.command, run.args, root)
         more += [f"runs in {_shown(run.cwd)}"] if run.cwd else []
     elif (runs := _address(run.url) or "") == "":
         raise CannotListError(f"pmcp cannot read the address of {name}")
@@ -195,15 +204,22 @@ def _started(server: ServerConfig, root: Path) -> ResolvedServerConfig:
 _Said = dict[str, tuple[Mapping[str, str], list[str]] | None]
 
 
-def _of_config(content: bytes, path: Path) -> _Said:
+def _of_config(
+    content: bytes, path: Path, configs: Mapping[str, ResolvedServerConfig]
+) -> _Said:
     file = parse_config_bytes(content, path)
     if file is None:
         raise CannotListError("pmcp cannot read it as an MCP config")
-    said: _Said = {**dict.fromkeys(file.unusable_entries)}
-    for name in dict.fromkeys([*file.mcpServers, *file.autoStart]):
-        sets = getattr(file.mcpServers.get(name), "env", None) or {}
-        starts = ["starts together with pmcp"] if name in file.autoStart else []
-        said.setdefault(name, (sets, starts))
+    said: _Said = dict.fromkeys([*file.unusable_entries, *file.mcpServers])
+    for name in dict.fromkeys([*said, *file.autoStart]):
+        entry, used = file.mcpServers.get(name), configs.get(name)
+        if entry and used and used.source == "project":
+            said[name] = (getattr(entry, "env", None) or {}, [])
+        elif name in file.autoStart:
+            # Another file's server of this name starts, or the catalog's.
+            said[name] = ({}, ["this file's own entry is not used"] * (name in said))
+        if name in file.autoStart and (says := said[name]):
+            says[1].append("starts together with pmcp")
     return said
 
 
@@ -226,7 +242,7 @@ def _of_overlay(
         installs = server.install.values() if server.entry_origin == by else ()
         runs = [server.command, *server.args]
         others = [a for a in installs if isinstance(a, list) and a and a != runs]
-        argvs = dict.fromkeys(_command(str(argv[0]), argv[1:]) for argv in others)
+        argvs = dict.fromkeys(_command(str(argv[0]), argv[1:], root) for argv in others)
         said[name] = (sets, [f"installs with {argv}" for argv in argvs])
     return said
 
@@ -244,7 +260,8 @@ def _sections(content: bytes) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {".mcp.json": [], "manifest.yaml": []}
     if isinstance(config, dict):
         found[".mcp.json"] = [k for k in ("mcpServers", "autoStart") if config.get(k)]
-    if isinstance(overlay, dict):
+    # The loader of overlays uses nothing of a file with `mcpServers`.
+    if isinstance(overlay, dict) and not overlay.get("mcpServers"):
         servers = overlay.get("servers")
         # In a policy, `servers` has two lists of names.
         entries = isinstance(servers, dict) and any(
@@ -290,7 +307,7 @@ def list_project_file(content: bytes, path: Path) -> list[str]:
         said = (
             _of_overlay(content, root, servers)
             if overlay
-            else _of_config(content, path)
+            else _of_config(content, path, configs)
         )
         lines: list[str] = []
         for name, says in said.items():

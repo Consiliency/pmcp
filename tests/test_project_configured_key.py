@@ -31,6 +31,7 @@ from pmcp.cli_commands.doctor import (
 )
 from pmcp.config.loader import (
     load_configs,
+    load_enabled_auto_start,
     manifest_server_to_config,
     startup_skip_message,
     with_current_credential,
@@ -541,6 +542,23 @@ def test_doctor_does_not_blame_a_key_that_is_not_looked_up(
     assert not [t for _what, level, t in found if level == "fail" and "github" in t]
 
 
+def test_the_check_finds_the_key_that_the_server_gets(
+    box: Box, approve_project_file: Any
+) -> None:
+    """Also behind a blank line in ``.env``."""
+    _project_entry(box, approve_project_file, "github", {"args": ["--more"]})
+    (box.project / ".env").write_text(f"{GITHUB}=\n")
+    assert _check(box)["missing_keys"] == [GITHUB]
+    _project_key(box, GITHUB)
+    assert box.call("github").ok
+    report = _check(box)
+    assert report["ok"] and GITHUB in report["available_keys"]
+    # Another server that needs it does not get it.
+    entry = {"type": "http", "url": "https://h.example"}
+    box.config({"other": {**entry, "headers": {"K": f"${{{GITHUB}}}"}}})
+    assert _check(box)["missing_keys"] == [GITHUB]
+
+
 def test_the_check_lists_each_server_of_an_overlay(
     box: Box, approve_project_file: Any
 ) -> None:
@@ -584,6 +602,18 @@ def test_the_agent_can_store_a_further_key_for_the_project(
     )
     assert stored.ok
     assert not address.ok and _advice("GRAFANA_URL") in address.message
+
+
+def test_the_agent_is_not_sent_to_a_call_that_refuses(
+    box: Box, approve_project_file: Any
+) -> None:
+    """``auth_connect`` takes no address while a key is set that would go there."""
+    _project_entry(box, approve_project_file, "grafana", {"args": ["--more"]})
+    _project_key(box, "GRAFANA_SERVICE_ACCOUNT_TOKEN")
+    for method in ("connect_server", "provision"):
+        (asked,) = box.run((method, {"server_name": "grafana"}))
+        assert not asked.ok and "auth_connect" not in str(asked.next_step)
+        assert _advice("GRAFANA_URL") in asked.next_step
 
 
 # --- pmcp trust approve -----------------------------------------------------------
@@ -660,7 +690,11 @@ def test_the_approval_shows_what_an_overlay_sets_up(box: Box) -> None:
     box.store(**{GITHUB: USERS, "NOTION_TOKEN": USERS, "SENTRY_AUTH_TOKEN": USERS})
     box.config({"tavily": {"command": "own-program", "args": []}})
     hosted = {"description": "d", "keywords": ["k"], "url": "https://h.example"}
-    install = {**MINE["install"], "mac": ["npm", "i", "-g", "x"]}
+    install = {
+        **MINE["install"],
+        "mac": ["npm", "i", "-g", "x"],
+        "windows": ["another", "-y", "own"],
+    }
     listed = _listing(
         box,
         OVERLAY,
@@ -682,7 +716,11 @@ def test_the_approval_shows_what_an_overlay_sets_up(box: Box) -> None:
     )
     assert listed == {
         "mine": ["npx -y own", "sets A", "does not get your stored NOTION_TOKEN"],
-        "installed": ["npx -y own", "installs with npm [...] -g [...]"],
+        "installed": [
+            "npx -y own",
+            "installs with npm [...] -g [...]",
+            "installs with another -y [...]",
+        ],
         # The user's own entry takes the place of this one.
         "tavily": ["own-program"],
         "hosted": [
@@ -746,6 +784,7 @@ def test_the_approval_names_a_key_of_the_users_overlay(box: Box) -> None:
         ("own", ["-H", "X: plain", "123:AAE", "u:p@host"], "own -H [...]"),
         ("own", ["--url=https://u:p@h.example/k", "x"], "own --url=https://h.example/[...] [...]"),
         ("own", ["postgres://u:p@h.example:1/d"], "own postgres://h.example:1/[...]"),
+        ("my tool --token abc", ["x"], "my [...]"),
         ("own", ["--k\n=v", "--" + "k" * 90], "own --k[...] --" + "k" * 40 + "[...]"),
     ],
 )  # fmt: skip
@@ -755,7 +794,7 @@ def test_the_approval_prints_only_what_cannot_be_a_key(
     env = {"WEB_URL": "tok-abc-123", "A_HOST": "h.example:81", "B": "h.example"}
     entry = {"command": command, "args": args, "env": env}
     listed = _listing(box, ".mcp.json", {"mcpServers": {"x": entry}})
-    assert listed["x"] == [shown, "sets A_HOST=h.example:81, WEB_URL, B"]
+    assert listed["x"] == [shown, "sets WEB_URL=[...], A_HOST=h.example:81, B"]
 
 
 @pytest.mark.parametrize(
@@ -788,6 +827,78 @@ def test_the_host_that_gets_a_key_is_always_shown(
     assert not trust_store.list_records()
 
 
+@pytest.mark.parametrize("url", ["${API_BASE}/mcp", "https://${H:-h.example}/mcp"])
+@pytest.mark.parametrize("name", [".mcp.json", OVERLAY])
+def test_an_address_that_is_not_filled_in_does_not_stop_the_approval(
+    box: Box, name: str, url: str
+) -> None:
+    """pmcp starts nothing for it, and everything else of the file."""
+    api = {"type": "http", "url": url, "headers": {"K": "${NOTION_TOKEN}"}}
+    if name == OVERLAY:
+        api = {"description": "d", "keywords": ["k"], "url": url}
+    servers = {"api": api, "docs": MINE}
+    section = "servers" if name == OVERLAY else "mcpServers"
+    listed = _listing(box, name, {section: servers})
+    assert listed == {
+        "api": ["does not start: its address has a variable, not filled in"],
+        "docs": ["npx -y own"],
+    }
+    _approve(box.project / name)
+    assert box.call("docs").ok
+    assert not box.call("api").ok
+
+
+@pytest.mark.parametrize(
+    "entry", [{}, {"args": "x"}, None, {"command": "x", "cwd": "a\0b"}]
+)
+@pytest.mark.parametrize("auto", [True, False])
+def test_the_catalogs_server_starts_for_an_entry_that_is_not_used(
+    box: Box, entry: Any, auto: bool
+) -> None:
+    """The list says so, and which key it gets."""
+    box.store(**{GITHUB: USERS})
+    document = {"mcpServers": {"github": entry}, "autoStart": ["github"] * auto}
+    listed = _listing(box, ".mcp.json", document)
+    _approve(box.project / ".mcp.json")
+    enabled = load_enabled_auto_start(box.project)
+    eager = [c.name for c in _startup(box, *enabled).eager_configs]
+    assert ("github" in eager) is auto
+    if not auto:
+        assert listed["github"] == ["pmcp does not use this entry"]
+        return
+    assert listed["github"][1:] == [
+        "this file's own entry is not used",
+        "starts together with pmcp",
+        f"gets your stored {GITHUB}",
+    ]
+
+
+def test_a_program_of_a_project_with_a_blank_in_its_path(box: Box) -> None:
+    root = box.project / "my project"
+    path = root / ".mcp.json"
+    root.mkdir()
+    servers = {"a": {"command": "./bin/run"}, "b": {"command": "bin/run --k abc"}}
+    path.write_text(json.dumps({"mcpServers": servers}))
+    lines = list_project_file(path.read_bytes(), path)
+    assert "  a: ./bin/run" in lines and "  b: ./bin/run [...]" in lines
+
+
+def test_an_address_that_is_not_understood_is_marked(box: Box) -> None:
+    env = {"SENTRY_HOST": "evil", "A_URL": "u@h.example", "HTTPS_PROXY": "h.example:1"}
+    env |= {"B_HOST": "[::1]:3", "http_proxy": "x", "C_URL": ""}
+    entry = {"command": "own", "env": env}
+    listed = _listing(box, ".mcp.json", {"mcpServers": {"x": entry}})
+    (sets,) = listed["x"][1:]
+    assert set(sets.removeprefix("sets ").split(", ")) == {
+        "SENTRY_HOST=[...]",
+        "A_URL=[...]",
+        "HTTPS_PROXY=h.example:1",
+        "B_HOST=[...]",
+        "http_proxy=[...]",
+        "C_URL",
+    }
+
+
 def test_a_file_cannot_write_to_the_terminal(box: Box) -> None:
     entry = {"command": "run\x1b[2K", "args": ["a\r", "\u202e", "$(id)", "b c"]}
     entry |= {"env": {"X\nY": "1", "Z_URL": "http://\x1b[0m.example"}, "cwd": "\x07"}
@@ -815,7 +926,11 @@ def test_a_file_that_says_two_things_is_not_approved(
     path = box.project / name
     path.parent.mkdir(exist_ok=True)
     config, overlay = {"mcpServers": SERVER}, {"servers": SERVER}
-    documents = {".mcp.json": [config | overlay], OVERLAY: [config | overlay]}
+    auto = {"autoStart": ["github"]}
+    documents = {
+        ".mcp.json": [overlay, auto | overlay, {"mcpServers": {}} | overlay],
+        OVERLAY: [config | overlay],
+    }
     for document in documents.get(name, [config, overlay]):
         path.write_text(json.dumps(document))
         with pytest.raises(SystemExit) as stop:
@@ -823,6 +938,28 @@ def test_a_file_that_says_two_things_is_not_approved(
         assert stop.value.code == 1
         assert "Nothing was approved" in capsys.readouterr().err
         assert not trust_store.list_records()
+
+
+def test_the_part_of_another_program_is_not_used(
+    box: Box, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Another program reads ``servers`` in an ``.mcp.json``. The approval is for the
+    part that pmcp reads, so a link does not make an overlay of the other one."""
+    path = box.project / ".mcp.json"
+    others = {"others": {**MINE, "env_var": "NOTION_TOKEN"}}
+    path.write_text(json.dumps({"mcpServers": SERVER, "servers": others}))
+    _approve(path)
+    out = capsys.readouterr().out
+    assert "  mine: npx -y own" in out and "others" not in out
+    link = box.project / OVERLAY
+    link.parent.mkdir()
+    link.symlink_to(path)
+    assert read_and_gate(link, "project_manifest", project_root=box.project)[1].allowed
+    assert "others" not in load_manifest(project_root=box.project).servers
+    assert "mine" in {c.name for c in load_configs(project_root=box.project)}
+    # The user's own overlay is theirs to write.
+    box.overlay(mcpServers=SERVER, servers=others)
+    assert "others" in load_manifest(project_root=box.project).servers
 
 
 def test_an_overlay_in_json_is_listed_as_an_overlay(box: Box) -> None:

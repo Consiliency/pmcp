@@ -2358,7 +2358,11 @@ _OverlayDocument = tuple[
 
 
 def _parse_overlay_document(
-    path: Path, content: bytes, failures: list[str] | None = None
+    path: Path,
+    content: bytes,
+    failures: list[str] | None = None,
+    *,
+    project: bool = False,
 ) -> _OverlayDocument:
     """Parse overlay bytes, fail-soft. ``path`` is for messages only.
 
@@ -2378,6 +2382,9 @@ def _parse_overlay_document(
     ``server_version`` is the same kind of patch for ``version``: it pins an
     existing server's client without restating its install matrix, and it
     cannot create a server either (Consiliency/pmcp#294).
+
+    ``project``: the file is a project's. One that has ``mcpServers`` is an MCP
+    config, and approved as that, so no link makes an overlay of it.
     """
     try:
         data = load_yaml(content, source="manifest overlay")
@@ -2398,6 +2405,10 @@ def _parse_overlay_document(
         )
         if failures is not None:
             failures.append("not-a-mapping")
+        return {}, {}, {}, {}
+
+    if project and data.get("mcpServers"):
+        logger.warning(f"Skipping manifest overlay {path}: it has 'mcpServers'")
         return {}, {}, {}, {}
 
     servers: dict[str, ServerConfig] = {}
@@ -2941,7 +2952,9 @@ def _build_manifest(
                 overlay_clis,
                 overlay_server_env,
                 overlay_server_version,
-            ) = _parse_overlay_document(overlay_path, source.content, failures)
+            ) = _parse_overlay_document(
+                overlay_path, source.content, failures, project=label == "project"
+            )
             if failures:
                 cacheable = False
             if (

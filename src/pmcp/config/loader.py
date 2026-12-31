@@ -1861,10 +1861,10 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
             f"{name} is {stored}: a project configures this server. Ask the user to "
             "export it where the gateway starts."
         )
-    return _store_hint(name, "project" if _key_from_project(config) else "user")
+    return store_hint(name, "project" if _key_from_project(config) else "user")
 
 
-def _store_hint(name: str, scope: str) -> str:
+def store_hint(name: str, scope: str) -> str:
     where = " in the project's directory" if scope == "project" else ""
     return f"Ask the user to run{where}: pmcp secrets set {name} --scope {scope}"
 
@@ -1877,7 +1877,7 @@ def is_store_hint(text: str) -> bool:
 
     found = re.search(r"pmcp secrets set ([A-Z][A-Z0-9_]*) --scope project", text)
     return (found is not None and text == project_key_step(found[1])) or any(
-        text == _store_hint(name, scope)
+        text == store_hint(name, scope)
         for server in shipped_servers().values()
         for name in (*server.further_vars, *credential_lookup_keys(server))
         for scope in ("user", "project")

@@ -292,8 +292,9 @@ only you have one, the server does not start. The same holds for a further varia
 `SENTRY_HOST`, that only you have set beside a key of the project.
 
 `pmcp trust approve` now shows what a file sets up, and approves no file that it cannot show: one
-that pmcp cannot read, one with parts of both an MCP config and a manifest, and one with another
-name than pmcp reads. If a script of yours approves the target of a link, give it the link.
+that pmcp cannot read, a `.pmcp/manifest.yaml` with `mcpServers` in it, which pmcp no longer uses, an
+`.mcp.json` with `servers` and no `mcpServers`, and one with another name than pmcp reads. If a script
+of yours approves the target of a link, give it the link.
 
 **What to do.** Run one command per project and key, in the project's directory. It asks for the
 value and stores it in the project's `.env.pmcp`:
