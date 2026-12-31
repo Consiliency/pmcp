@@ -210,10 +210,14 @@ def test_a_required_further_variable(box: Box) -> None:
     assert "pmcp secrets set SLACK_TEAM_ID --scope user" in _text(answer)
 
 
+@pytest.mark.parametrize("stored", [False, True])
 @pytest.mark.parametrize("place", ["variable", "overlay variable"])
-def test_it_does_not_start_by_itself_either(box: Box, place: str) -> None:
+def test_a_start_with_the_gateway(box: Box, place: str, stored: bool) -> None:
+    """Only with an address of the user's."""
     _own(box, "grafana", place)
     _projects(box, "GRAFANA_URL")
+    if stored:
+        box.store(GRAFANA_URL="http://users.example")
     found = resolve_startup_configs(
         load_configs(project_root=box.project),
         manifest_servers=load_manifest(project_root=box.project).servers.values(),
@@ -222,9 +226,9 @@ def test_it_does_not_start_by_itself_either(box: Box, place: str) -> None:
         is_auth_available=lambda key: bool(credential_value(key, root=box.project)),
         project_root=box.project,
     )
-    assert "grafana" not in {c.name for c in found.eager_configs}
-    [skip] = [s for s in found.skipped if s.name == "grafana"]
-    assert (skip.reason.value, skip.env_var) == ("missing_auth", "GRAFANA_URL")
+    assert [c.name for c in found.eager_configs] == ["grafana"] * stored
+    skipped = [(s.reason.value, s.env_var) for s in found.skipped]
+    assert skipped == [("missing_auth", "GRAFANA_URL")] * (not stored)
 
 
 @pytest.mark.parametrize("place", ["overlay arguments", "overlay variable"])
