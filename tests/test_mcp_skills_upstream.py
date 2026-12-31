@@ -287,7 +287,7 @@ def test_registered_first_party_route(
     assert "nextCursor" not in listed
     (skill,) = listed["skills"]
     root = upstream.packaged_root()
-    manifest = json.loads(upstream._child(root, "manifest.json").read_bytes())
+    manifest = json.loads(root.joinpath("manifest.json").read_bytes())
     approved = manifest["skills"][0]
     assert skill == {
         "uri": HEALTH,
@@ -305,9 +305,7 @@ def test_registered_first_party_route(
     for row in approved["resources"]:
         read = _ok(wire.modern("resources/read", uri=row["uri"]))
         (item,) = read["contents"]
-        raw = upstream._child(
-            root, *row["uri"][len("skill://pmcp/") :].split("/")
-        ).read_bytes()
+        raw = root.joinpath(*row["uri"][len("skill://pmcp/") :].split("/")).read_bytes()
         assert item["uri"] == row["uri"]
         assert item["mimeType"] == "text/markdown"
         assert item["text"].encode("utf-8") == raw

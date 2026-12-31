@@ -526,15 +526,12 @@ def test_extra_fields_are_scrubbed_when_the_record_is_made(name: str) -> None:
 def test_a_record_changed_after_it_was_made_is_scrubbed_again(change: str) -> None:
     """Round 1 N-2: a record changed after ``makeRecord`` scrubbed it -- its
     ``args`` mapping mutated in place, a field a logger filter adds, a
-    ``msg`` a handler filter sets, or (3.12+) a replacement record a filter
+    ``msg`` a handler filter sets, or a replacement record a filter
     returns -- is scrubbed before it is emitted."""
     import io
-    import sys
 
     import pmcp  # noqa: F401 - installs the scrubbers
 
-    if change == "handler-filter-returns-a-record" and sys.version_info < (3, 12):
-        pytest.skip("a filter returns a record only on 3.12+")
     s = _FAMILIES["hex"][1]
     error = _validation_error(s)
     stream = io.StringIO()

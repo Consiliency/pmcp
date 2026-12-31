@@ -1015,8 +1015,8 @@ def test_kill_tree_signals_no_group_once_the_child_is_reaped(
 def test_a_child_reaped_behind_returncode_is_not_signalled_as_a_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 7, claude N-B: `returncode` unset is not enough -- on 3.10/3.11
-    asyncio's watcher thread reaps before it is set. A child the kernel has
+    """Round 7, claude N-B: `returncode` unset is not enough -- without a
+    pidfd asyncio's watcher thread reaps before it is set. A child the kernel has
     reaped (here by a raw `waitpid`) is not signalled as a group leader."""
     from pmcp import child_output
 
@@ -1155,7 +1155,7 @@ async def test_a_stalled_install_whose_leader_exited_first_leaves_no_grandchild(
     )
     track(process)  # as every spawn site does: its group is trusted
     # The leader exits; the grandchild holds the pipes. `returncode` is set
-    # at the exit (`wait()` itself, on 3.11+, waits for the pipes to close).
+    # at the exit (`wait()` itself, on 3.12, waits for the pipes to close).
     deadline = asyncio.get_running_loop().time() + 10
     while process.returncode is None:
         assert asyncio.get_running_loop().time() < deadline, "the leader never exited"
@@ -2097,7 +2097,7 @@ async def test_the_group_watcher_never_waits_on_the_pipes(tmp_path: Path) -> Non
 async def test_the_group_watcher_does_not_call_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The same rule on every Python: a `wait()` that never returns (3.11+
+    """The same rule on every Python: a `wait()` that never returns (3.12
     waits for the pipes) does not hold the watcher -- an empty group is
     forgotten regardless."""
     import asyncio
@@ -2164,7 +2164,7 @@ def test_kill_tree_keeps_the_retained_group_when_the_lookup_races_a_reap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Round 9, codex F003: the leader reaped between `leader_reserved()`
-    and `getpgid()` (3.10/3.11's watcher thread) no longer drops the group:
+    and `getpgid()` (asyncio's watcher thread) no longer drops the group:
     the retained-group checks decide, and the grandchild is killed."""
     from pmcp import child_output
     from pmcp.child_output import detached, track
@@ -3179,7 +3179,7 @@ _LOOP_ENDS_DURING_SPAWN = textwrap.dedent(
     async def slow(self, waiter):
         # CPython's own pipe connect, held: the child runs, and forks, while
         # the spawn is still pending. It always connects in the end, as a
-        # real one does (3.11+ waits for connected pipes before finishing).
+        # real one does (3.12 waits for connected pipes before finishing).
         try:
             while not os.path.exists(grandchild):
                 await asyncio.sleep(0.02)
@@ -3619,8 +3619,8 @@ async def _sleeping_child(tmp_path: Path, **options: Any) -> Any:
 
 
 def _wait_until_zombie(pid: int) -> None:
-    """Block until our child ``pid`` has exited, without reaping it (on
-    3.10/3.11 asyncio's watcher thread may have reaped it already)."""
+    """Block until our child ``pid`` has exited, without reaping it
+    (asyncio's watcher thread may have reaped it already)."""
     with contextlib.suppress(ChildProcessError):
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
 

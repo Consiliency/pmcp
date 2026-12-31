@@ -959,8 +959,7 @@ def test_no_exception_reaches_text_except_through_the_renderer() -> None:
     assert tracked > 100, tracked
 
 
-#: Every construct the rev 2 board seat fed rev 2's scanner (42; `except*`
-#: needs Python 3.11, this suite runs 3.10), plus the `_connect_with_retry`
+#: Every construct the rev 2 board seat fed rev 2's scanner (42), plus the `_connect_with_retry`
 #: regression it found surviving every test. Each must be flagged.
 _FLAGGED = {
     # rev 21 (round-19 codex F001): a narrow handler's binding can chain a

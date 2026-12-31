@@ -35,7 +35,6 @@ import inspect
 import json
 import logging
 import os
-import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -58,9 +57,6 @@ from pmcp.client.manager import ClientManager, DownstreamError
 from pmcp.client.sse_limits import SseEventLimitExceeded, SseLimitSettingError
 from pmcp.sdk_rejections import sdk_message_phrase
 from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig, ServerStatusEnum
-
-if sys.version_info < (3, 11):
-    from exceptiongroup import ExceptionGroup
 
 SETTING = "PMCP_MAX_SSE_EVENT_SIZE_BYTES"
 DEFAULT_LIMIT = 1048576

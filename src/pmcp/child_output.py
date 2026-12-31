@@ -112,9 +112,10 @@ _INTERRUPT_GRACE_SECONDS = 5.0
 # signalled:
 #
 # * while the leader is alive or an unreaped zombie (:func:`leader_reserved`
-#   -- `returncode` unset AND the kernel still holds it as our child, since on
-#   3.10/3.11 asyncio's watcher thread reaps before `returncode` is set), its
-#   pid reserves the group id: the group is signalled directly;
+#   -- `returncode` unset AND the kernel still holds it as our child, since
+#   asyncio's watcher thread, used where there is no pidfd (macOS), reaps
+#   before `returncode` is set), its pid reserves the group id: the group is
+#   signalled directly;
 # * once the leader is reaped, only through :func:`signal_retained_group`,
 #   which signals the group only while a member remains and no process holds
 #   the leader's pid -- so a reused pid is never signalled, and descendants
@@ -145,8 +146,9 @@ def _is_child(process: Any) -> bool:
 def leader_reserved(process: Any) -> bool:
     """Whether ``process`` is alive or an unreaped zombie of ours -- so its
     pid, and the group id it leads, cannot have been reused. ``returncode``
-    unset is not enough on 3.10/3.11 (asyncio's watcher thread reaps first),
-    so a real child is also asked of the kernel, without reaping it."""
+    unset is not enough where there is no pidfd, as on macOS (asyncio's watcher
+    thread reaps first), so a real child is also asked of the kernel, without
+    reaping it."""
     if getattr(process, "returncode", None) is not None:
         return False
     if not _is_child(process) or not hasattr(os, "waitid"):
@@ -290,7 +292,7 @@ def kill_process_tree_now(
             own = None
         if own is None and group_pgid is not None:
             # Reaped between the check above and the lookup (asyncio's watcher
-            # thread, 3.10/3.11): the passed id goes through the retained-group
+            # thread, without a pidfd): the passed id goes through the retained-group
             # checks instead of being dropped.
             signal_retained_group(group_pgid, sig, owner=process)
             return
@@ -346,7 +348,7 @@ def kill_tree(process: Any, *, terminate: bool = False) -> None:
             group = process.pid if os.getpgid(process.pid) == process.pid else None
         except (ProcessLookupError, PermissionError, OSError):
             # Reaped between the check and the lookup (asyncio's watcher
-            # thread, 3.10/3.11): keep the spawn contract's id; the retained
+            # thread, without a pidfd): keep the spawn contract's id; the retained
             # group checks -- trusted for this process, not empty -- decide
             # (round 9, codex F003).
             pass

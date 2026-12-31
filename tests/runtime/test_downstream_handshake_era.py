@@ -85,7 +85,7 @@ def legacy_1x_downstream(
     # force `uv` to fetch a managed CPython mid-test wherever the suite runs on
     # another version -- a network/toolchain dependency this fixture doesn't
     # need. CI runs this suite on Python 3.12 only (the `test` job's matrix in
-    # `.github/workflows/test.yml`), but the package supports 3.10 and later,
+    # `.github/workflows/test.yml`), but the package supports 3.12 and later,
     # and so does mcp==1.25.0 (Requires-Python >=3.10).
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     venv_result = subprocess.run(

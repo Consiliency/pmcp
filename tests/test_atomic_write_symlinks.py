@@ -295,7 +295,7 @@ def test_an_approval_store_link_into_a_missing_directory_creates_it_owner_only(
 
 @pytest.mark.parametrize("site", SITES, ids=_ids(SITES))
 def test_a_symlink_loop_is_refused_and_left_intact(site: Site, dotfiles: Path) -> None:
-    """realpath does not raise on a loop on 3.10-3.12; the write must, not break it."""
+    """realpath does not raise on a loop on 3.12; the write must, not break it."""
     link_path = site.path(_home())
     other = _link(dotfiles / "loop-b", link_path)
     link = _link(link_path, other)

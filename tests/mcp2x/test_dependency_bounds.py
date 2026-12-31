@@ -29,12 +29,9 @@ FLOOR_REGEX = r'"mcp>=([0-9.]+),<'
 
 DIRECT_DEPENDENCIES = ("mcp", "httpx", "httpx2", "jsonschema")
 
-# Deliberately not parsed with `tomllib`: that's stdlib-only on Python
-# 3.11+, and this package still supports 3.10. Reaching for `tomli` as a
-# fallback would just re-create the undeclared-transitive-dependency problem
-# this lane exists to close. A plain regex over the quoted specifier strings
-# in the `dependencies = [...]` block is the same text-file contract
-# `min-version-smoke`'s own floor regex already relies on.
+# A plain regex over the quoted specifier strings in the `dependencies = [...]`
+# block is the same text-file contract `min-version-smoke`'s own floor regex
+# already relies on.
 DEPENDENCY_SPECIFIER_RE = re.compile(r'"([A-Za-z0-9_.\[\]-]+(?:[<>=!~][^"]*)?)"')
 
 

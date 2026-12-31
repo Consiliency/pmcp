@@ -103,7 +103,7 @@ class Rendezvous:
         self.parties = parties
         self.timeout = timeout
         self.arrived = 0
-        # Safe to build outside a running loop: since 3.10 an Event binds to a
+        # Safe to build outside a running loop: an Event binds to a
         # loop lazily, on first use (`asyncio.mixins._LoopBoundMixin._get_loop`),
         # not at construction. It is therefore bound by whichever loop first
         # calls `arrive()` -- one Rendezvous still belongs to one loop.
@@ -117,10 +117,7 @@ class Rendezvous:
             return
         try:
             await asyncio.wait_for(self._event.wait(), self.timeout)
-        except asyncio.TimeoutError:
-            # NOT the builtin TimeoutError: on Python 3.10 (the project floor)
-            # asyncio.TimeoutError is a distinct class, and catching the
-            # builtin would let the raw timeout escape unnamed.
+        except TimeoutError:
             raise AssertionError(
                 f"only {self.arrived} of {self.parties} parties were in flight together"
             ) from None

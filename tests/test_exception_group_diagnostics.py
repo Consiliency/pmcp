@@ -7,11 +7,8 @@ type nor the message of what actually failed. A week of CI hangs
 (Consiliency/pmcp#200) produced exactly that string from six call sites and
 nothing else, which is why the root cause is still unknown.
 
-The interpreter matters here and is the reason for duck-typing: on 3.11+ anyio
-raises the builtin `BaseExceptionGroup`; on 3.10 it raises
-`exceptiongroup.ExceptionGroup` from the backport. The tests below build the
-group through a real `anyio` task group rather than constructing one directly,
-so they exercise whichever type this interpreter actually produces.
+The tests below build the group through a real `anyio` task group rather than
+constructing one directly.
 """
 
 from __future__ import annotations

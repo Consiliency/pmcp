@@ -528,7 +528,7 @@ def test_clear_in_process_cache_drops_payloads_and_tolerates_closed_loop_tasks()
     created and never run has ``_fut_waiter is None``, so ``cancel()`` merely sets
     ``_must_cancel``, returns ``True`` and raises nothing. A test built that way is
     green with or without the ``RuntimeError`` guard and proves nothing -- measured
-    on 3.10/3.12/3.13. One ``run_until_complete(asyncio.sleep(0))`` cycle parks the
+    on 3.12/3.13. One ``run_until_complete(asyncio.sleep(0))`` cycle parks the
     task on its waiter, and then the closed loop makes ``cancel()`` raise.
 
     Writing the module globals directly is acceptable here because the subject of
