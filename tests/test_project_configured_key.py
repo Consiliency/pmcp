@@ -36,7 +36,7 @@ from pmcp.config.loader import (
 )
 from pmcp.credential_state import PROJECT_CONFIGURED, CredentialUnavailableError
 from pmcp.manifest.installer import build_install_child_env, check_api_key
-from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.loader import load_manifest, shipped_servers
 from pmcp.project_file_listing import list_project_file
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
 from pmcp.tools.handlers import GatewayTools
@@ -173,6 +173,24 @@ def test_a_key_in_the_home_file_is_the_users_too(
     assert not refused.ok and _advice(key) in refused.next_step
     _project_key(box, key)
     assert box.call(name).ok
+    assert box.child()[key] == PROJECTS
+
+
+def test_the_users_unusable_key_does_not_stop_the_projects(
+    box: Box, case: tuple[str, str]
+) -> None:
+    """A reference in ``~/.env`` is refused where that file counts."""
+    name, key = case
+    file = box.home / ".env"
+    file.write_text(f"{key}=op://vault/item/field\n")
+    cli.load_startup_env(file)
+    _project_key(box, key)
+    others = set(shipped_servers()) - {name}
+    for _what, _level, text in collect_credential_diagnostics(box.project):
+        about_another = any(f"'{other}'" in text for other in others)
+        assert about_another or "is not started" not in text
+    (connected,) = box.run(("connect_server", {"server_name": name}))
+    assert connected.ok, connected
     assert box.child()[key] == PROJECTS
 
 
@@ -426,14 +444,20 @@ def test_status_prints_the_command() -> None:
         assert cli._sanitize_cli_payload(text) == sanitize_auth_diagnostic(text) != text
 
 
-def test_doctor_does_not_start_it(box: Box, approve_project_file: Any) -> None:
-    _project_entry(box, approve_project_file, "github", {"args": ["--more"]})
-    box.store(**{GITHUB: USERS})
+@pytest.mark.parametrize(
+    ("name", "key"), [("github", GITHUB), ("context7", "CONTEXT7_API_KEY")]
+)
+def test_doctor_does_not_start_it(
+    box: Box, approve_project_file: Any, name: str, key: str
+) -> None:
+    """Also one that works without its key: it would not be the one that starts."""
+    _project_entry(box, approve_project_file, name, {"args": ["--more"]})
+    box.store(**{key: USERS})
     (config,) = load_configs(project_root=box.project)
     report = asyncio.run(
         probe_eligible_target(config, project_root=box.project, timeout=5.0)
     )
-    assert report.reason and box.spawns() == []
+    assert report.reason == "credential_unavailable" and box.spawns() == []
 
 
 # --- pmcp trust approve -----------------------------------------------------------

@@ -94,8 +94,6 @@ async def probe_eligible_target(
             timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
         )
     if isinstance(config.config, LocalMcpServerConfig):
-        if config.credential_unavailable == PROJECT_CONFIGURED:
-            return ProbeReport(config.name, "stdio", reason="credential_unavailable")
         try:
             overlay = await resolve_spawn_env(config, timeout=timeout)
         except CredentialUnavailableError:
