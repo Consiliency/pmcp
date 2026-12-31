@@ -722,7 +722,7 @@ def test_the_approval_shows_what_an_overlay_sets_up(box: Box) -> None:
             "installs with another -y [...]",
         ],
         # The user's own entry takes the place of this one.
-        "tavily": ["own-program"],
+        "tavily": ["pmcp does not use this entry: your own config has one"],
         "hosted": [
             "https://h.example",
             "is sent the values of NOTION_TOKEN (you stored it)",

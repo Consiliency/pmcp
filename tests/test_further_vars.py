@@ -503,8 +503,9 @@ def test_a_project_overlay_with_settings_gets_no_stored_further_value(
     approve_project_file(file)
     box.store(GRAFANA_SERVICE_ACCOUNT_TOKEN="users")
     assert _all_lookups(box, "grafana") == [None] * 3
+    # An entry in the user's own file has nothing of the project's address.
     box.config({"grafana": {"args": []}})
-    assert _all_lookups(box, "grafana") == [None] * 2
+    assert _all_lookups(box, "grafana") == ["users"] * 2
 
 
 def _project_entry(box: Box, approve: Any, name: str, entry: dict[str, Any]) -> None:

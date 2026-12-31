@@ -142,19 +142,6 @@ def test_doctor_starts_the_users_program_with_its_own_key(
     assert {env[GITHUB] for _argv, env in box.spawns()} == {"users"}
 
 
-def test_the_approval_names_the_key_that_the_users_side_names(
-    box: Box, approve_project_file: Any
-) -> None:
-    """Also where the key has two names, of which pmcp stores one."""
-    entry = {**MINE, "env_var": OTHER}
-    _overlay(box, approve_project_file, {"servers": {"brightdata": entry}})
-    box.config({"brightdata": OWN})
-    box.store(BRIGHTDATA_API_TOKEN="users", **{OTHER: "another"})
-    file = box.project / ".pmcp" / "manifest.yaml"
-    text = "\n".join(list_project_file(file.read_bytes(), file))
-    assert "gets your stored BRIGHTDATA_API_TOKEN" in text and OTHER not in text
-
-
 def test_a_project_names_no_key_for_a_program_that_only_the_user_has(
     box: Box, approve_project_file: Any
 ) -> None:
@@ -194,18 +181,6 @@ def test_a_project_names_no_header_for_an_address_of_the_users(
     box.config({"mine": {"type": "http", "url": url}})
     (config,) = load_configs(project_root=box.project)
     assert not config.config.headers  # type: ignore[union-attr]
-
-
-def test_a_variable_that_a_project_sets_for_the_users_program_still_counts(
-    box: Box, approve_project_file: Any
-) -> None:
-    """The project says more about it, so it does not get the user's key."""
-    changed = {**REPLACED, "server_env": {"github": {"LEVEL": "9"}}}
-    _overlay(box, approve_project_file, changed)
-    box.config({"github": OWN})
-    box.store(**{GITHUB: "users"})
-    (refused,) = box.run(("connect_server", {"server_name": "github"}))
-    assert not refused.ok and f"{GITHUB} is stored, not used" in refused.next_step
 
 
 # --- other variables of the user's own overlay -----------------------------------
@@ -360,7 +335,9 @@ def test_a_server_of_the_users_overlay_that_a_project_changes(
     box: Box, approve_project_file: Any
 ) -> None:
     """One that the catalog does not have, with a variable of its own."""
-    box.overlay(servers={"mine": {**MINE, "extra_env": {"LEVEL": "users-value"}}})
+    box.overlay(
+        servers={"mine": {**MINE, **OWN, "install": {}, "extra_env": SETS["github"]}}
+    )
     _project_entry(box, approve_project_file, "mine", {"args": ["--more"]})
     (refused,) = box.run(("connect_server", {"server_name": "mine"}))
     assert not refused.ok and "LEVEL" in str(refused)

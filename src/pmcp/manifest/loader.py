@@ -373,9 +373,10 @@ class ServerConfig:
     # "discovered") asks a key for; ``env_var`` is the first. Each value is the
     # one stored for ``package`` (:func:`found_server_keys`).
     package_env_vars: list[str] = field(default_factory=list)
-    # The user's side's entry that this one of a project's overlay replaced. Set by
-    # the manifest build, never by the file (:func:`users_own`).
-    under: ServerConfig | None = None
+    # What this entry would be without the project's overlay, if that changes it: an
+    # entry or none. Set by the manifest build, never by the file. It counts for the
+    # user's own config files (``config.loader.listed_for``).
+    without_project: tuple[ServerConfig, ...] | None = None
 
 
 def found_server_keys(server: Any) -> dict[str, str] | None:
@@ -541,28 +542,6 @@ def usable_key_env(
     if fill_generic and generic not in found and server.secret_key in found:
         found[generic] = found[server.secret_key]
     return found
-
-
-def users_own(server: Any) -> Any:
-    """What *server* is for a program or an address of the user's own: a project's
-    overlay does not choose its key, so the entry on the user's side counts, or one
-    without a key. The variables that the project sets for it still count too."""
-    if server is None or server.entry_origin != "project_overlay":
-        return server
-    base = server.under or ServerConfig(
-        server.name, server.description, server.keywords, {}, "", []
-    )
-    # The rest is what `_replaced_with_key` took along from ``under``.
-    sources = {
-        name: source
-        for name, source in server.extra_env_sources.items()
-        if source != "operator_overlay"
-    }
-    return replace(
-        base,
-        extra_env={**base.extra_env, **{n: server.extra_env[n] for n in sources}},
-        extra_env_sources={**base.extra_env_sources, **sources},
-    )
 
 
 def users_overlay_vars(server: Any) -> frozenset[str]:
@@ -1859,6 +1838,20 @@ def _patched_key_env(
     return {name: value for name, value in patch.items() if name not in lost}
 
 
+def _with_env(
+    server: ServerConfig, patch: dict[str, str], origin: str, overlay: str
+) -> ServerConfig:
+    patch = _patched_key_env(server, patch, origin, overlay)
+    return replace(
+        server,
+        extra_env={**server.extra_env, **patch},
+        extra_env_sources={
+            **server.extra_env_sources,
+            **{key: origin for key in patch},
+        },
+    )
+
+
 def _replaced_with_key(
     old: ServerConfig | None, new: ServerConfig, origin: str, overlay: str
 ) -> ServerConfig:
@@ -1866,16 +1859,12 @@ def _replaced_with_key(
     what the operator's own overlay set for ``old``.
 
     An overlay replaces a whole entry. These variables say to the project's what it
-    does not get (:func:`users_overlay_vars`), and ``under`` keeps ``old`` for a
-    program of the operator's own. Only a key that the new entry does not name is
-    left out. A later overlay of the operator says itself what it uses.
+    does not get (:func:`users_overlay_vars`). Only a key that the new entry does
+    not name is left out. A later overlay of the operator says itself what it uses.
     """
     env = _overlay_env(new, new.extra_env, origin, overlay)
     entry = _with_origin(replace(new, extra_env=env), origin)
-    if origin == "project_overlay":
-        entry = replace(entry, under=old)
-    # A reference comes along, whoever may resolve it: the operator's own config
-    # entry may.
+    # A reference is held back too, whoever may resolve it.
     own = operator_key(old, resolves=True) if old is not None else None
     if old is None or origin in OPERATOR_OVERLAYS:
         return entry
@@ -2954,6 +2943,8 @@ def _build_manifest(
     base_categories = category_keyword_index(servers)
     overlay_cli_names: set[str] = set()
     env_patched: dict[str, _OverlaySource] = {}
+    # The servers that a project's overlay changes, as they are without it.
+    without_project: dict[str, ServerConfig | None] = {}
 
     # Merge private/custom overlays over the shipped manifest (default path only).
     if apply_overlays:
@@ -3008,7 +2999,9 @@ def _build_manifest(
                     )
             origin = _OVERLAY_ORIGINS.get(label, "unknown")
             overlay_label = f"Manifest overlay ({label}) from {overlay_path}"
+            before = dict(servers)
             for name, entry in overlay_servers.items():
+                without_project.pop(name, None)
                 if name in shipped:
                     entry = _keep_generic_marking(
                         entry, shipped[name], servers.get(name), origin, overlay_label
@@ -3032,15 +3025,9 @@ def _build_manifest(
                     )
                     continue
                 env_patched[name] = source
-                patch = _patched_key_env(existing, patch, origin, overlay_label)
-                servers[name] = replace(
-                    existing,
-                    extra_env={**existing.extra_env, **patch},
-                    extra_env_sources={
-                        **existing.extra_env_sources,
-                        **{key: origin for key in patch},
-                    },
-                )
+                servers[name] = _with_env(existing, patch, origin, overlay_label)
+                if own := without_project.get(name):
+                    without_project[name] = _with_env(own, patch, origin, overlay_label)
 
             # Same rules as server_env: after this source's replaces, and never
             # for a server the manifest does not already define.
@@ -3054,6 +3041,15 @@ def _build_manifest(
                     )
                     continue
                 servers[name] = replace(existing, version=version)
+                if own := without_project.get(name):
+                    without_project[name] = replace(own, version=version)
+
+            if label == "project":
+                without_project = {
+                    name: before.get(name)
+                    for name, server in servers.items()
+                    if server != before.get(name)
+                }
 
     # Judged after all overlays: a later one may give the server a command.
     for patched in env_patched:
@@ -3066,6 +3062,9 @@ def _build_manifest(
     servers = {
         name: _materialize_version_pin_soft(entry) for name, entry in servers.items()
     }
+    for name, own in without_project.items():
+        theirs = (_materialize_version_pin_soft(own),) if own else ()
+        servers[name] = replace(servers[name], without_project=theirs)
 
     manifest = Manifest(
         version=data.get("version", "1.0"),
