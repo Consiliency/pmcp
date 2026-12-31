@@ -251,8 +251,8 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
 | You run now | Read and do, in this order |
 |---|---|
 | 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60), then the one [for 7.0](#upgrade-checklist-for-70) |
-| 6.0.0 | Not this guide: read [the one for 7.0](#upgrading-from-6x-to-70) |
 | a build from `main` after 5.0.0 | The same. You may have done some of the steps already |
+| 6.0.0 | Not this guide: read [the one for 7.0](#upgrading-from-6x-to-70) |
 | 4.0.0 or 4.0.1 | All three guides, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |

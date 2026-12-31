@@ -53,7 +53,7 @@ pip install pmcp
 From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
 configures gets its key from that project, no longer from you. For each one you
 use, run `pmcp secrets set NAME --scope project` once in the project's directory.
-If you approved no such file, nothing changes for you.
+If you approved no such file, this does not concern you.
 [MIGRATING.md](MIGRATING.md) shows how to find the servers that need it, and how
 to roll back to 6.0.0. To stay on 6.x for now, pin `pmcp<7`.
 
