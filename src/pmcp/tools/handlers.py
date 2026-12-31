@@ -5170,8 +5170,9 @@ class GatewayTools:
         self, env_vars: list[str], decides: bool = False
     ) -> str | None:
         """The typed reason ``env_vars``' lookup fails with, or ``None``."""
+        find = self._key_lookup(env_vars, decides)
         return credential_unavailable_reason(
-            env_vars, lookup=self._key_lookup(env_vars, decides)
+            env_vars, root=self._project_root, lookup=find
         )
 
     def _credential_unavailable_provision_output(
@@ -6236,7 +6237,9 @@ class GatewayTools:
                         auth_event="missing_credential",
                         auth_methods=self._auth_methods_for_server(server_name),
                         auth_metadata=self._auth_metadata_for_server(manifest_server),
-                        next_step=f"gateway.auth_connect(server_name='{server_name}')",
+                        next_step=self._ask_for_key(
+                            server_name, configured.project_decides
+                        ),
                     ),
                     "configured",
                 )
@@ -7496,7 +7499,9 @@ class GatewayTools:
                     missing_env_vars=auth_env_options,
                     auth_state="missing_auth",
                     auth_metadata=self._auth_metadata_for_server(manifest_server),
-                    next_step=f"gateway.auth_connect(server_name='{server_name}')",
+                    next_step=self._ask_for_key(
+                        server_name, configured.project_decides
+                    ),
                 )
 
         if server_name in configured_servers or self._starts_as_registered(server_name):

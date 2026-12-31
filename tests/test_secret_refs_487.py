@@ -1213,6 +1213,8 @@ def test_resolved_server_config_constructors_inventory() -> None:
         ("config/loader.py", "build_resolved_config", False),
         # An entry that only holds its name: never started (HELD_NAME_REASONS).
         ("config/loader.py", "held", False),
+        # One that `pmcp trust approve` asks about: never started, no lookup.
+        ("project_file_listing.py", "_of_config", False),
         # The gateway's own endpoint and its probes: no downstream credential.
         ("cli.py", "run_update", False),
         ("cli.py", "_query_running_gateway_status", False),

@@ -38,6 +38,7 @@ from pmcp.credential_state import PROJECT_CONFIGURED, CredentialUnavailableError
 from pmcp.manifest.installer import build_install_child_env, check_api_key
 from pmcp.manifest.loader import load_manifest
 from pmcp.project_file_listing import list_project_file
+from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
 from pmcp.tools.handlers import GatewayTools
 from tests.test_further_vars import (  # noqa: F401 - `box` is a fixture
     _check,
@@ -206,6 +207,43 @@ def test_every_report_says_the_same(box: Box, case: tuple[str, str]) -> None:
     assert box.spawns() == []
 
 
+def test_a_search_does_not_call_the_key_available(
+    box: Box, case: tuple[str, str]
+) -> None:
+    name, key = case
+    box.store(**{key: USERS})
+    asked, searched = box.run(
+        ("request_capability", {"query": name}),
+        ("catalog_search", {"query": name, "include_offline": True}),
+        lambda: _project_key(box, key),
+    )
+    found = [*(asked.candidates or []), *(searched.manifest_candidates or [])]
+    mine = [candidate for candidate in found if candidate.name == name]
+    assert mine
+    for candidate in mine:
+        assert candidate.api_key_available is False
+        assert candidate.env_var == key
+        assert _advice(key) in str(candidate.env_instructions)
+
+
+def test_without_any_key_one_is_asked_for_the_project(
+    box: Box, approve_project_file: Any
+) -> None:
+    _project_entry(box, approve_project_file, "github", {"args": ["--more"]})
+    given = {"server_name": "github", "credential": PROJECTS, "scope": "project"}
+    refused, also, stored = box.run(
+        ("connect_server", {"server_name": "github"}),
+        ("provision", {"server_name": "github"}),
+        ("auth_connect", given),
+    )
+    for answer in (refused, also):
+        assert answer.auth_state == "missing_auth"
+        assert "scope='project'" in answer.next_step
+    assert stored.ok
+    assert box.call("github").ok
+    assert box.child()[GITHUB] == PROJECTS
+
+
 @pytest.mark.parametrize(
     "case", ["overlay env", "overlay entry", "added server"], indirect=True
 )
@@ -311,6 +349,11 @@ def test_a_header_gets_what_it_names(box: Box, approve_project_file: Any) -> Non
     box.store(NOTION_TOKEN=USERS)
     (config,) = [c for c in load_configs(project_root=box.project)]
     assert config.credential_unavailable is None and not config.project_decides
+    sent = resolve_remote_headers(
+        config.config.headers,  # type: ignore[union-attr]
+        build_remote_header_env_lookup(box.project),
+    )
+    assert sent.resolved_headers == {"Authorization": f"Bearer {USERS}"}
 
 
 # --- further variables beside a project's key -----------------------------------

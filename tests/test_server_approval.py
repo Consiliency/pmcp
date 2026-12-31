@@ -1475,7 +1475,8 @@ def test_trust_approve_names_the_marked_servers_of_a_file_first(
     _run("trust", "approve", str(path))
     (shown,) = before
     if named is None:
-        assert shown == ""
+        assert "This also turns on" not in shown
+        assert ("  mine: x\n" in shown) is ('"mine"' in text)
     else:
         risk = load_manifest().servers["playwright"].risk
         assert risk is not None and f"{named}: {risk.why}" in shown

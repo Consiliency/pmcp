@@ -23,6 +23,7 @@ from pmcp.config.loader import (
     project_decides,
 )
 from pmcp.env_store import TenantStoreNames, credential_layers, project_scope_root
+from pmcp.home_identity import operator_home
 from pmcp.manifest.loader import (
     ServerConfig,
     _parse_overlay_document,
@@ -175,7 +176,7 @@ def _of_config(content: bytes, path: Path, root: Path) -> list[str]:
 def _of_overlay(content: bytes, path: Path, root: Path) -> list[str]:
     servers, _clis, server_env, versions = _parse_overlay_document(path, content)
     # Without the project's own overlay, of which this may be an earlier state.
-    known = load_manifest(project_root=Path.home()).servers
+    known = load_manifest(project_root=operator_home()).servers
     lines: list[str] = []
     for name in dict.fromkeys([*servers, *server_env, *versions]):
         server = servers.get(name) or known.get(name)

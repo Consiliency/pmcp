@@ -514,6 +514,11 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     ),
     ("cli.py", "run_auth_acknowledge", "print"): _GATEWAY_ANSWER + _WRAPPED,
     ("cli.py", "run_update", "print"): _GATEWAY_ANSWER + _WRAPPED,
+    ("cli.py", "_run_trust_approve", "print"): (
+        "a project's file, which the user is about to approve: names, commands "
+        "and the host of an address, each through `operator_safe`, and no value "
+        "that may be a key (`project_file_listing`)" + _WRAPPED
+    ),
     ("cli.py", "_run_trust_list", "print"): (
         "the operator's own trust store under ~/.config/pmcp: a decision is a "
         "fixed word and a digest is hex, both checked when the store is read; "

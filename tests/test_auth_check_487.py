@@ -212,6 +212,8 @@ def test_an_overlay_that_replaces_a_shipped_entry_has_no_check(
     scope: str,
 ) -> None:
     host.write_store(f"{NAMESPACED}={KEY}\n")
+    if scope == "project":  # such an entry gets a key of the project
+        (host.root / ".env.pmcp").write_text(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _overlay_file(
         host,
