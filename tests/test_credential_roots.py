@@ -627,6 +627,8 @@ GRID_COVERAGE = {
     "pmcp.manifest.installer:_check_main_key": "provision gate",
     # Which project's files count for a further variable: tests/test_further_vars.py.
     "pmcp.config.loader:fill_further_vars": "startup config",
+    # Whose key it is: tests/test_own_settings_and_project_env.py, also for the root.
+    "pmcp.config.loader:has_users_key": "startup config",
     "pmcp.config.loader:_credential_value_for": "startup config",
     # The one lookup of a key that a project may not get: main_key_lookup and
     # catalog_key_lookup return it, and load_configs uses it for each entry.

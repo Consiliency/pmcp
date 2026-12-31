@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -346,6 +347,18 @@ def test_the_projects_own_key_gets_the_projects_address(box: Box, name: str) -> 
     _have(box, "stored", KEYS[name])
     _projects(box, *_all_names(name))
     assert _given(box, name) == {CATALOG[name].env_var, *CATALOG[name].further_vars}
+
+
+def test_the_files_of_the_project_that_was_asked_for_count(
+    box: Box, tmp_path: Path
+) -> None:
+    """Not those of the working directory."""
+    _have(box, "stored", KEYS["grafana"])
+    _projects(box, *_all_names("grafana"))
+    other = tmp_path / "other"
+    other.mkdir()
+    box.monkeypatch.chdir(other)
+    assert _given(box, "grafana") == {*_all_names("grafana")}
 
 
 def test_an_exported_key_wins_over_the_projects_and_gets_no_address(box: Box) -> None:
