@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **pmcp needs Python 3.12 or newer.** This concerns you if pmcp runs on Python 3.10 or 3.11, for example the system Python of Debian 12 or Ubuntu 22.04. There, `pip install --upgrade pmcp` and `uv tool upgrade pmcp` report no error and stay on the last 7.x, which gets no more fixes. For a uv tool, run `uv tool install --python 3.12 pmcp`; uv downloads that Python if you have none. For pip, make a new environment with Python 3.12 or newer. [Steps](MIGRATING.md#pmcp-needs-python-312-or-newer)
+
+### Removed
+
+- Support for Python 3.10 and 3.11. Python 3.10 has reached its end of life.
+
 ## [7.1.0] - 2026-12-31
 
 ### Upgrade notes

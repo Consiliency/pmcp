@@ -36,6 +36,8 @@ connection may be simpler.
 
 ### Installation
 
+pmcp needs Python 3.12 or newer.
+
 ```bash
 # With uv (recommended)
 uv pip install pmcp

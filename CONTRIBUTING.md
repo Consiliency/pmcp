@@ -9,8 +9,8 @@ Thank you for your interest in contributing to PMCP (Progressive MCP)!
 git clone https://github.com/Consiliency/pmcp
 cd pmcp
 
-# Install with uv (recommended; CI runs the full suite on Python 3.12, and pmcp
-# supports 3.10 and later)
+# Install with uv (recommended; pmcp needs Python 3.12 or newer, and CI runs
+# the full suite on 3.12)
 uv sync --all-extras -p 3.12
 
 # Or with pip (the tests need the http extra as well as dev)
