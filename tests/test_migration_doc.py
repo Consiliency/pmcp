@@ -1,9 +1,10 @@
 """The upgrade guides stay true to the CHANGELOG and to the code (see Consiliency/pmcp#351).
 
-There are five guides. ``MIGRATING.md`` holds three: the current one ("Upgrading
-from 6.x to 7.0") and below it "Upgrading from 5.x to 6.0" and "Upgrading from 4.x
-to 5.0", which pmcp 6.0.0 and 5.0.0 link and name. ``docs/migrating-3.x-to-4.0.md`` and
-``docs/migrating-2.x-to-3.0.md`` are the archived ones.
+There are five guides to a major version. ``MIGRATING.md`` holds three: the current
+one ("Upgrading from 6.x to 7.0") and below it "Upgrading from 5.x to 6.0" and
+"Upgrading from 4.x to 5.0", which pmcp 6.0.0 and 5.0.0 link and name.
+``docs/migrating-3.x-to-4.0.md`` and ``docs/migrating-2.x-to-3.0.md`` are the archived
+ones. Above them, ``MIGRATING.md`` has a short guide to the newest minor version.
 Each guide's title names the major it upgrades to (M) and so the CHANGELOG
 block it follows (the ``### Upgrade notes`` of ``[M.0.0]``) and the release it
 rolls back to (the newest dated release below M). The checks that hold for any
@@ -146,12 +147,13 @@ def _guide_4() -> str:
 
 
 def _migrating() -> list[str]:
-    """The guides in MIGRATING.md: to the current major, to 6.0 and to 5.0."""
+    """The guides in MIGRATING.md: to the newest minor, the current major, 6.0, 5.0."""
     text = MIGRATING.read_text(encoding="utf-8")
     starts = [m.start() for m in re.finditer(r"^# ", _masked(text), re.MULTILINE)]
     assert starts[0] == 0
     guides = [text[a:b] for a, b in zip(starts, [*starts[1:], len(text)])]
     assert [guide.splitlines()[0] for guide in guides] == [
+        "# Upgrading from 7.0 to 7.1",
         "# Upgrading from 6.x to 7.0",
         "# Upgrading from 5.x to 6.0",
         "# Upgrading from 4.x to 5.0",
@@ -170,19 +172,28 @@ def _masked(text: str) -> str:
     )
 
 
-def _current_guide() -> str:
-    """The first part of MIGRATING.md: the guide to the current major."""
+#: The version that the install commands of every guide in MIGRATING.md give.
+NEWEST = "7.1.0"
+
+
+def _minor_guide() -> str:
+    """The first part of MIGRATING.md: the short 7.0 -> 7.1 guide."""
     return _migrating()[0]
 
 
-def _guide_6() -> str:
-    """The second part of MIGRATING.md: the 5.x -> 6.0 guide."""
+def _current_guide() -> str:
+    """The first part of MIGRATING.md: the guide to the current major."""
     return _migrating()[1]
 
 
-def _guide_5() -> str:
-    """The third part of MIGRATING.md: the 4.x -> 5.0 guide."""
+def _guide_6() -> str:
+    """The third part of MIGRATING.md: the 5.x -> 6.0 guide."""
     return _migrating()[2]
+
+
+def _guide_5() -> str:
+    """The fourth part of MIGRATING.md: the 4.x -> 5.0 guide."""
+    return _migrating()[3]
 
 
 def _upgrade_note_titles(version: str = "3.0.0") -> list[str]:
@@ -763,6 +774,9 @@ def _target_major(text: str | None = None) -> str:
 
 def _versions(text: str) -> tuple[str, str]:
     """(release the guide rolls back to, major it upgrades to)."""
+    minor = re.match(r"# Upgrading from (\d+\.\d+) to (\d+)\.[1-9]", text)
+    if minor:
+        return f"{minor[1]}.0", minor[2]
     target = _target_major(text)
     return _previous_release(target), target
 
@@ -778,9 +792,9 @@ def _check_versions(text: str) -> list[str]:
             problems.append(
                 f"pin pmcp=={pinned} is not the previous release {previous}"
             )
-    # Installing by an older guide of MIGRATING.md now gives the current major: its
-    # table names that.
-    newest = {f"{_target_major(_current_guide())}.0.0"} if target in "56" else set()
+    # Installing by a guide of MIGRATING.md gives the newest version: its table
+    # names that.
+    newest = {NEWEST} if target in "567" else set()
     for run in re.findall(r"pmcp@(\d+\.\d+\.\d+)", text):
         if run not in {previous, f"{target}.0.0", *newest}:
             problems.append(f"uvx pmcp@{run} is neither {previous} nor {target}.0.0")
@@ -1647,8 +1661,12 @@ def test_the_guides_share_no_anchor() -> None:
 
 @pytest.mark.parametrize(
     ("tag", "guides"),
-    [("v5.0.0", [_guide_5]), ("v6.0.0", [_guide_5, _guide_6])],
-    ids=["v5.0.0", "v6.0.0"],
+    [
+        ("v5.0.0", [_guide_5]),
+        ("v6.0.0", [_guide_5, _guide_6]),
+        ("v7.0.0", [_guide_5, _guide_6, _current_guide]),
+    ],
+    ids=["v5.0.0", "v6.0.0", "v7.0.0"],
 )
 def test_the_older_guides_keep_their_anchors(
     tag: str, guides: list[Callable[[], str]]
@@ -1718,14 +1736,14 @@ def test_the_guide_follows_the_order_of_the_upgrade_notes(
     assert [title for title, _link, _status in _rollback_rows(text)] == titles
 
 
-def test_the_install_tables_lead_to_the_current_major() -> None:
+def test_the_install_tables_lead_to_the_newest_version() -> None:
     for guide, title in (
         (_guide_5, "Install"),
         (_guide_6, "Install 6.0.0"),
         (_current_guide, "Install 7.0.0"),
     ):
         rows = [r for r in _section(guide(), title).splitlines() if "| nothing:" in r]
-        assert len(rows) == 1 and "write `uvx pmcp@7.0.0` there" in rows[0], title
+        assert len(rows) == 1 and f"write `uvx pmcp@{NEWEST}` there" in rows[0], title
 
 
 def test_the_checklist_stores_renamed_keys_before_it_lists_the_servers() -> None:
@@ -1752,11 +1770,36 @@ def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
         released = row[0].split("`")[1]
         assert f"For {version} it prints `{released}`" in _norm(guide())
         assert released in changelog
-    if pmcp.__version__ != "7.0.0":
-        pytest.skip("the printed pin is the one of 7.0.0")
+    # The guide to 7.1 names the pin of 7.0.0 for the way back.
+    released = re.search(r"For 7\.0\.0 it prints `(\w{64})`", _norm(_current_guide()))
+    assert released and released[1] in changelog
+    assert f"Skills pin, `{released[1]}`" in _norm(_minor_guide())
+    if pmcp.__version__ != NEWEST:
+        pytest.skip(f"the printed pin is the one of {NEWEST}")
     pin = upstream.packaged_manifest_sha256()
-    assert f"For 7.0.0 it prints `{pin}`" in _norm(_current_guide())
+    assert f"For {NEWEST} it is `{pin}`" in _norm(_minor_guide())
     assert pin in changelog
+
+
+@pytest.mark.parametrize(
+    "check",
+    [_check_commands, _check_quotes, _check_versions],
+    ids=lambda f: f.__name__.removeprefix("_check_"),
+)
+def test_the_minor_guide_passes(check: Callable[[str], list[str]]) -> None:
+    assert check(_minor_guide()) == []
+
+
+def test_the_minor_guide_leads_to_the_newest_version_and_back() -> None:
+    import pmcp
+
+    guide, changelog = _minor_guide(), CHANGELOG.read_text(encoding="utf-8")
+    dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)
+    assert pmcp.__version__ in dated
+    assert dated[dated.index(NEWEST) + 1] == "7.0.0"
+    assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"7.0.0"}
+    assert set(re.findall(r"pmcp@([0-9.]+[0-9])", guide)) == {"7.0.0", NEWEST}
+    assert f"`pmcp {NEWEST}` or later" in guide
 
 
 @pytest.mark.parametrize(

@@ -40,8 +40,13 @@
     its config entry cannot be used, when known. `project_configured` means that the
     user has set the key for themselves, but a project configures the server. It
     then gets only a key of that project, or one exported where pmcp starts.
+    `own_command_line` means that the server's command line is from the user's own
+    manifest overlay, and a project's file adds something to it. pmcp does not run
+    the two together. The user decides how to change the project's file, and
+    approves it again.
   - `next_step`: the gateway's suggested fix, when it has one. A command that
-    allows a server or stores a variable is for the user to run.
+    allows a server or stores a variable is for the user to run, and so is a
+    change of the user's or a project's files.
 - `last_refresh_ts`: when the gateway started, or last connected or disconnected
   a server on request, in seconds since the Unix epoch. A server that starts on
   first use does not change it.
