@@ -2021,7 +2021,7 @@ def _projects_files_count(
 #: For an agent, which need not learn what the user exported.
 WITHHELD_NOTE = (
     "pmcp keeps exported variables from this server, because a project's .env files "
-    "set an address for it. If it cannot sign in, ask the user to read pmcp's log."
+    "set a value for it that may be an address. If it cannot sign in, ask the user to read pmcp's log."
 )
 
 
@@ -2045,11 +2045,21 @@ def withheld_beside_project(
     the user. What its entry or an overlay sets is passed all the same. Nothing if the
     project is the user's home.
     """
-    from pmcp.env_store import exported_key_names, resolve_project_root
+    from pmcp.env_store import resolve_project_root
     from pmcp.home_identity import is_home
+
+    if is_home(resolve_project_root(project_root)):
+        return []
+    return keys_beside_address(config)
+
+
+def keys_beside_address(config: ResolvedServerConfig) -> list[str]:
+    """:func:`withheld_beside_project`, whatever the project is. Two configs of one
+    server with different answers need a new process."""
+    from pmcp.env_store import exported_key_names
     from pmcp.manifest.loader import named_variables, shipped_servers
 
-    if not projects_addresses(config) or is_home(resolve_project_root(project_root)):
+    if not projects_addresses(config):
         return []
     shipped = shipped_servers().get(config.name)
     passed = {
@@ -2075,10 +2085,10 @@ def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
     return (
         f"does not get {', '.join(map(display_safe, withheld))} from the environment, "
         f"because a project's .env files set {names}. Only if you trust "
-        f"{'these addresses' if several else 'this address'} and the server needs more: "
+        f"{'these values' if several else 'this value'} and the server needs more: "
         f"for this project, write {names} in the env of the server's entry in the "
-        "project's .mcp.json and approve that file, or put the password in the address "
-        f"itself, if it can hold one; for every project, {everywhere}"
+        "project's .mcp.json and approve that file, or put the password in the address, "
+        f"if it can hold one; for every project, {everywhere}"
     )
 
 

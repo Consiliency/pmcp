@@ -1975,7 +1975,7 @@ def load_discovered_dotenv(path: Path) -> None:
 
 
 #: For pmcp alone: who may use this gateway, and its reports to GitHub.
-_PMCPS_OWN_TOKENS = frozenset({"PMCP_AUTH_TOKEN", "PMCP_FEEDBACK_TOKEN"})
+PMCPS_OWN_TOKENS = frozenset({"PMCP_AUTH_TOKEN", "PMCP_FEEDBACK_TOKEN"})
 
 
 def child_process_env(
@@ -2004,7 +2004,7 @@ def child_process_env(
             for n in env
             if (_never_loaded_name(n) and n.upper() not in ("HOME", "USERPROFILE"))
             or is_package_key_name(n)
-            or n.upper() in _PMCPS_OWN_TOKENS
+            or n.upper() in PMCPS_OWN_TOKENS
         ]:
             env.pop(name, None)
     if overlay:

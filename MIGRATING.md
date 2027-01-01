@@ -320,7 +320,8 @@ export, unless an agent registered it.
 
 - For this project: write the address in the `env` of the server's entry in the project's
   `.mcp.json`, and run `pmcp trust approve` for that file. Or put the password in the address in
-  `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can.
+  `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can. A server with its address in
+  the project's entry gets the keys that you export, not those in your user store.
 - For every project: export the address where pmcp starts, or store it:
 
   ```bash

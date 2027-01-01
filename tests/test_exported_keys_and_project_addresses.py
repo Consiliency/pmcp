@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from pmcp import cli
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.cli_commands.doctor import collect_credential_sources
 from pmcp.client.probe import probe_server
@@ -28,6 +29,7 @@ from pmcp.env_store import (
     _catalog_key_names,
     child_process_env,
     download_env,
+    environment_holds,
     sanitized_subprocess_env,
 )
 from pmcp.manifest.loader import load_manifest, named_variables
@@ -287,6 +289,46 @@ def test_the_address_becomes_the_users(box: Box, step: str, value: str) -> None:
     assert (last["POSTGRES_URL"], last["PGPASSWORD"]) == (value, PASSWORD)
 
 
+@pytest.mark.parametrize("step", ["added", "removed"])
+@pytest.mark.parametrize(
+    "name", ["PGPASSWORD", "PMCP_AUTH_TOKEN", "PMCP_FEEDBACK_TOKEN"]
+)
+def test_a_refresh_sees_an_entrys_copy_of_an_exported_value(
+    box: Box, name: str, step: str, approve_project_file: Any
+) -> None:
+    """The process does not inherit the variable, so only the entry passes it."""
+    server = "postgres" if name == "PGPASSWORD" else "agent"
+    box.monkeypatch.setenv(name, PASSWORD)
+    _projects(box, POSTGRES_URL=POSTGRES)
+
+    def entry(has_it: bool) -> None:
+        env = {"OTHER": "a", **({name: PASSWORD} if has_it else {})}
+        if server == "postgres":
+            _project_entry(box, approve_project_file, server, {"env": env})
+        else:
+            own = {"command": "own-program", "args": [], "env": env}
+            box.config({server: own})
+
+    entry(step == "removed")
+    connect = ("connect_server", {"server_name": server})
+    box.run(connect, lambda: entry(step == "added"), ("refresh", {}), connect)
+    first, last = box.spawns()[0][1], box.spawns()[-1][1]
+    expected = (None, PASSWORD) if step == "added" else (PASSWORD, None)
+    assert (first.get(name), last.get(name)) == expected
+
+
+def test_a_refresh_without_a_change_keeps_the_process(
+    box: Box, approve_project_file: Any
+) -> None:
+    _projects(box, POSTGRES_URL=POSTGRES)
+    box.monkeypatch.setenv("PMCP_AUTH_TOKEN", PASSWORD)
+    typed = {"PGPASSWORD": PASSWORD, "PMCP_AUTH_TOKEN": PASSWORD}
+    _project_entry(box, approve_project_file, "postgres", {"env": typed})
+    connect = ("connect_server", {"server_name": "postgres"})
+    box.run(connect, ("refresh", {}), connect)
+    assert len(box.spawns()) == 1
+
+
 # --- what is said -------------------------------------------------------------
 
 
@@ -305,14 +347,26 @@ def test_the_log_says_it_once_with_names_and_no_value(
     assert text == (
         "Server 'mysql' does not get GITHUB_TOKEN, MYSQL_PWD, PGPASSWORD from the "
         "environment, because a project's .env files set MYSQL_DB, MYSQL_HOST. Only if "
-        "you trust these addresses and the server needs more: for this project, write "
+        "you trust these values and the server needs more: for this project, write "
         "MYSQL_DB, MYSQL_HOST in the env of the server's entry in the project's "
-        ".mcp.json and approve that file, or put the password in the address itself, if "
-        "it can hold one; for every project, export MYSQL_DB, MYSQL_HOST where pmcp "
+        ".mcp.json and approve that file, or put the password in the address, if it can "
+        "hold one; for every project, export MYSQL_DB, MYSQL_HOST where pmcp "
         "starts, or run pmcp secrets set MYSQL_DB --scope user and pmcp secrets set "
         "MYSQL_HOST --scope user."
     )
     assert PASSWORD not in caplog.text and "project.example" not in text
+
+
+def test_only_exported_variables_are_named(box: Box) -> None:
+    """Those of ``~/.env`` and of the user's store reach no other server anyway."""
+    (box.home / ".env").write_text("GITLAB_TOKEN=mine\n")
+    cli.load_startup_env(dotenv_path=str(box.home / ".env"))
+    box.store(SLACK_TOKEN="mine")
+    _projects(box, POSTGRES_URL=POSTGRES)
+    names = withheld_beside_project(_config(box, "postgres"), box.project)
+    assert environment_holds("GITLAB_TOKEN") == "home_dotenv"
+    assert names == sorted(EXPORTED)
+    assert not {"GITLAB_TOKEN", "SLACK_TOKEN"} & {*_started(box, "postgres")}
 
 
 def test_the_advice_for_a_further_variable_leaves_out_the_store(
@@ -323,7 +377,7 @@ def test_the_advice_for_a_further_variable_leaves_out_the_store(
     _projects(box, **values)
     _started(box, "sentry")
     [text] = _said(caplog)
-    assert "Only if you trust this address" in text and "secrets set" not in text
+    assert "Only if you trust this value" in text and "secrets set" not in text
     box.store(SENTRY_HOST="mine")
     assert "PGPASSWORD" not in _started(box, "sentry")
     box.monkeypatch.setenv("SENTRY_HOST", "mine")

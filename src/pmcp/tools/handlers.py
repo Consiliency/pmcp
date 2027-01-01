@@ -115,8 +115,8 @@ from pmcp.config.loader import (
     missing_vars,
     mixes_command_lines,
     has_users_key,
+    keys_beside_address,
     only_keys_from_project,
-    projects_addresses,
     summarize_startup_resolution,
     var_hint,
     was_looked_up,
@@ -149,6 +149,7 @@ from pmcp.home_identity import (
     home_is_unknown,
 )
 from pmcp.env_store import (
+    PMCPS_OWN_TOKENS,
     environment_holds,
     CredentialUnavailableError,
     TenantStoreNames,
@@ -750,13 +751,16 @@ def _refresh_config_unchanged(
                 key: value
                 for key, value in (env or {}).items()
                 if env_origin(key) == "user_store"
-                or key in withheld  # never inherited, whatever is exported
+                # Never inherited, whatever is exported.
+                or key in withheld
+                or key.upper() in PMCPS_OWN_TOKENS
                 or os.environ.get(key) != value
             }
 
         return (
-            # Whether it inherits everything: the same address can now be the user's.
-            bool(projects_addresses(old)) == bool(projects_addresses(new))
+            # An entry can set what is exported too, and the same address can now be
+            # the user's: then only what the process inherits changes.
+            keys_beside_address(old) == keys_beside_address(new)
             and old_cfg.command == new_cfg.command
             and old_cfg.args == new_cfg.args
             and old_cfg.cwd == new_cfg.cwd
