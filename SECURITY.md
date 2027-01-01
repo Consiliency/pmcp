@@ -4,14 +4,15 @@
 
 | Version | Supported |
 |---------|-----------|
-| 8.0.x   | ✅ Active  |
-| 7.1.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 7.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 6.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 5.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 4.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.0.x |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.0.x |
+| 8.1.x   | ✅ Active  |
+| 8.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 7.1.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 7.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 6.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 5.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 4.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.1.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.1.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -26,7 +27,18 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 7.x to 8.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+To upgrade from 8.0 to 8.1, follow [MIGRATING.md](MIGRATING.md): it covers who
+is affected and how to roll back to 8.0.0. From 8.1.0 on, a server whose address
+may come from a project's `.env` files does not inherit exported variables that
+look like a key, apart from those that its catalog entry names and those of the
+package managers, such as `NPM_TOKEN`; a server without a `cwd` that npm is told
+to fetch, with `-y` or by a version, takes no npm settings, packages or programs
+from the directory pmcp runs in; and no program inherits pmcp's own tokens. The
+[README](README.md#exported-keys-beside-a-projects-address) has the exact limits
+of the first, and [what npm reads](README.md#adding-custom-servers).
+
+To upgrade from 7.x to 8.0, follow the
+[7.x → 8.0 guide](MIGRATING.md#upgrading-from-7x-to-80) in the same file: it covers each
 breaking change, how to verify the fix, and how to roll back to 7.1.0. 8.0.0
 needs Python 3.12 or newer; on an older Python, the upgrade commands stay on the
 last 7.x, which gets no more fixes. From 8.0.0 on, a project's `.env` files give
@@ -541,7 +553,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - **Limitation.** For a server name in neither the manifest nor the discovered table, `auth_connect` admits a credential-shaped override whose value is written to a gateway-managed store and inherited by no spawned server, though the gateway process itself holds it [C-29].
 - **Limitation.** No per-socket timeout bounds a whole request, so a feedback worker abandoned by a cancelled handler can outlive it, although it is forbidden to send by then [C-30].
 - **Limitation.** A credential store written and removed out of band, that this process never read, is invisible to every provenance source [C-31].
-- **Limitation.** Secrets the operator exports into the shell that starts the gateway are still inherited by spawned servers, deliberately and out of scope, with three exceptions: a discovered server, within the limits below; a local server for which pmcp takes a value that may be an address from a project's `.env` or `.env.pmcp`, which does not inherit variables that look like a key or hold a URL with a login, unless its catalog entry names them; and pmcp's own `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, which no program inherits [C-32].
+- **Limitation.** Secrets the operator exports into the shell that starts the gateway are still inherited by spawned servers, deliberately and out of scope, with three exceptions: a discovered server, within the limits below; a local server for which pmcp takes a value that may be an address from a project's `.env` or `.env.pmcp`, which does not inherit variables that look like a key or hold a URL with a login, apart from those that its catalog entry names, those of the package managers (`UV_*`, `PIP_*`, `NPM_*`, `CARGO_*`, `DOCKER_*` and `NODE_AUTH_TOKEN`), proxy settings, `GOOGLE_APPLICATION_CREDENTIALS` and `SSH_AUTH_SOCK`; and pmcp's own `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, which no program inherits [C-32].
 - **Limitation.** What a discovered server inherits is filtered by name and shape: variables that look like a key, hold a URL with a login, start with `PMCP_`, are the name of a catalog server's key, or have the value that `~/.env` or a project's file sets for them are withheld, and a secret that none of this recognises is not, such as one under an ordinary name [C-48]. This is no sandbox: the server runs under the user's account and can read the user's files, the credential store included [C-48]. An approval recorded before the names were kept, or rewritten by an earlier release, covers every name, and the policy's `packages.allowlist` always does; the value still has to be stored for the package [C-48]. An agent can register a package again and replace the key stored for it through `auth_connect` [C-48].
 - **Limitation.** A project entry that only names a local catalog server gets the user's stored key, also if a project's `autoStart` alone names it, and a hosted entry is sent every value that its headers name, wherever the entry is; the approval shows both [C-51].
 - **Limitation.** A store resident in the served checkout is genuinely refused, but the refusal is raised per read and surfaces through the consent gate's not-approved message naming `pmcp trust approve`, rather than as a distinct abort at startup [C-33].

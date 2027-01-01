@@ -7,17 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.0] - 2027-01-01
+
 ### Upgrade notes
 
-This concerns you if a project's `.env` or `.env.pmcp` has the address of a server and that server
-signs in with a key or password that you export, if a project has settings, packages or programs of
-npm that a server used, or a Node version of its own, or if you run an agent or a shell as a server.
-Everyone else can upgrade without any step.
-[MIGRATING.md](MIGRATING.md#upgrading-from-80-to-81) lists who is affected and what to do.
+This concerns you if a project's `.env` or `.env.pmcp` has the address of a server, and that server
+signs in with a key or password that you export, or your `~/.npmrc` takes the login for a registry
+from an exported variable such as `${GITHUB_TOKEN}` (`${NPM_TOKEN}` works as before). It also concerns
+you if a project has settings, packages or programs of npm that a server used, or a Node version of its
+own, if you run an agent or a shell as a server, or if you use first-party Skills. Everyone else can
+upgrade without any step.
+[MIGRATING.md](MIGRATING.md#upgrading-from-80-to-81) shows how to find these servers, what to do, and
+the way back to 8.0.0. If you come from 7.x or older, the
+[older guides](MIGRATING.md#which-guides-you-need-for-80) in it apply too.
+
+- **First-party Skills need the 8.1.0 manifest pin.** The packaged `gateway-health` skill explains a new note in `next_step`, so the pin changes, as with every release. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `36143386a0d73db3cbc687f8a851ab6b78761bdb67b99803b432bfc6b128b93b`. With the old pin, `skills/list` is empty. [Steps](MIGRATING.md#what-to-do-for-81)
 
 ### Changed
 
-- **A local server does not inherit your exported keys beside an address from a project's `.env` files.** You are affected if a project's `.env` or `.env.pmcp` has an address for a server, such as `POSTGRES_URL` without a password, `MYSQL_HOST`, `REDIS_URL`, `GRAFANA_URL` or `SENTRY_HOST`, and the server reads a key or password that you export and that its catalog entry does not name, such as `PGPASSWORD`, `MYSQL_PWD`, `GRAFANA_PASSWORD` or `OPENAI_API_KEY`. The server starts without it and may fail to sign in. The log and `pmcp doctor` name the variables and say what to do: for this project, write the address in the `env` of the server's entry in the project's `.mcp.json` and approve it, or put the password in the address; for every project, export the address or store it with `--scope user`. An ID such as `AZURE_SUBSCRIPTION_ID`, a key of the project's, and an address that you export, store or write in an entry change nothing, and for every other server nothing changes: it still inherits what you export, unless an agent registered it. [README](README.md#exported-keys-beside-a-projects-address), [steps](MIGRATING.md#exported-keys-beside-an-address-from-a-projects-env-files)
+- **A local server does not inherit your exported keys beside an address from a project's `.env` files.** You are affected if a project's `.env` or `.env.pmcp` has an address for a server, such as `POSTGRES_URL` without a password, `MYSQL_HOST`, `REDIS_URL`, `GRAFANA_URL` or `SENTRY_HOST`, and the server reads a key or password that you export and that its catalog entry does not name, such as `PGPASSWORD`, `MYSQL_PWD`, `GRAFANA_PASSWORD` or `OPENAI_API_KEY`. The server starts without it and may fail to sign in. If your `~/.npmrc` takes the login for a registry from such a variable, `npx` does not get it for such a server either, apart from `NPM_TOKEN` and `NODE_AUTH_TOKEN`. The log and `pmcp doctor` name the variables and say what to do: for this project, write the address in the `env` of the server's entry in the project's `.mcp.json` and approve it, or put the password in the address; for every project, export the address or store it with `--scope user`. An ID such as `AZURE_SUBSCRIPTION_ID`, a key of the project's, and an address that you export, store or write in an entry change nothing, and for every other server nothing changes: it still inherits what you export, unless an agent registered it. [README](README.md#exported-keys-beside-a-projects-address), [steps](MIGRATING.md#exported-keys-beside-an-address-from-a-projects-env-files)
 - **A server that `npx` fetches takes nothing from the directory pmcp happens to start in.** You are affected if the `.npmrc` of a project sets the registry or the login for a server's package, if an entry with `npx -y` or with a version ran the copy that the project has in `node_modules`, if such a server calls programs from the project's `node_modules/.bin`, or if a version manager such as asdf, mise, volta or nodenv has a Node version only for the project. npm no longer reads the `.npmrc`, `package.json` and `node_modules` of pmcp's working directory, or of those above it, for a server of the catalog, one that an agent registered, or an entry without a `cwd` whose `command` is `npx` or `npm` and whose `args` have `-y` or name a version. `yes=true` in `~/.npmrc` does not count as `-y`. The server still starts in that directory. Your `~/.npmrc`, npm's global settings, exported `npm_config_*` variables and globally installed packages count as before. Move the registry and the login to your `~/.npmrc`, set a default Node version, or give the entry a `cwd`. An entry with a `cwd`, one without `-y` and without a version, such as `npx my-server`, and one that names a folder are as before. npm 7 or newer is needed. [Details](README.md#adding-custom-servers), [steps](MIGRATING.md#npx-takes-nothing-from-the-directory-pmcp-runs-in)
 - **No server inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`,** nor does another program that pmcp starts. You are affected if a server that is itself an agent or a shell signs in to this gateway with the inherited token. Write the token in the `env` of its entry. [Steps](MIGRATING.md#pmcps-own-tokens-are-not-passed-on)
 - `pmcp update`, `gateway.update_server` and the version checks work for such servers also when pmcp runs inside a Node project. They answered that they could not determine a registry package.
@@ -3988,7 +3996,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v8.0.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v8.1.0...HEAD
+[8.1.0]: https://github.com/Consiliency/pmcp/compare/v8.0.0...v8.1.0
 [8.0.0]: https://github.com/Consiliency/pmcp/compare/v7.1.0...v8.0.0
 [7.1.0]: https://github.com/Consiliency/pmcp/compare/v7.0.0...v7.1.0
 [7.0.0]: https://github.com/Consiliency/pmcp/compare/v6.0.0...v7.0.0
