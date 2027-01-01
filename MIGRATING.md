@@ -9,14 +9,15 @@ starts, and nothing if you did not export it. This command finds such lines in y
 a project's `.mcp.json` and `.pmcp/manifest.yaml` too:
 
 ```bash
-grep -nE '"?([A-Za-z_][A-Za-z0-9_]*)"?: *"?\$\{\1\}' ~/.mcp.json ~/.pmcp/manifest.yaml
+grep -n '\([A-Za-z_][A-Za-z0-9_]*\)"*: *"*[$]{\1}' ~/.mcp.json ~/.pmcp/manifest.yaml
 ```
 
 Lines under `headers`, and for the key of a catalog server, work as before.
 
-**What to do.** Nothing, if the server is to have the variable. If it is not to have it, write `"PGPASSWORD": ""`. Without a line,
-a server inherits what you export. A project's file that you approved needs no new approval: the line
-gives the server only what it would inherit without it.
+**What to do.** Nothing, if the server is to have the variable. If it is not, write
+`"PGPASSWORD": ""`: without a line, a server inherits what you export. A project's file that you
+approved needs no new approval, because the line gives the server only what it would inherit without
+it.
 
 **How to verify.** Connect the server and read pmcp's log. It names a variable that is not exported.
 The [README](README.md#passing-on-an-exported-variable) has the exact rules.

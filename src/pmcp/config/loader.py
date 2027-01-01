@@ -2132,6 +2132,8 @@ def _report_exported_lines(config: ResolvedServerConfig) -> None:
                 f"gets the env value of {shown} as it is written: pmcp fills in only "
                 f"{line}, a variable's own name as the whole value"
             )
+        elif name in config.withheld_env:
+            continue  # another name of its key, which it gets under the main one
         elif environment_holds(name) != "external":
             why = (
                 f"does not get {shown}: its env has {line}, and {shown} is not "

@@ -332,6 +332,17 @@ def test_a_generic_name_is_still_not_taken_from_the_environment(box: Box) -> Non
     assert _started(box, "square")["ACCESS_TOKEN"] == "stored"
 
 
+def test_the_log_does_not_call_a_servers_key_missing_by_its_other_name(
+    box: Box, caplog: pytest.LogCaptureFixture
+) -> None:
+    box.store(BRIGHTDATA_API_TOKEN="stored")
+    line = {"BRIGHTDATA_API_TOKEN": "${BRIGHTDATA_API_TOKEN}"}
+    box.config({"brightdata": {"env": line}})
+    env = _started(box, "brightdata")
+    assert env["API_TOKEN"] == "stored" and "BRIGHTDATA_API_TOKEN" not in env
+    assert not _said(caplog)
+
+
 # --- a project's files ----------------------------------------------------------
 
 
