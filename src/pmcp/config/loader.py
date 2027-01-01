@@ -1682,7 +1682,6 @@ def has_users_key(name: str, project_root: Path | None) -> bool:
     from pmcp.env_store import credential_value_sourced, resolve_project_root
     from pmcp.home_identity import is_home
     from pmcp.manifest.loader import shipped_servers
-    from pmcp.secret_refs import is_reference_shaped
     from pmcp.validation import is_address_name, is_key_name
 
     shipped = shipped_servers().get(name)
@@ -1697,14 +1696,7 @@ def has_users_key(name: str, project_root: Path | None) -> bool:
             )
         except CredentialUnavailableError:
             return False  # a reference in ``~/.env``, or an unreadable store
-        source = value.source if value else ""
-        if source != "home_dotenv":
-            return source == "environment"
-        # The project's own key takes the place of one from ``~/.env``.
-        projects = credential_value_sourced(
-            key, environ=False, root=project_root, past_blank=True
-        )
-        return projects is None or is_reference_shaped(projects)
+        return value is not None and value.source == "environment"
 
     return any(map(inherited, filter(is_key_name, names[1:]))) and not is_home(
         resolve_project_root(project_root)

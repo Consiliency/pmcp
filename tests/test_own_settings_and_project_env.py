@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -329,17 +328,14 @@ def test_every_server_of_the_catalog_with_a_further_key_is_decided() -> None:
 
 
 @pytest.mark.parametrize("entry", [False, True])
-@pytest.mark.parametrize("how", ["exported", "~/.env"])
 @pytest.mark.parametrize("name", KEYS)
-def test_no_address_beside_the_users_key(
-    box: Box, name: str, how: str, entry: bool
-) -> None:
+def test_no_address_beside_the_users_key(box: Box, name: str, entry: bool) -> None:
     if entry:
         box.config({name: {"args": []}})
     others = [n for n in _all_names(name) if n != KEYS[name]]
     _projects(box, *others)
     assert _given(box, name) >= {CATALOG[name].env_var}  # as before, without that key
-    _have(box, how, KEYS[name])
+    _have(box, "exported", KEYS[name])
     assert _given(box, name) == ({"SNOWFLAKE_PAT"} if name == "snowflake" else set())
 
 
@@ -355,15 +351,19 @@ def test_the_projects_own_key_gets_the_projects_address(
     assert _given(box, name) == {CATALOG[name].env_var, *CATALOG[name].further_vars}
 
 
+@pytest.mark.parametrize("how", ["stored", "~/.env"])
 @pytest.mark.parametrize("name", KEYS)
 def test_a_stored_key_is_not_used_beside_the_projects_address(
-    box: Box, name: str
+    box: Box, name: str, how: str
 ) -> None:
-    """As before: the process does not inherit it."""
-    _have(box, "stored", KEYS[name])
+    """As before: the process does not inherit it, so the server starts."""
+    _have(box, how, KEYS[name])
     _projects(box, *(n for n in _all_names(name) if n != KEYS[name]))
-    assert CATALOG[name].env_var in _given(box, name)
-    assert SECRET not in _env(box, name).values()
+    [answer] = box.run(("connect_server", {"server_name": name}))
+    child = box.child()
+    assert answer.ok and SECRET not in child.values()
+    main = CATALOG[name].env_var or ""
+    assert child[main] == f"projects-{main.lower()}"
 
 
 @pytest.mark.parametrize("how", ["exported", "~/.env"])
@@ -373,28 +373,6 @@ def test_a_blank_key_is_none(box: Box, name: str, how: str) -> None:
     before = _given(box, name)
     _have(box, how, KEYS[name], "")
     assert CATALOG[name].env_var in before and _given(box, name) == before
-
-
-@pytest.mark.parametrize("name", [n for n in KEYS if n != "snowflake"])
-def test_a_reference_in_a_projects_file_is_no_key(box: Box, name: str) -> None:
-    """The process would have the one from ``~/.env``."""
-    _have(box, "~/.env", KEYS[name])
-    _projects(box, CATALOG[name].env_var or "")
-    with (box.project / ".env").open("a") as file:
-        file.write(f"{KEYS[name]}=op://vault/item/field\n")
-    assert _given(box, name) == set()
-
-
-def test_the_files_of_the_project_that_was_asked_for_count(
-    box: Box, tmp_path: Path
-) -> None:
-    """Not those of the working directory."""
-    _projects(box, *_all_names("grafana"))
-    other = tmp_path / "other"
-    other.mkdir()
-    box.monkeypatch.chdir(other)
-    _have(box, "~/.env", KEYS["grafana"])
-    assert _given(box, "grafana") == {*_all_names("grafana")}
 
 
 def test_an_exported_key_wins_over_the_projects_and_gets_no_address(box: Box) -> None:

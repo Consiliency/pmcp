@@ -2740,10 +2740,10 @@ apart from a version, and for a variable that is not blank and no placeholder, i
 an address from the project's files would decide where it is sent.
 
 It is also so without any setting if you exported a key that goes to the server's address, such as
-`GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`. One in `~/.env` counts too, unless the project's
-files have a key of their own for it. Of the catalog's servers this concerns `argocd`, `clickhouse`,
-`dbt`, `grafana`, `meilisearch`, `mysql`, `neo4j`, `qdrant` and `snowflake`. A stored key changes
-nothing: it is not used beside the project's address. Nor does an exported name, ID or limit.
+`GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`. Of the catalog's servers this concerns `argocd`,
+`clickhouse`, `dbt`, `grafana`, `meilisearch`, `mysql`, `neo4j`, `qdrant` and `snowflake`. A stored
+key, or one in `~/.env`, changes nothing: it is not used beside the project's address. Nor does an
+exported name, ID or limit.
 
 - The server's main variable counts as a key if its name ends like one, such as `_TOKEN`, `_KEY`,
   `_SECRET`, `_PASSWORD` or `_PAT`. An address or an ID, such as `GRAFANA_URL`, `MYSQL_HOST` or
@@ -2759,8 +2759,9 @@ To use the value, write it in your own entry, export it where pmcp starts, or ru
 server's entry in the project's `.mcp.json`, and approve it. The server then gets your key only if it
 is [exported](#a-server-that-a-project-configures). A server without such settings or keys gets
 everything from the project's files as before, and so does one that an approved file of the project
-configures. Write the address in that file: one in `.env` can change without a new approval.
-`gateway.auth_connect` does not take an address in the project scope that the server would not use.
+configures. Write an address without a password in that file: one in `.env` can change without a new
+approval. `gateway.auth_connect` does not take an address in the project scope that the server would
+not use.
 
 #### Servers that need more than one variable
 
