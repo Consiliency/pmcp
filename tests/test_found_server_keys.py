@@ -294,7 +294,9 @@ def test_no_other_key_reaches_the_process(
     [(_argv, env)] = box.spawns()
     assert (env["ACME_TOKEN"], env["ACME_SECRET"]) == (OWN, OWN + "2")
     assert FOREIGN not in json.dumps(env), where
-    assert not [name for name in env if name.startswith("PMCP_")]
+    # npx's own environment: it keeps this one from the server (`pmcp.npx_start`).
+    ours = {name for name in env if name.startswith("PMCP_")}
+    assert ours == {"PMCP_START_DIRECTORY"}
 
 
 def test_what_a_found_server_still_inherits(
