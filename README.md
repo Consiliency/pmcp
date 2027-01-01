@@ -2772,8 +2772,9 @@ of the project configures: that file can be approved, a later change of `.env` i
 To use the value, write it in your own entry, export it where pmcp starts, or run
 `pmcp secrets set NAME --scope user`; your store does not count for a server that the project
 configures. For one project only, write the value in the `env` of the
-server's entry in the project's `.mcp.json`, and approve it. The server then gets your key only if it
-is [exported](#a-server-that-a-project-configures). Do not write an address with a password in that
+server's entry in the project's `.mcp.json`, and approve it. That entry takes the place of one in your
+`~/.mcp.json` or `-c` file, so repeat your arguments in it. The server then gets your key and your
+other values only if they are [exported](#a-server-that-a-project-configures). Do not write an address with a password in that
 file. A server without such settings or keys gets everything from the project's files as before.
 `gateway.auth_connect` does not take an address in the project scope that the server would not use.
 

@@ -45,13 +45,15 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
    ```
 
    Look for lines with `in a project's .env files, not used`, and for failed ones with
-   `project_configured`. Each names a server and a variable.
+   `project_configured`. Each names a server and a variable. Look also for `from user store` at a
+   variable that the project's files have too: if you stored another value, yours may count now where
+   the project's did. The command does not say so. Compare the two values.
    If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before the command.
    It looks at the variables of your shell, not at those of the gateway's service. If only the
    service exports a key, put the key before the command too, such as `MYSQL_PASS=x`: the name
    counts here, not the value.
 
-3. **Give those servers the value in another way,** as
+3. **Give those servers the value you want in another way,** as
    [the section below](#a-projects-env-files-count-less-beside-your-own-settings-and-keys) says.
    7.1.0 accepts all of it, so you can do it before the upgrade.
 
@@ -110,7 +112,7 @@ pmcp that runs on it. The container image that you build from this repository al
 **What changed.** pmcp 7.x also runs on 3.10 and 3.11; 8.0.0 does not. Nothing tells you: on an older
 Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp`, `pmcp upgrade` and `uvx pmcp` report no
 error and stay on the last 7.x, which gets no more fixes. Only a command that names the version, such
-as `uvx pmcp@8.0.0`, fails there.
+as `uvx pmcp@8.0.0` or `uvx pmcp@latest`, fails there.
 
 **What to do.** It depends on how you installed pmcp:
 
@@ -158,17 +160,22 @@ for a local server, such as `GRAFANA_URL`, `MYSQL_HOST` or `SENTRY_HOST`, you ha
 yourself, and one of these is so. If an approved file of the project configures the server, a value that
 you only stored is as good as not set.
 
-- Your `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml` has variables for that server, or arguments
-  other than the catalog's. A version alone does not count.
+- Your `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml` (or the overlay that `PMCP_MANIFEST_PATH`
+  names) has variables for that server, or arguments other than the catalog's. A version alone does
+  not count.
 - You export a key that goes to that address, such as `GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`.
   This concerns `argocd`, `clickhouse`, `dbt`, `grafana`, `meilisearch`, `mysql`, `neo4j`, `qdrant` and
   `snowflake`, also if an approved file of the project configures the server.
 
+You are also affected if one of these is so, and you **stored another value yourself** than the one in
+the project's files, for a variable such as `SENTRY_HOST`, `SNOWFLAKE_ACCOUNT` or `SLACK_TEAM_ID`. Up to
+7.1.0 the project's counted if the server's key came from the project's files too. Now yours counts.
+
 You are not affected if the project is your home directory, or by a key that you only stored.
 
 **What changed.** In both cases the project's `.env` files give the server its key and nothing else.
-For the rest it starts as in a directory without these files. So it may use a default address of its
-own, or not start if it needs the value.
+For the rest it starts as in a directory without these files. So it may use the address or account that
+you stored, use a default address of its own, or not start if it needs the value.
 
 **What to do.** [Step 2 of the checklist](#before-you-upgrade-to-80) lists the servers and the
 variables. For each one, do one of these:
@@ -178,13 +185,17 @@ variables. For each one, do one of these:
 | all your projects | Export it where the gateway starts, or run `pmcp secrets set GRAFANA_URL --scope user`, or write it in the `env` of your own entry for the server. |
 | a server that an approved file of the project configures | Write it in the `env` of the server's entry in the project's `.mcp.json`, and approve the file again. Or export it. Your store does not count for such a server. |
 | one project, and you exported the key | Give the project a key of its own, with `pmcp secrets set GRAFANA_SERVICE_ACCOUNT_TOKEN --scope project`, and do not export yours. Then the address in the project's `.env` counts. |
+| one project, and you have an entry or a stored value of your own for the server | Write it in the `env` of the server's entry in the project's `.mcp.json`, and approve that file. This entry takes the place of yours in `~/.mcp.json` or the `-c` file, so repeat your arguments in it, such as `--read-only`. Export your key and your other values: your store does not count for it. If your arguments are in your own manifest overlay, write the full `command` and `args`. |
 
 Do not write an address with a password in it in the project's `.mcp.json`. Then run
 `gateway.refresh`, or restart pmcp.
 [The README](README.md#your-own-settings-and-a-projects-env-files) has the rules in full.
 
 **How to verify.** `pmcp doctor`, run in the project's directory, has no line with
-`in a project's .env files, not used` or `project_configured` for the server.
+`in a project's .env files, not used` or `project_configured` for the server. Where it says
+`from user store`, the value you stored is the one you want. If you wrote an entry in the project's
+`.mcp.json`, it has all the arguments and variables that the server needs: `pmcp doctor` does not name
+one that is only in your own entry.
 
 ### The container image and checkouts get MCP Python SDK 2.4.1
 
