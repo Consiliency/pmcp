@@ -56,8 +56,9 @@ pip install pmcp
 
 8.1.0 concerns you if a project's `.env` files have the address of a server and you
 export a key or password for that server, or one that your `~/.npmrc` uses; if a
-server got npm settings, packages or a Node version from the directory pmcp runs in;
-or if an agent or a shell that you run as a server signs in to this gateway.
+server got npm settings, packages or a Node version from the directory pmcp runs in
+or one above it; if an agent or a shell that you run as a server signs in to this
+gateway; or if you use first-party Skills.
 [MIGRATING.md](MIGRATING.md) shows how to find these servers, what to do, and how to
 roll back to 8.0.0.
 

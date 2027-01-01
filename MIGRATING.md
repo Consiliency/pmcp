@@ -34,7 +34,7 @@ run an older version, start with the table in [the guide for 8.0](#which-guides-
 
    No command finds the other two cases. Read [npx](#npx-takes-nothing-from-the-directory-pmcp-runs-in)
    if you start pmcp in a directory with a `.npmrc`, a `package.json`, a `node_modules` or a file that
-   sets a Node version, and [pmcp's own tokens](#pmcps-own-tokens-are-not-passed-on) if an agent,
+   sets a Node version, or below one, and [pmcp's own tokens](#pmcps-own-tokens-are-not-passed-on) if an agent,
    a terminal or a script is one of your servers.
 
 2. **Correct them** as the three sections below say. All their steps work on 8.0.0 too, so you can do
