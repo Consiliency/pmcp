@@ -30,7 +30,7 @@ receives upstream releases.
 To upgrade from 8.0 to 8.1, follow [MIGRATING.md](MIGRATING.md): it covers who
 is affected and how to roll back to 8.0.0. From 8.1.0 on, a server whose address
 may come from a project's `.env` files does not inherit the user's exported keys,
-unless its catalog entry names them; a server that `npx` fetches takes no npm
+unless its catalog entry names them; a server that npm fetches takes no npm
 settings, packages or programs from the directory pmcp runs in; and no program
 inherits pmcp's own tokens.
 
