@@ -31,6 +31,7 @@ from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
     collect_credential_sources,
     collect_gateway_secret_refs,
+    collect_key_preview,
     collect_policy_diagnostics,
     collect_project_consent_diagnostics,
     collect_token_diagnostics,
@@ -3128,6 +3129,9 @@ async def run_doctor(args: argparse.Namespace) -> None:
     # reference resolves (plan 3.10). Without --resolve no `op` is started.
     doctor_project = args.project if hasattr(args, "project") else None
     checks.extend(collect_credential_sources(doctor_project))
+    given = argparse.Namespace(**vars(args))  # the gateway's file, also by variable
+    resolve_env_config_and_policy(given)
+    checks.extend(collect_key_preview(doctor_project, getattr(given, "config", None)))
     checks.extend(
         collect_gateway_secret_refs(
             await fetch_gateway_health(args.timeout)

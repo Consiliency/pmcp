@@ -1,0 +1,104 @@
+"""Which server of pmcp's own catalog a command line runs.
+
+By the package, not by the entry's name or the exact command line: ``npx -y pkg``,
+``npm exec pkg@1.0.0``, ``bunx pkg`` and ``cmd /c npx pkg`` with the user's own
+arguments all run the same program. Reading only: nothing is started or looked up.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING
+
+from pmcp.provision_gate import (
+    _npm_command_specs,
+    _npm_package,
+    _npx_options,
+)
+from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+from pmcp.uv_command import uv_tool_program
+from pmcp.validation import (
+    normalized_executable_name,
+    normalized_pypi_name,
+    unwrapped_argv,
+)
+
+if TYPE_CHECKING:
+    from pmcp.manifest.loader import ServerConfig
+
+#: Options of ``bunx`` that npx does not have. None takes a value.
+_BUNX_SWITCHES = frozenset({"--bun", "-b", "--verbose"})
+#: Programs that run a file or a command of the user's, from whichever package.
+_RUNS_ANOTHER = re.compile(
+    r"(?:python|pypy)w?[\d.]*|node|nodejs|deno|bun|tsx|ts-node|env|cmd|powershell|pwsh"
+    r"|(?:ba|da|fi|k|z)?sh"
+)
+
+
+def _runs_its_own(command: str) -> bool:
+    """Is ``command``, started from a package, a program of that package? Not a
+    file, and not an interpreter, which runs something else."""
+    plain = not re.search(r"[/\\]", command)
+    return plain and not _RUNS_ANOTHER.fullmatch(normalized_executable_name(command))
+
+
+def _as_npx(args: list[str]) -> list[str]:
+    """The arguments of ``bunx`` as npx takes them."""
+    first = next((i for i, a in enumerate(args) if not a.startswith("-")), len(args))
+    options = [arg for arg in args[:first] if arg not in _BUNX_SWITCHES]
+    return [*options, *args[first:]]
+
+
+def _package_run_by(command: str, args: list[str]) -> tuple[str, bool] | None:
+    """The one package whose program a command line runs, and whether it is a Python
+    package. ``None`` if that is not certain."""
+    command, *args = unwrapped_argv([command, *args])
+    executable = normalized_executable_name(command)
+    if executable == "bunx" or (executable == "bun" and args[:1] == ["x"]):
+        command, args = "npx", _as_npx(args[executable == "bun" :])
+    read = _npm_command_specs(command, args)
+    if read is None:
+        program = uv_tool_program(command, args)
+        if program is None or not (program[1] is None or _runs_its_own(program[1])):
+            return None
+        return normalized_pypi_name(program[0]), True
+    specs, hidden = read
+    if hidden is not None or len(specs) != 1:
+        return None
+    npm_exec = normalized_executable_name(command) == "npm"
+    selected, words, _stopped = _npx_options(args, npm_exec=npm_exec)
+    # With `-p`, what follows is the command; else it is the package.
+    started = words[npm_exec : npm_exec + 1] if selected else []
+    package = _npm_package(specs[0])
+    if package is None or not all(map(_runs_its_own, started)):
+        return None
+    return package, False
+
+
+def catalog_server_run_by(command: str, args: list[str]) -> ServerConfig | None:
+    """The entry of pmcp's SHIPPED catalog whose package ``command args`` runs, in
+    any version and with any further arguments; ``None`` if there is none or pmcp
+    cannot tell.
+
+    Every local entry of the catalog runs a package with ``npx`` or ``uvx``. What is
+    not read here, and so is no server of the catalog: a program that is installed
+    and started by its own name, a container, a script, and ``pnpm dlx``, ``yarn dlx``
+    or ``pipx run``.
+    """
+    from pmcp.manifest.loader import shipped_servers
+
+    package = _package_run_by(command, list(args))
+    if package is None:
+        return None
+    for server in shipped_servers().values():
+        if server.command and _package_run_by(server.command, server.args) == package:
+            return server
+    return None
+
+
+def catalog_server_of(config: ResolvedServerConfig) -> ServerConfig | None:
+    """:func:`catalog_server_run_by` for a configured server, whatever its name."""
+    run = config.config
+    if not isinstance(run, LocalMcpServerConfig):
+        return None
+    return catalog_server_run_by(run.command, list(run.args))

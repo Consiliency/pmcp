@@ -539,8 +539,59 @@ def test_an_empty_value_that_keeps_an_exported_variable_away_is_not_missing(
 ) -> None:
     """What MIGRATING.md advises."""
     box.config({"mine": _own(**{name: ""})})
-    assert _checked(box)["missing_keys"] == listed
+    report = _checked(box)
+    assert report["missing_keys"] == listed
+    assert {*report["env_notes"].get("mine", {})} == {*listed}
+    if listed:
+        note = report["env_notes"]["mine"][name]
+        assert note.startswith('gets NEW empty: its env has "NEW": "", and NEW is not')
+        assert "nothing is missing" in note
     assert _started(box)[name] == ""
+
+
+def test_an_empty_value_of_a_stored_variable_is_reported_as_before(box: Box) -> None:
+    box.store(NEW="stored")
+    box.config({"mine": _own(NEW="")})
+    report = _checked(box)
+    assert report["ok"] is True and report["env_notes"] == {}
+
+
+def test_an_empty_value_for_a_key_that_pmcp_looks_up_has_no_such_note(box: Box) -> None:
+    box.config({"brave-search": {"env": {"BRAVE_API_KEY": ""}}})
+    report = _checked(box)
+    assert report["missing_keys"] == ["BRAVE_API_KEY"] and report["env_notes"] == {}
+
+
+@pytest.mark.parametrize("name, missing", [("MY_OPTIONS", False), ("MY_KEY", True)])
+@pytest.mark.parametrize("stored", [False, True])
+def test_an_exported_empty_setting_is_there_and_an_empty_key_is_not(
+    box: Box, name: str, missing: bool, stored: bool
+) -> None:
+    box.monkeypatch.setenv(name, "")
+    box.config({"mine": _own(**{name: f"${{{name}}}"})})
+    if stored:  # then the server does not get it
+        box.store(**{name: "stored"})
+    report = _checked(box)
+    assert report["required_by_server"]["mine"] == [name]
+    missing = missing or stored
+    assert report["ok"] is not missing
+    assert report["missing_keys"] == ([name] if missing else [])
+    assert (name in report["available_keys"]) is not missing
+    assert ("mine" in report["env_notes"]) is stored
+    assert _started(box).get(name) == (None if stored else "")
+
+
+def test_an_empty_setting_is_missing_for_a_server_that_needs_it(box: Box) -> None:
+    """For ``postgres`` it is the address."""
+    box.monkeypatch.setenv("POSTGRES_URL", "")
+    line = {"POSTGRES_URL": "${POSTGRES_URL}"}
+    box.config({"mine": _own(**line)})
+    assert _checked(box)["ok"] is True
+    args = ["-y", "@modelcontextprotocol/server-postgres"]
+    postgres = {"command": "npx", "args": args}
+    box.config({"mine": _own(**line), "postgres": postgres})
+    report = _checked(box)
+    assert report["ok"] is False and report["missing_keys"] == ["POSTGRES_URL"]
 
 
 def test_a_config_from_the_catalog_keeps_the_text(box: Box) -> None:

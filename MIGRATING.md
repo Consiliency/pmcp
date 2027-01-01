@@ -9,7 +9,8 @@
   limited already, because pmcp takes its address from a project's `.env` or `.env.pmcp`, or an agent
   registered it: [more variables count as a key](#more-exported-variables-count-as-a-key).
 
-Everyone else can upgrade without any step.
+Everyone else can upgrade without any step. If you export keys, [see what 9.0 will
+change](#prepare-for-90) for them.
 
 ## `${NAME}` in `env` passes on an exported variable
 
@@ -70,6 +71,35 @@ Beside a project's address, a line such as `"GRAFANA_EXTRA_HEADERS": "${GRAFANA_
 **How to verify.** In the project's directory, `pmcp doctor` has no line with
 `from the environment, because a project's .env files set` for the server. Nothing lists the variables
 for a server that an agent registered: check that it does its work.
+
+## Prepare for 9.0
+
+**Nothing changes in 8.2, and most people need to do nothing.** From 9.0 on, a server of pmcp's catalog
+will inherit only the exported keys that are meant for it, not every key that you export.
+
+**Am I affected?** You may be if you export keys where pmcp starts, and use a server that runs a package
+of the catalog, whatever your entry for it is called. Such a server still gets the keys that the catalog
+lists for it: `postgres` gets `PGPASSWORD`. It needs a step from you only if it uses a key that pmcp
+cannot know about. That is most likely where the server runs other programs with your settings:
+
+- `dbt`, if a profile reads a password from a variable of your own name,
+- `kubernetes`, if your cluster's login runs a program that reads a key, such as `AWS_SECRET_ACCESS_KEY`,
+- `serena` and `browser-use`, if commands or code that they run need a key.
+
+**How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. If a server
+that you use will lose one, there is a line `coming in 9.0` with the names of the servers and the
+variables. The gateway's log has their number at each start.
+
+**What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`:
+
+```json
+{"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
+```
+
+This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`. You need no line for a
+key that you stored with `pmcp secrets set`: that one goes only to its own server already. The
+[README](README.md#what-90-will-change-for-exported-keys) says which servers are meant and what counts as a
+key.
 
 # Upgrading from 8.0 to 8.1
 

@@ -2074,6 +2074,31 @@ def keys_beside_address(config: ResolvedServerConfig) -> list[str]:
     return sorted(exported_key_names() - passed)
 
 
+def keys_not_for_catalog_server(config: ResolvedServerConfig) -> list[str]:
+    """What a server of pmcp's catalog will not inherit from 9.0 on, whoever set its
+    address: the exported variables that look like a key and that neither the catalog
+    nor the ``env`` of its entry or of an overlay names. A line ``"A": "${A}"`` names
+    ``A``. Empty for a server that runs no package of the catalog.
+
+    No start uses it yet, only ``key_preview``. 9.0 withholds these beside what
+    :func:`withheld_beside_project` withholds, which stays as it is.
+    """
+    from pmcp.catalog_program import catalog_server_of
+    from pmcp.env_store import exported_key_names
+    from pmcp.manifest.loader import reads_exported
+
+    # One that an agent registered inherits no key at all.
+    catalogs = None if config.found else catalog_server_of(config)
+    if catalogs is None:
+        return []
+    named = _local_env(config) or {}
+    return sorted(
+        name
+        for name in exported_key_names()
+        if name not in named and not reads_exported(catalogs, name)
+    )
+
+
 def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
     """What the user reads about :func:`withheld_beside_project`: names, no value."""
     addresses = projects_addresses(config)

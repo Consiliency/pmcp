@@ -1150,6 +1150,26 @@ def collect_credential_sources(
     return checks
 
 
+def collect_key_preview(
+    project_root: Path | None = None, custom_config_path: Path | None = None
+) -> list[tuple[str, str, str]]:
+    """One line on what 9.0 will change for the servers in use. Advice only, so it is
+    never a warning, and nothing that is wrong elsewhere is said here."""
+    from pmcp.cli_commands.secrets import servers_in_use
+    from pmcp.config.loader import load_configs
+    from pmcp.env_store import resolve_project_root
+    from pmcp.key_preview import doctor_line, key_preview
+
+    try:
+        root = resolve_project_root(project_root)
+        configs = load_configs(project_root=root, custom_config_path=custom_config_path)
+        used, _failed = servers_in_use(configs, root, custom_config_path)
+        line = doctor_line(key_preview(used, root))
+    except Exception:  # noqa: BLE001 - the other checks say what is wrong
+        return []
+    return [("coming in 9.0", "ok", line)] if line else []
+
+
 _TOKEN_STATES = frozenset(
     {"usable", "op_not_configured", "token_invalid", "platform_unsupported"}
 )

@@ -199,6 +199,29 @@ def _tool_run_args(command: str, args: list[str]) -> tuple[list[str], str | None
     return args, None
 
 
+def uv_tool_program(command: str, args: list[str]) -> tuple[str, str | None] | None:
+    """The package whose program ``uvx`` or ``uv tool run`` runs, and with ``--from``
+    the command it runs from it. ``None`` for any other command, and when pmcp cannot
+    name the package. What ``--with`` adds is not meant."""
+    args, hidden = _tool_run_args(command, list(args))
+    if hidden is not None:
+        return None
+    source: str | None = None
+    index = 0
+    for name, value, index in _options(args):
+        if index < 0:
+            return None
+        if name == "--from":
+            source = value
+    index += args[index : index + 1] == ["--"]
+    if index >= len(args) or is_package_runner(args[index]):
+        return None
+    package = requirement_name(args[index] if source is None else source)
+    if package is None:
+        return None
+    return package, None if source is None else args[index]
+
+
 def uv_tool_requirements(
     command: str, args: list[str]
 ) -> tuple[list[str], str | None] | None:

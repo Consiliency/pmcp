@@ -134,8 +134,8 @@ cli_alternatives:
       - "jq --version"
 
 # MCP Servers - verified against official documentation
-# The fields of an entry are described in CONTRIBUTING.md. `also_reads` changes
-# nothing yet: it lists exported keys for a coming limit on what a server inherits.
+# The fields of an entry are described in CONTRIBUTING.md. `also_reads` lists
+# exported keys that a server will still inherit from 9.0 on. It changes no start yet.
 servers:
   # === Recommended Opt-In Servers (no API key required) ===
 

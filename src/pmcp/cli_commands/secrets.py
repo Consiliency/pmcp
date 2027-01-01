@@ -29,6 +29,7 @@ from pmcp.config.loader import (
     withheld_hint,
 )
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
+from pmcp.display import display_safe
 from pmcp.env_store import (
     CredentialUnavailableError,
     check_store_write,
@@ -60,6 +61,7 @@ from pmcp.package_approvals import list_package_approvals
 from pmcp.package_keys import (
     describe_storage_name,
     is_package_key_name,
+    looks_like_a_key,
     storage_name,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
@@ -120,7 +122,23 @@ def _manifest_for(project_root: Path | None) -> Any:
     return load_manifest(project_root=project_root)
 
 
-def _servers_in_use(
+def _is_looked_up(config: ResolvedServerConfig, name: str) -> bool:
+    """Is ``name`` a variable that pmcp looks up for the server?"""
+    own = config.credential_lookup
+    return name in config.further_vars or (own is not None and name in own.fills)
+
+
+def _empty_value_hint(name: str) -> str:
+    shown = display_safe(name)
+    return (
+        f'gets {shown} empty: its env has "{shown}": "", and {shown} is not exported '
+        "where you run this command. Write the value there, or leave the line out if "
+        f"the server does not need it. If the line is to keep a {shown} that is exported "
+        "where pmcp starts away from the server, nothing is missing"
+    )
+
+
+def servers_in_use(
     configs: list[ResolvedServerConfig], root: Path, custom: Path | None
 ) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
     """``configs``, and the catalog's servers without an entry there that the user
@@ -880,7 +898,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         auth_metadata_by_server,
         credential_fallbacks,
     ) = _extract_required_keys(project_root, configs, custom_config_path)
-    used, failed = _servers_in_use(configs, project_root, custom_config_path)
+    used, failed = servers_in_use(configs, project_root, custom_config_path)
     held = {name: (reason, next_step_for(reason)) for name, reason in failed.items()}
 
     def _satisfied(key: str) -> bool:
@@ -915,13 +933,25 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             required_by_server[config.name] = sorted(keys)
     # A line `"A": "${A}"` passes on what is exported, whatever a store has.
     notes: dict[str, dict[str, str]] = {}
+    # A setting, such as NODE_OPTIONS, is there also if it is exported empty. An empty
+    # key is none.
+    passed_settings: dict[str, set[str]] = {}
+    set_empty: dict[str, list[str]] = {}
     for config in {c.name: c for c in (*configs, *used)}.values():
         if config.credential_unavailable in HELD_NAME_REASONS:
             continue
         env = getattr(config.config, "env", None) or {}
         lines = exported_lines(config)
         asked = {name for name in lines if passes_exported(name, env[name])}
+        passed_settings[config.name] = {
+            name for name in asked if not lines[name] and not looks_like_a_key(name, "")
+        }
         asked.update(required_by_server.get(config.name, ()))
+        set_empty[config.name] = [
+            name
+            for name in sorted(asked & env.keys())
+            if env[name] == "" and not _is_looked_up(config, name)
+        ]
         if asked:
             required_by_server[config.name] = sorted(asked)
         # Nor does it pass on a key beside an address from a project's .env files.
@@ -942,13 +972,24 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         and any(was_looked_up(config, n) for n in config.credential_lookup.fills)
     }
     others = [keys for name, keys in required_by_server.items() if name not in got]
+    needed = [
+        {*ks} - passed_settings.get(s, set()) for s, ks in required_by_server.items()
+    ]
+    settings = set().union(*passed_settings.values()).difference(*needed, further)
     found = {key for keys in got.values() for key in keys}.difference(*others, further)
     missing_keys = sorted(
         key
         for key in required_keys
         if key in further
-        or (key not in found and not _satisfied(key) and key not in unavailable)
+        or (
+            key not in found | settings
+            and not _satisfied(key)
+            and key not in unavailable
+        )
     )
+    for server, names in set_empty.items():
+        for name in {*names} & {*missing_keys}:
+            notes.setdefault(server, {})[name] = f"{_empty_value_hint(name)}."
     unavailable_required = {
         key: unavailable[key] for key in required_keys if key in unavailable
     }
@@ -976,7 +1017,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "available_keys": sorted(
             k
             for k in set(user_values) | set(project_values) | set(required_keys)
-            if (k in found or _available(k)) and k not in missing_keys
+            if (k in found | settings or _available(k)) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
         # The stored keys of packages that an agent found.

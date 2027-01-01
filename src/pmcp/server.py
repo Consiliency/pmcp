@@ -102,6 +102,7 @@ from pmcp.identity import (
     release_singleton_lock,
 )
 from pmcp.errors import ErrorCode, GatewayException, StdioLineLimitExceeded
+from pmcp.key_preview import key_preview, log_line
 from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import (
     DEFAULT_CACHE_DIR,
@@ -2099,6 +2100,13 @@ class GatewayServer:
                     f"Cannot list servers that are off: {type(exc).__name__}"
                 )
         log_startup_skips(logger, "startup", resolution.skipped, servers_off.in_use)
+
+        try:
+            used = [*resolution.eager_configs, *resolution.lazy_configs]
+            if line := log_line(key_preview(used, self._project_root)):
+                logger.info(line)
+        except Exception as exc:  # only advice: it must not stop the start
+            logger.debug(f"No preview of 9.0: {type(exc).__name__}")
 
         # Register lazy configs FIRST (before connecting auto-start)
         self._client_manager.register_lazy_configs(resolution.lazy_configs)
