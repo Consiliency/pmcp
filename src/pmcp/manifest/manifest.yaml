@@ -134,6 +134,8 @@ cli_alternatives:
       - "jq --version"
 
 # MCP Servers - verified against official documentation
+# The fields of an entry are described in CONTRIBUTING.md. `also_reads` changes
+# nothing yet: it lists exported keys for a coming limit on what a server inherits.
 servers:
   # === Recommended Opt-In Servers (no API key required) ===
 
@@ -160,6 +162,12 @@ servers:
     command: "npx"
     args: ["-y", "@playwright/mcp@latest"]
     requires_api_key: false
+    also_reads:
+      - PLAYWRIGHT_MCP_CDP_HEADERS
+      - PLAYWRIGHT_MCP_EXTENSION_TOKEN
+      - PLAYWRIGHT_MCP_PROXY_BYPASS
+      - PLAYWRIGHT_MCP_REMOTE_HEADERS
+      - PLAYWRIGHT_MCP_SECRETS_FILE
 
   context7:
     description: "Library documentation lookup - up-to-date docs for any package"
@@ -299,6 +307,7 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-postgres", "${POSTGRES_URL}"]
     requires_api_key: true
     env_var: "POSTGRES_URL"
+    also_reads: [PGPASSWORD]
     env_instructions: "PostgreSQL connection string: postgresql://user:pass@host:5432/db"
 
   qdrant:
@@ -370,6 +379,7 @@ servers:
     further_vars:
       BROWSERBASE_PROJECT_ID: optional
       GEMINI_API_KEY: optional
+    also_reads: [GOOGLE_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY]
     env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Browserbase no longer maintains this local server. Its package is now called @browserbasehq/mcp, and npm marks that one as no longer maintained too. Browserbase recommends its hosted server, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
 
   browser-use:
@@ -384,6 +394,7 @@ servers:
     command: "uvx"
     args: ["--from", "browser-use[cli]", "browser-use", "--mcp"]
     requires_api_key: false
+    also_reads: [BROWSER_USE_API_KEY]
 
   chrome-devtools:
     description: "Chrome DevTools MCP - inspect and control a live Chrome instance"
@@ -451,6 +462,14 @@ servers:
     env_var: "SENTRY_AUTH_TOKEN"
     further_vars:
       SENTRY_HOST: optional
+    also_reads:
+      - SENTRY_TOKEN
+      - SENTRY_ACCESS_TOKEN
+      - SENTRY_FORCE_ENV_TOKEN
+      - SENTRY_DSN
+      - OPENAI_API_KEY
+      - ANTHROPIC_API_KEY
+      - OPENROUTER_API_KEY
     env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN. Needs Node.js 22.15 or later. For self-hosted Sentry you must also set SENTRY_HOST, or the package uses sentry.io: store it with `pmcp secrets set SENTRY_HOST --scope user`, put it under server_env: sentry: in ~/.pmcp/manifest.yaml, or export it where the gateway starts. pmcp takes it from a project's .env only if the token is there too"
     package: "@sentry/mcp-server"
 
@@ -547,6 +566,7 @@ servers:
     args: ["-y", "@notionhq/notion-mcp-server"]
     requires_api_key: true
     env_var: "NOTION_TOKEN"
+    also_reads: [OPENAPI_MCP_HEADERS]
     env_instructions: "Create integration at https://www.notion.so/profile/integrations (token starts with ntn_). Notion no longer maintains this local server and may withdraw it. It recommends its hosted one, https://mcp.notion.com/mcp, which takes a browser OAuth sign-in that pmcp does not support or, on Business and Enterprise plans, an MCP token that a workspace owner creates"
 
   # === Cloud Storage ===
@@ -566,6 +586,7 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-gdrive"]
     requires_api_key: true
     env_var: "GDRIVE_CREDENTIALS"
+    also_reads: [GDRIVE_CREDENTIALS_PATH]
     env_instructions: "OAuth flow required - see https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive. This local server is archived and no longer maintained. Google's own hosted Drive server needs an OAuth sign-in, which pmcp does not support"
 
   google-maps:
@@ -601,6 +622,7 @@ servers:
     args: ["-y", "@brave/brave-search-mcp-server"]
     requires_api_key: true
     env_var: "BRAVE_API_KEY"
+    also_reads: [BRAVE_API_KEY_FILE]
     env_instructions: "Get API key at https://brave.com/search/api/. The server is Brave's own @brave/brave-search-mcp-server. The tools search and answer questions, and change nothing; which of them work depends on your Brave plan"
 
   exa:
@@ -636,6 +658,7 @@ servers:
     args: ["-y", "firecrawl-mcp"]
     requires_api_key: true
     env_var: "FIRECRAWL_API_KEY"
+    also_reads: [FIRECRAWL_OAUTH_TOKEN]
     env_instructions: "Set FIRECRAWL_API_KEY from https://www.firecrawl.dev"
     # A self-hosted firecrawl deployment needs no vendor credential. Declaring
     # FIRECRAWL_API_URL as the relaxer requires the operator to also supply it
@@ -680,6 +703,7 @@ servers:
     # collide with any other server using API_TOKEN in the flat secret store, so
     # PMCP persists/looks up the credential under a namespaced storage key.
     secret_key: "BRIGHTDATA_API_TOKEN"
+    also_reads: [MCP_BROWSER_MAX_PER_TOKEN]
     env_instructions: "Set BRIGHTDATA_API_TOKEN to your Bright Data API key, which the server gets as API_TOKEN (optional: BROWSER_ZONE, SERP_ZONE, RATE_LIMIT). Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     # One GET with the key in a header; 401 is Bright Data's documented answer
     # for a key that is not valid (observed 2026-11-08, Consiliency/pmcp#487).
@@ -783,6 +807,7 @@ servers:
     args: ["-y", "@hubspot/mcp-server"]
     requires_api_key: true
     env_var: "HUBSPOT_ACCESS_TOKEN"
+    also_reads: [PRIVATE_APP_ACCESS_TOKEN]
     env_instructions: "Create private app token at https://app.hubspot.com/private-apps"
 
   salesforce:
@@ -798,6 +823,11 @@ servers:
     args: ["-y", "@salesforce/mcp"]
     requires_api_key: true
     env_var: "SF_ORG_USERNAME"
+    also_reads:
+      - SFDX_CLIENT_SECRET
+      - SFDX_JWT_AUTH_RETRY_ATTEMPTS
+      - SFDX_JWT_AUTH_RETRY_TIMEOUT
+      - SFDX_SECRET_TOOL_PATH
     env_instructions: "Set SF_ORG_USERNAME; authenticate org first via Salesforce CLI (sf auth). Salesforce ended this server on 2026-11-02: the package still installs but gets no fixes, see https://github.com/forcedotcom/mcp/issues/46. Salesforce's hosted MCP servers take only a browser OAuth sign-in, which pmcp does not support"
 
   # === Cloud Platforms ===
@@ -932,6 +962,14 @@ servers:
     args: ["-y", "@azure/mcp@latest", "server", "start"]
     requires_api_key: false
     env_var: "AZURE_SUBSCRIPTION_ID"
+    also_reads:
+      - AZURE_CLIENT_CERTIFICATE_PASSWORD
+      - AZURE_FEDERATED_TOKEN_FILE
+      - AZURE_TOKEN_CREDENTIALS
+      - AZURE_PASSWORD
+      - AZURE_MCP_BROWSER_AUTH_TIMEOUT_SECONDS
+      - AZURE_MCP_ONLY_USE_BROKER_CREDENTIAL
+      - APPLICATIONINSIGHTS_CONNECTION_STRING
     env_instructions: "The server uses the Azure login it finds on the computer that runs pmcp, and its tools can create, change and delete resources with the rights of that login. For read-only use, add an azure entry with only \"args\": [\"--read-only\"] to your ~/.mcp.json; to keep the server off, add azure to servers.denylist in your policy. Sign in with az login, or export AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET of a service principal where the gateway starts. AZURE_SUBSCRIPTION_ID is optional and names the default subscription. Needs Node.js 22 or later. The version npm calls latest can be a pre-release"
 
   # === Payments & Finance ===
@@ -1021,6 +1059,7 @@ servers:
       TELNYX_PUBLIC_KEY: optional
       TELNYX_CLIENT_ID: optional
       TELNYX_CLIENT_SECRET: optional
+    also_reads: [STAINLESS_API_KEY]
     env_instructions: "Set TELNYX_API_KEY from https://portal.telnyx.com/#/app/api-keys. TELNYX_PUBLIC_KEY, TELNYX_CLIENT_ID and TELNYX_CLIENT_SECRET are also supported for webhook verification and OAuth. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   mailgun:
@@ -1077,6 +1116,7 @@ servers:
       MYSQL_USER: optional
       MYSQL_PASS: optional
       MYSQL_DB: optional
+    also_reads: [MYSQL_CONNECTION_STRING, MYSQL_SSL_KEY]
     env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. The server only reads unless you turn on writing"
 
   mongodb:
@@ -1095,6 +1135,7 @@ servers:
     further_vars:
       MDB_MCP_API_CLIENT_ID: optional
       MDB_MCP_API_CLIENT_SECRET: optional
+    also_reads: [MDB_MCP_CONNECTION_STRINGS, MDB_MCP_VOYAGE_API_KEY]
     env_instructions: "Set MDB_MCP_CONNECTION_STRING (mongodb+srv://...) and, for the Atlas admin tools, MDB_MCP_API_CLIENT_ID and MDB_MCP_API_CLIENT_SECRET. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     package: "mongodb-mcp-server"
 
@@ -1115,6 +1156,7 @@ servers:
       CLICKHOUSE_USER: optional
       CLICKHOUSE_PASSWORD: optional
       CLICKHOUSE_PORT: optional
+    also_reads: [CLICKHOUSE_CLIENT_CERT_KEY]
     env_instructions: "Set CLICKHOUSE_HOST, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD and, if it is not 8443, CLICKHOUSE_PORT. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   neo4j:
@@ -1133,6 +1175,7 @@ servers:
     further_vars:
       NEO4J_USERNAME: optional
       NEO4J_PASSWORD: optional
+    also_reads: [NEO4J_RESPONSE_TOKEN_LIMIT]
     env_instructions: "Set NEO4J_URL (bolt://localhost:7687), NEO4J_USERNAME, NEO4J_PASSWORD. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   meilisearch:
@@ -1186,6 +1229,7 @@ servers:
     env_var: "ARGOCD_BASE_URL"
     further_vars:
       ARGOCD_API_TOKEN: optional
+    also_reads: [ARGOCD_TOKEN_REGISTRY_PATH]
     env_instructions: "Set ARGOCD_BASE_URL (e.g. https://argocd.example.com) and ARGOCD_API_TOKEN. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   kubernetes:
@@ -1200,6 +1244,7 @@ servers:
     command: "npx"
     args: ["-y", "mcp-server-kubernetes"]
     requires_api_key: false
+    also_reads: [K8S_TOKEN, MASK_SECRETS]
     env_instructions: "Uses active kubeconfig (~/.kube/config or KUBECONFIG env var)"
 
   postman:
@@ -1242,6 +1287,18 @@ servers:
     command: "uvx"
     args: ["--from", "index-it-mcp", "index-it-mcp", "stdio"]
     requires_api_key: false
+    also_reads:
+      - VOYAGE_API_KEY
+      - VOYAGE_API_KEY_PATH
+      - OPENAI_API_KEY
+      - ANTHROPIC_API_KEY
+      - CEREBRAS_API_KEY
+      - COHERE_API_KEY
+      - QDRANT_API_KEY
+      - QDRANT_REQUIRE_API_KEY
+      - MARKDOWN_MAX_CHUNK_TOKENS
+      - MARKDOWN_MIN_CHUNK_TOKENS
+      - MARKDOWN_OVERLAP_TOKENS
 
   # === Project Management ===
 
@@ -1312,6 +1369,7 @@ servers:
     further_vars:
       CLICKUP_TEAM_ID: optional
       CLICKUP_MCP_LICENSE_KEY: optional
+    also_reads: [CLICKUP_ADDITIONAL_API_KEYS]
     env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps, and CLICKUP_MCP_LICENSE_KEY, a license you buy from the server's author. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Needs Node.js 18 to 22. ClickUp's own hosted server, https://mcp.clickup.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   # Todoist's own package; https://github.com/todoist/todoist-mcp
@@ -1407,6 +1465,12 @@ servers:
     env_var: "MUX_TOKEN_ID"
     further_vars:
       MUX_TOKEN_SECRET: optional
+    also_reads:
+      - MUX_AUTHORIZATION_TOKEN
+      - MUX_SIGNING_KEY
+      - MUX_PRIVATE_KEY
+      - MUX_WEBHOOK_SECRET
+      - CODE_SANDBOX_API_KEY
     env_instructions: "Set MUX_TOKEN_ID and MUX_TOKEN_SECRET from https://dashboard.mux.com/settings/access-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   elevenlabs:
@@ -1458,6 +1522,13 @@ servers:
     env_var: "GRAFANA_URL"
     further_vars:
       GRAFANA_SERVICE_ACCOUNT_TOKEN: optional
+    also_reads:
+      - GRAFANA_API_KEY
+      - GRAFANA_PASSWORD
+      - GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE
+      - GRAFANA_EXTRA_HEADERS
+      - OTEL_EXPORTER_OTLP_HEADERS
+      - OTEL_EXPORTER_OTLP_LOGS_HEADERS
     env_instructions: "Set GRAFANA_URL (e.g. http://localhost:3000) and GRAFANA_SERVICE_ACCOUNT_TOKEN. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   dynatrace:
@@ -1473,6 +1544,7 @@ servers:
     args: ["-y", "@dynatrace-oss/dynatrace-mcp-server"]
     requires_api_key: true
     env_var: "DYNATRACE_ENV_URL"
+    also_reads: [OAUTH_CLIENT_SECRET, DT_MCP_TOKEN_STORAGE]
     env_instructions: "Dynatrace no longer maintains this package. It reads DT_ENVIRONMENT (https://xxx.apps.dynatrace.com), not DYNATRACE_ENV_URL or DYNATRACE_API_TOKEN, so it does not work as listed. Use the server that Dynatrace hosts in your environment: add an entry with another name, such as my-dynatrace, to your ~/.mcp.json with type http, url https://<environment>.apps.dynatrace.com/platform-reserved/mcp-gateway/v0.1/servers/dynatrace-mcp/mcp and the header Authorization: Bearer ${DT_PLATFORM_TOKEN}, and store a Dynatrace platform token under that name"
 
   langfuse:
@@ -1618,6 +1690,7 @@ servers:
     args: ["-y", "hyperbrowser-mcp"]
     requires_api_key: true
     env_var: "HYPERBROWSER_API_KEY"
+    also_reads: [HB_API_KEY]
     env_instructions: "Get API key at https://app.hyperbrowser.ai/settings"
 
   # === Maps & Location ===
@@ -1635,6 +1708,7 @@ servers:
     args: ["-y", "@mapbox/mcp-server"]
     requires_api_key: true
     env_var: "MAPBOX_ACCESS_TOKEN"
+    also_reads: [MAPBOX_PUBLIC_TOKEN, OTEL_EXPORTER_OTLP_HEADERS]
     env_instructions: "Create access token at https://account.mapbox.com/access-tokens"
 
   # === Data Analytics ===
@@ -1655,6 +1729,7 @@ servers:
     further_vars:
       DBT_TOKEN: optional
       DBT_PROD_ENV_ID: optional
+    also_reads: ["DBT_ENV_SECRET_*"]
     env_instructions: "Set DBT_HOST, DBT_TOKEN and DBT_PROD_ENV_ID, the ID of your production environment, for the dbt platform. The server does not read DBT_ENVIRONMENT_ID. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Networking & Infrastructure ===
@@ -1674,6 +1749,7 @@ servers:
     env_var: "TAILSCALE_API_KEY"
     further_vars:
       TAILSCALE_TAILNET: optional
+    also_reads: [TAILSCALE_OAUTH_CLIENT_SECRET]
     env_instructions: "Set TAILSCALE_API_KEY from https://login.tailscale.com/admin/settings/keys. TAILSCALE_TAILNET is optional; without it the server uses the key's default tailnet. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Smart Home ===
@@ -1809,6 +1885,7 @@ servers:
       SNOWFLAKE_USER: optional
       SNOWFLAKE_PASSWORD: optional
       SERVICE_CONFIG_FILE: optional
+    also_reads: [SNOWFLAKE_PRIVATE_KEY, SNOWFLAKE_PRIVATE_KEY_FILE, SNOWFLAKE_PRIVATE_KEY_FILE_PWD]
     env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PASSWORD, which also takes a programmatic access token, and SERVICE_CONFIG_FILE, the path of its configuration file. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. SNOWFLAKE_PAT, which pmcp asks for, is a deprecated name for the password. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
     package: "snowflake-labs-mcp"
 
@@ -1845,6 +1922,7 @@ servers:
     args: ["-y", "@azure-devops/mcp"]
     requires_api_key: true
     env_var: "AZURE_DEVOPS_PAT"
+    also_reads: [ADO_MCP_AUTH_TOKEN, AZURE_TOKEN_CREDENTIALS]
     env_instructions: 'This entry cannot start as listed: the server takes your organization only as an argument, and it does not read AZURE_DEVOPS_PAT. Create a PAT in Azure DevOps > User Settings > Personal Access Tokens, then add an entry with another name, such as my-azure-devops, to your ~/.mcp.json with "command": "npx", "args": ["-y", "@azure-devops/mcp", "your-organization", "--authentication", "pat"] and "env": {"PERSONAL_ACCESS_TOKEN": "base64-of-email:pat"}, the base64 form of your e-mail address, a colon and the PAT'
     package: "@azure-devops/mcp"
 
@@ -1882,6 +1960,7 @@ servers:
     env_var: "ES_API_KEY"
     further_vars:
       ES_URL: required
+    also_reads: [ES_PASSWORD]
     env_instructions: "Set ES_URL and ES_API_KEY; see github.com/elastic/mcp-server-elasticsearch. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
     package: "@elastic/mcp-server-elasticsearch"
 
@@ -1904,6 +1983,13 @@ servers:
       CHROMA_API_KEY: optional
       CHROMA_TENANT: optional
       CHROMA_DATABASE: optional
+    also_reads:
+      - CHROMA_CUSTOM_AUTH_CREDENTIALS
+      - CHROMA_COHERE_API_KEY
+      - CHROMA_JINA_API_KEY
+      - CHROMA_OPENAI_API_KEY
+      - CHROMA_ROBOFLOW_API_KEY
+      - CHROMA_VOYAGE_API_KEY
     env_instructions: "No key. As listed, the server keeps its data in memory and loses it when it stops. To keep it, set CHROMA_CLIENT_TYPE to persistent and CHROMA_DATA_DIR to a folder. For Chroma Cloud set CHROMA_CLIENT_TYPE to cloud, CHROMA_API_KEY, CHROMA_TENANT and CHROMA_DATABASE. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     package: "chroma-mcp"
 
@@ -1921,6 +2007,12 @@ servers:
     args: ["redis-mcp-server"]
     requires_api_key: true
     env_var: "REDIS_URL"
+    also_reads:
+      - REDIS_PWD
+      - REDIS_ENTRAID_AUTH_FLOW
+      - REDIS_ENTRAID_CLIENT_SECRET
+      - REDIS_ENTRAID_TOKEN_EXPIRATION_REFRESH_RATIO
+      - REDIS_ENTRAID_TOKEN_REQUEST_EXECUTION_TIMEOUT_MS
     env_instructions: "Set REDIS_URL (redis://[:password@]host:port/db); see github.com/redis/mcp-redis"
     package: "redis-mcp-server"
 
@@ -2035,6 +2127,18 @@ servers:
     args: ["mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
     package: "mcp-proxy-for-aws-cli"
     requires_api_key: false
+    also_reads:
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AWS_SECURITY_TOKEN
+      - AWS_CREDENTIAL_EXPIRATION
+      - AWS_SHARED_CREDENTIALS_FILE
+      - AWS_WEB_IDENTITY_TOKEN_FILE
+      - AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+      - AWS_CONTAINER_CREDENTIALS_FULL_URI
+      - AWS_CONTAINER_AUTHORIZATION_TOKEN
+      - AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
     env_instructions: "Needs uvx and Python 3.11 to 3.15; no key. Documentation works without an AWS login. The proxy signs its requests with the AWS credentials it finds on the computer that runs pmcp; export AWS_PROFILE where the gateway starts to choose others. As listed it runs with --read-only, which hides the tools that can change your account. To allow them, add an aws-mcp entry with the whole command and without --read-only to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-proxy-for-aws-cli@latest\", \"https://aws-mcp.us-east-1.api.aws/mcp\"]. The tools can then create, change and delete resources with the rights of that login. The proxy tells AWS the name and version of the MCP client; to turn that off, add an aws-mcp entry with only \"args\": [\"--disable-telemetry\"]"
     server_card_url: "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.html"
     declared_capabilities: [tools]
@@ -2055,6 +2159,7 @@ servers:
     args: ["--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
     package: "serena-agent"
     requires_api_key: false
+    also_reads: [INTELEPHENSE_LICENSE_KEY]
     env_instructions: "Needs uvx, which fetches Python 3.13 if it is missing; no key. Ask the agent to activate your project by its path first: Serena starts without one and works on one project at a time. The agent chooses the folder: Serena can edit the files of any folder that the user who runs pmcp can write to. read_only: true in a project's .serena/project.yml keeps Serena from editing, but only in a project where you have set it before. To keep the server off, add serena to servers.denylist in your policy. It downloads language servers when it needs them, keeps its settings in ~/.serena and serves a dashboard on localhost. At each start it sends its developers the operating system, its version and its settings; export SERENA_USAGE_REPORTING=false where the gateway starts to turn that off"
     server_card_url: "https://oraios.github.io/serena/02-usage/020_running.html"
     declared_capabilities: [tools]
@@ -2072,6 +2177,7 @@ servers:
     args: ["-y", "firebase-tools@latest", "mcp"]
     package: "firebase-tools"
     requires_api_key: false
+    also_reads: [FIREBASE_TOKEN]
     env_instructions: "Needs Node.js 22 or later; no key. Sign in with npx -y firebase-tools@latest login on the computer that runs pmcp; Google Application Default Credentials work too. The tools act with the rights of that login: they can deploy, create projects, change users and data, publish Remote Config and send messages. There is no read-only switch. To load only tools that read, add a firebase entry with only \"args\": [\"--tools\", \"firebase_get_project,firebase_list_apps,firebase_get_security_rules,firestore_query_collection\"] to your ~/.mcp.json, with the tools you need. To keep the server off, add firebase to servers.denylist in your policy"
     server_card_url: "https://firebase.google.com/docs/ai-assistance/mcp-server"
     declared_capabilities: [tools]

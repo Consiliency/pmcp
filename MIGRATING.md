@@ -182,6 +182,44 @@ before again:
   `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`.
 
 
+# Upgrading from 8.1 to 8.2
+
+**You are affected only if** you export a variable whose name ends in `_HEADERS`, `_PW` or `_CREDS`,
+and a server that needs it is limited already: pmcp takes the server's address from a project's `.env`
+or `.env.pmcp`, or an agent registered the server. Everyone else can upgrade without any step.
+
+## More exported variables count as a key
+
+**Am I affected?** You are if one of these servers reads such a variable, and you export it where
+pmcp starts:
+
+- a local server whose address is in a project's `.env` or `.env.pmcp`, such as `grafana` with
+  `GRAFANA_URL` there and `GRAFANA_EXTRA_HEADERS` exported, or
+- a server that an agent registered.
+
+Examples for any server are `OTEL_EXPORTER_OTLP_HEADERS`, `ANTHROPIC_CUSTOM_HEADERS` and `DB_PW`. To
+list the names that you export, without their values:
+
+```bash
+env | cut -d= -f1 | grep -iE '_(HEADERS|PW|CREDS)$'
+```
+
+**What changed.** These names count as those of a key, as `..._TOKEN` and `..._KEY` do. The two kinds
+of servers above start without them. For every other server nothing changes: it still inherits what
+you export.
+
+**What to do.**
+
+- For an address in a project's files, and only if you trust it: put the address in another place, as
+  [the guide for 8.1](#exported-keys-beside-an-address-from-a-projects-env-files) says.
+- For a server that an agent registered: add it to your own `~/.mcp.json`. Your own entry inherits
+  what you export.
+
+**How to verify.** In the project's directory, `pmcp doctor` has no line with
+`from the environment, because a project's .env files set` for the server. Nothing lists the variables
+for a server that an agent registered: check that it does its work.
+
+
 # Upgrading from 7.x to 8.0
 
 pmcp 8.0.0 is a major release because it needs Python 3.12 or newer. It also changes what a

@@ -1929,7 +1929,10 @@ These examples illustrate the servers available through the manifest.
 
 `.env.example` shows common keys; each server's own variable is its `env_var` in
 `src/pmcp/manifest/manifest.yaml`. Some servers read more variables, which the entry
-lists under `further_vars`: see [below](#servers-that-need-more-than-one-variable). The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
+lists under `further_vars`: see [below](#servers-that-need-more-than-one-variable). `also_reads`
+names further keys that a server reads if you export them; that list changes nothing yet.
+
+The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
 `linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
 vendors: pmcp runs no package for them and sends the key to the vendor. A key in
@@ -2821,11 +2824,12 @@ every other server nothing changes.
 - A value counts if its name is not that of a key, such as `POSTGRES_URL`, `SENTRY_HOST` or a name
   from a manifest overlay. IDs and limits that the catalog knows, such as `AZURE_SUBSCRIPTION_ID` or
   `BIGQUERY_PROJECT`, do not count. Nor does anything if the project is your home directory.
-- Left out is what looks like a key by its name, such as `PGPASSWORD`, `MYSQL_PWD` or `GITHUB_TOKEN`,
-  and a URL with a login in it. The server still gets the variables that its catalog entry names, in
-  its list or its instructions, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings,
-  those of the package managers, such as `NPM_TOKEN`, and what the `env` of its entry sets. If your
-  `~/.npmrc` names another exported variable, such as `${GITHUB_TOKEN}`, `npx` does not see it either.
+- Left out is what looks like a key by its name, such as `PGPASSWORD`, `MYSQL_PWD`, `GITHUB_TOKEN`
+  or `GRAFANA_EXTRA_HEADERS`, and a URL with a login in it. The server still gets the variables that
+  its catalog entry names, in its `env_var`, its `further_vars` or its instructions,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings, those of the package managers,
+  such as `NPM_TOKEN`, and what the `env` of its entry sets. If your `~/.npmrc` names
+  another exported variable, such as `${GITHUB_TOKEN}`, `npx` does not see it either.
 - The server starts, and may then fail to sign in. The log names the variables once per server, and
   `pmcp doctor` does too. An agent reads in `gateway.connect_server`, `gateway.health` and
   `gateway.config_status` only that there are some.
@@ -3312,8 +3316,8 @@ lists the package and the name of each stored key, never its value. Such keys ar
 your user store only and cannot be `op://` references.
 
 Of the variables in pmcp's own environment, a discovered server does not get those that
-look like a key by their name (`..._TOKEN`, `..._KEY`, `SSH_AUTH_SOCK`), hold a URL with a
-login (proxy settings excepted), start with `PMCP_`, are the name of a catalog server's key,
+look like a key by their name (`..._TOKEN`, `..._KEY`, `..._HEADERS`, `SSH_AUTH_SOCK`), hold a
+URL with a login (proxy settings excepted), start with `PMCP_`, are the name of a catalog server's key,
 or have the same value in `~/.env` or a project's file. It gets the others, so a secret under
 an ordinary name can reach it. It also runs under your account and can read your files: this
 is not a sandbox.

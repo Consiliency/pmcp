@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Exported variables with names that end in `_HEADERS`, `_PW` or `_CREDS` count as keys.** You are affected if you export one, such as `GRAFANA_EXTRA_HEADERS`, `OTEL_EXPORTER_OTLP_HEADERS`, `ANTHROPIC_CUSTOM_HEADERS` or `DB_PW`, and the server that reads it gets its address from a project's `.env` or `.env.pmcp`, or an agent registered it. Such a server does not inherit keys that you export, and now starts without these variables too. If you trust the address, write it in the `env` of the server's entry in the project's `.mcp.json` and approve that file, or export it; add a server that an agent registered to your own `~/.mcp.json`. For every other server nothing changes. [README](README.md#exported-keys-beside-a-projects-address), [steps](MIGRATING.md#more-exported-variables-count-as-a-key)
+
+### Added
+
+- A catalog entry can list `also_reads`: further keys that its server reads if you export them, such as `PGPASSWORD` for `postgres`. 37 entries have such a list. It changes nothing yet: pmcp does not look these keys up, and a server inherits what it did before. Only pmcp's own catalog can have the list; in a manifest overlay it is ignored, and the log says so.
+
 ## [8.1.0] - 2027-01-01
 
 ### Upgrade notes

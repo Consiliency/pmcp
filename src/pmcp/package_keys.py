@@ -64,7 +64,9 @@ def store_key_command(package: str, variable: str) -> str:
 _KEY_LIKE = re.compile(
     r"TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|WEBHOOK|COOKIE|JWT|KEYS?\d*(?:_|$)"
     r"|(?:^|_)(?:PATS?|DSN|AUTH|AUTHORIZATION)(?:_|$)|\w_PWD$"
-    r"|(?<!ASK)PASS(?:_|$)|CONNECTION_STRING|BW_SESSION",
+    r"|(?<!ASK)PASS(?:_|$)|CONNECTION_STRING|BW_SESSION"
+    # Headers for a request often have a login in them.
+    r"|_(?:HEADERS|PW|CREDS)$",
     re.IGNORECASE,
 )
 _PROXY = re.compile(r"\w*_PROXY", re.IGNORECASE)

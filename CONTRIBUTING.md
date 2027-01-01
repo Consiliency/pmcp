@@ -121,6 +121,14 @@ my-server:
   # user's store and passes them to this server only. "required" only if the
   # server cannot work without it and has no other way to get it:
   # further_vars: {MY_SERVER_URL: required, MY_SERVER_REGION: optional}
+  # Optional: other variables that the package itself reads and whose name looks
+  # like a key's (pmcp.package_keys.looks_like_a_key), also settings such as
+  # MAX_TOKENS. pmcp does not look them up, store or ask for them. The list
+  # changes nothing yet: pmcp will use it when it limits which exported keys a
+  # server of the catalog inherits. Look them up in the published source, and
+  # leave out what only HTTP mode or another program reads. A name may end in
+  # "_*" after the service's own prefix, for example MY_SERVER_SECRET_*:
+  # also_reads: [MY_SERVER_PASSWORD]
   env_instructions: "Get your API key from https://..."
   # Optional: names of extra_env variables whose presence (e.g. a self-hosted
   # base URL) makes the credential above unnecessary. Both parties must act —
