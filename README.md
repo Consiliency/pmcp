@@ -2831,8 +2831,16 @@ every other server nothing changes.
   and a URL with a login in it. The server still gets the variables that its catalog entry names, in
   its list or its instructions, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings,
   those of the package managers, such as `NPM_TOKEN`, and what the `env` of its entry sets, but not
-  a key that it only [passes on](#passing-on-an-exported-variable). If your
-  `~/.npmrc` names another exported variable, such as `${GITHUB_TOKEN}`, `npx` does not see it either.
+  a key that it only [passes on](#passing-on-an-exported-variable).
+- If your `~/.npmrc` takes a login from another exported variable, such as
+  `_authToken=${GITHUB_TOKEN}`, `npx` gets it and signs in. The server does not get it, nor does an
+  install script of its package. This needs npm's own `npx`, run by Node, and a server that `npx`
+  fetches: `-y` or a version in its `args`, and no `cwd`, `--prefix`, `--userconfig` or
+  `--globalconfig`. It is not so on Windows, for the `npx` of a version manager that starts another
+  one (asdf, volta, the shims of mise), for an entry in a project's `.mcp.json`, or if a project's
+  `.pmcp/manifest.yaml` configures the server. There, write the token itself into `~/.npmrc`, or
+  export it as `NPM_TOKEN` and name that one. If you export `npm_config_userconfig` with a full path,
+  that file counts instead of `~/.npmrc`. npm's global file does not.
 - The server starts, and may then fail to sign in. The log names the variables once per server, and
   `pmcp doctor` does too. An agent reads in `gateway.connect_server`, `gateway.health` and
   `gateway.config_status` only that there are some.

@@ -25,6 +25,24 @@ The [README](README.md#passing-on-an-exported-variable) has the exact rules.
 **If you go back to 8.1,** the server gets the text again. Write the value in its place, or take out
 the line.
 
+## `npx` gets the login that your `.npmrc` names
+
+**Am I affected?** You are if your `~/.npmrc` takes the login for a registry from an exported variable
+other than `NPM_TOKEN` or `NODE_AUTH_TOKEN`, such as `_authToken=${CI_JOB_TOKEN}`, and a server that
+`npx` starts has its address from a project's `.env` or `.env.pmcp`. In 8.1, `npx` did not see that
+variable, and could not get a package that needs the login. Now `npx` gets it. The server does not,
+nor does an install script of its package.
+
+**What to do.** Nothing. If you exported the token as `NPM_TOKEN` for 8.1, or wrote it into `~/.npmrc`,
+that still works. Keep it so if you use Windows or an `npx` of a version manager that starts another
+one, such as that of asdf or volta, or if a project's `.mcp.json` or `.pmcp/manifest.yaml` configures
+the server: `npx` does not get the variable there.
+
+**How to verify.** In the project's directory, the line of `pmcp doctor` for the server ends with
+`npx itself gets CI_JOB_TOKEN`. pmcp's log has the same line.
+
+**If you go back to 8.1,** use one of these two ways again.
+
 # Upgrading from 8.0 to 8.1
 
 pmcp 8.1.0 limits what a local server takes from the directory in which pmcp runs, and which of your

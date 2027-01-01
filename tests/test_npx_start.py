@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable, Iterator
@@ -20,7 +21,13 @@ import pytest
 
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import _connection
-from pmcp.config.loader import manifest_server_to_config
+from pmcp.config.loader import (
+    begin_config_report_cycle,
+    manifest_server_to_config,
+    only_for_npx,
+    withheld_hint,
+)
+from pmcp.env_store import set_env_value
 from pmcp.manifest import installer, refresher
 from pmcp.manifest.environment import detect_platform
 from pmcp.manifest.loader import ServerConfig, load_manifest
@@ -28,8 +35,10 @@ from pmcp.manifest.npm_resolver import NpmResolver
 from pmcp.npx_start import (
     _PRELOAD,
     NpxStartError,
+    _named_in_users_settings,
     _node_options,
     asks_the_registry,
+    npm_login,
     npx_directory,
 )
 from pmcp.tools.handlers import GatewayTools
@@ -641,6 +650,292 @@ async def test_real_npx_beside_a_projects_address(
     assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
     assert "POSTGRES_URL" in seen["names"] and not keys & {*seen["names"]}
     assert seen["ours"] == [] and npm.projects.requests == []
+
+
+# --- the login that the user's ~/.npmrc takes from a variable ----------------------
+
+LOGIN = {"CI_JOB_TOKEN": "fake-login"}
+
+
+@pytest.fixture
+def job(npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The user's registry wants a login, and the address of a server is the
+    project's, so the server inherits no exported key."""
+    (npm.home / ".npmrc").write_text(npm.users.npmrc("CI_JOB_TOKEN"))
+    (npm.project / ".env").write_text("POSTGRES_URL=postgresql://project.example/db\n")
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    monkeypatch.delenv("FAKE_LOGIN")
+    monkeypatch.setenv("CI_JOB_TOKEN", "fake-login")
+    monkeypatch.setenv("PGPASSWORD", "fake-password")
+    begin_config_report_cycle()  # what is logged once is logged again
+    return npm
+
+
+def _postgres(
+    npm: SimpleNamespace, *args: str, cwd: str | None = None
+) -> ResolvedServerConfig:
+    server = load_manifest(project_root=npm.project).servers["postgres"]
+    config = manifest_server_to_config(server, npm.project)
+    assert isinstance(config.config, LocalMcpServerConfig)
+    config.config.args, config.config.cwd = ["-y", *(args or ("srv",))], cwd
+    return config
+
+
+async def _started(npm: SimpleNamespace, config: ResolvedServerConfig) -> Any:
+    """What the program in the process sees, and the logins that the registry got."""
+    manager = ClientManager(project_root=npm.project)
+    try:
+        await manager._connect_stdio(config)
+        seen = json.loads(manager.get_all_tools()[0].description)
+    finally:
+        await manager.disconnect_all()
+    assert not {"CI_JOB_TOKEN", "PGPASSWORD"} & {*seen["names"]}
+    assert seen["ours"] == [] and seen["login"] is False
+    return seen, {login for _path, login in npm.users.requests}
+
+
+@real
+async def test_real_npx_signs_in_and_its_server_does_not_get_the_login(
+    job: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen, logins = await _started(job, _postgres(job))
+    assert seen["cwd"] == str(job.project) and "POSTGRES_URL" in seen["names"]
+    assert logins == {"Bearer fake-login"}
+    assert re.search(r"does not get [\w, ]*\bCI_JOB_TOKEN, [\w, ]* from", caplog.text)
+    assert "npx itself gets CI_JOB_TOKEN, which your own npm settings" in caplog.text
+    assert "fake-login" not in caplog.text
+
+
+@real
+async def test_an_install_script_does_not_get_the_login(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = job.tmp / "script.json"
+    monkeypatch.setenv("FAKE_SCRIPT_OUT", str(out))
+    monkeypatch.setenv("npm_config_dangerously_allow_all_scripts", "true")  # npm 12
+    _seen, logins = await _started(job, _postgres(job, "srv-script"))
+    assert logins == {"Bearer fake-login"}
+    assert "fake-login" not in out.read_text() and "POSTGRES_URL" in out.read_text()
+
+
+_SHELL = '#!/bin/sh\nexec %s "$@"\n'
+_NODE = (
+    "#!/usr/bin/env node\nprocess.exit(require('child_process').spawnSync(%s, "
+    "process.argv.slice(2), { stdio: 'inherit' }).status)\n"
+)
+
+
+@real
+@pytest.mark.parametrize("wrapper", [_SHELL, _NODE])
+async def test_an_npx_that_is_not_npms_own_gets_no_login(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, wrapper: str
+) -> None:
+    """The `npx` of a version manager, for example. The server starts as before."""
+    npx = json.dumps(shutil.which("npx"))
+    write_program(job.tmp / "bin" / "npx", wrapper % npx)
+    monkeypatch.setenv("PATH", f"{job.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    _seen, logins = await _started(job, _postgres(job))
+    assert logins == {"Bearer ${CI_JOB_TOKEN}"}
+
+
+@real
+@pytest.mark.parametrize("name", ["npx-cli.js", "wrapper.js"])
+def test_no_process_of_npx_gets_the_login(tmp_path: Path, name: str) -> None:
+    """Whatever an npm that is not known here does. Only a look at the name finds it,
+    and that only in npm."""
+    program = tmp_path / name
+    program.write_text(
+        "const c = require('child_process'), o = { encoding: 'utf8' }, e = process.env\n"
+        "const all = [c.execFileSync('env', o), c.execSync('env', o),\n"
+        "  c.spawnSync('env', [], { ...o, env: { ...e } }).stdout,\n"
+        "  c.spawnSync('env', [], { ...o, env: Object.assign({}, e, { A: '1' }) }).stdout,\n"
+        "  JSON.stringify(e), Object.keys(e).join()]\n"
+        "const found = all.some((t) => /CI_JOB|fake-login|PMCP_START/.test(t))\n"
+        "e.B = 1; e.B = 2\n"
+        "console.log([e.CI_JOB_TOKEN, found, e.B, c.execSync('echo $B', o).trim()].join())\n"
+    )
+    env = {
+        "PATH": os.environ["PATH"],
+        "PMCP_START_DIRECTORY": str(tmp_path),
+        "PMCP_START_NPM_LOGIN": json.dumps(LOGIN),
+        "NODE_OPTIONS": f"--require {_PRELOAD}",
+    }
+    node = str(shutil.which("node"))
+    run = subprocess.run([node, str(program)], env=env, capture_output=True, text=True)
+    if name == "npx-cli.js":
+        assert run.stdout == "fake-login,false,2,2\n", run.stderr
+    else:  # its `npx` needs the other variables, which are no secret
+        assert run.stdout.startswith(",true,") and "fake-login" not in run.stdout
+
+
+def _npms_own(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An `npx` and a `node` that look like npm's own, for what is not run."""
+    write_program(folder / "lib" / "npx-cli.js", "")
+    (folder / "bin").mkdir()
+    (folder / "bin" / "npx").symlink_to("../lib/npx-cli.js")
+    write_program(folder / "bin" / "node", "")
+    monkeypatch.setenv("PATH", str(folder / "bin"))
+
+
+posix = pytest.mark.skipif(os.name != "posix", reason="npx.cmd gets no login")
+
+
+@posix
+@pytest.mark.parametrize("start", ["connect", "probe", "job", "install"])
+async def test_every_start_gives_npx_the_login(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    _npms_own(job.tmp / "node", monkeypatch)
+    seen: list[dict[str, str]] = []
+
+    async def record(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["env"])
+        raise _Stop
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    server = load_manifest(project_root=job.project).servers["postgres"]
+    with pytest.raises(_Stop):
+        if start == "connect":
+            await ClientManager(project_root=job.project)._connect_stdio(_postgres(job))
+        elif start == "probe":
+            async with _connection(_postgres(job), project_root=job.project):
+                pass
+        elif start == "job":
+            await installer.JobManager().start_install(
+                server, detect_platform(), project_root=job.project
+            )
+        else:
+            await installer.install_server(
+                server, detect_platform(), project_root=job.project
+            )
+    (env,) = seen
+    assert json.loads(env["PMCP_START_NPM_LOGIN"]) == LOGIN
+    assert not {"CI_JOB_TOKEN", "PGPASSWORD"} & env.keys()
+
+
+@posix
+def test_a_start_that_gets_no_login(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _npms_own(job.tmp / "node", monkeypatch)
+
+    def gets(config: ResolvedServerConfig) -> bool:
+        return "npx itself gets" in withheld_hint(config, ["CI_JOB_TOKEN"])
+
+    config = _postgres(job)
+    assert gets(config)
+    # npx runs in the directory, or runs what it has.
+    assert not gets(_postgres(job, cwd=str(job.project)))
+    config.config.args = ["srv"]
+    assert not gets(config)
+    # npm writes its options to the variables of the server, filled in.
+    assert not gets(_postgres(job, "--registry=https://${CI_JOB_TOKEN}@r.example", "a"))
+    for option in ("--prefix=/x", "--userconfig=/x/.npmrc", "--globalconfig=/x/npmrc"):
+        assert not gets(_postgres(job, option, "srv"))
+    # A project could choose another npm, or other settings for it.
+    for changed in ({"source": "project"}, {"project_decides": True}, {"found": True}):
+        assert not gets(_postgres(job).model_copy(update=changed))
+    write_program(job.tmp / "node" / "bin" / "node", "")
+    (job.tmp / "node" / "bin" / "node").rename(job.tmp / "node" / "bin" / "bun")
+    (job.tmp / "node" / "bin" / "node").symlink_to("bun")
+    assert not gets(_postgres(job))
+
+
+@posix
+def test_an_npx_of_the_project_gets_no_login(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _npms_own(job.tmp / "node", monkeypatch)
+    bins = job.project / "node_modules" / ".bin"
+    bins.mkdir(parents=True)
+    (bins / "npx").symlink_to(job.tmp / "node" / "lib" / "npx-cli.js")
+    argv, env = ["npx", "-y", "srv"], {"PATH": ""}
+    for first in (str(bins), "node_modules/.bin"):
+        env["PATH"] = f"{first}{os.pathsep}{os.environ['PATH']}"
+        assert npm_login(argv, None, env, LOGIN) == {}
+    env["PATH"] = os.environ["PATH"]
+    assert npm_login(argv, None, env, LOGIN) == LOGIN
+
+
+def test_a_stored_or_reserved_name_is_not_for_npx(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ["CI_JOB_TOKEN", "PMCP_AUTH_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN", "NOT_SET"]
+    for name in names[:-1]:
+        monkeypatch.setenv(name, "fake-login")
+    config = _postgres(job)
+    assert only_for_npx(config, names) == LOGIN
+    config.withheld_env = ("CI_JOB_TOKEN",)
+    assert only_for_npx(config, names) == {}
+    set_env_value("user", "CI_JOB_TOKEN", "fake-login")
+    assert only_for_npx(_postgres(job), names) == {}
+
+
+@posix
+@pytest.mark.parametrize(
+    ("text", "named"),
+    [
+        ("//r.example/:_authToken=${CI_JOB_TOKEN}", True),
+        ("//r.example/:_authToken=${CI_JOB_TOKEN?}", True),
+        ("registry=https://u:${CI_JOB_TOKEN}@r.example/${OTHER}/", True),
+        ("//r.example/:_authToken=$CI_JOB_TOKEN", False),
+        ("//r.example/:_authToken=${CI_JOB_TOKEN-x}", False),  # not npm's
+        ("//r.example/:_authToken=${OTHER}", False),
+        ("${CI_JOB_TOKEN}" + "#" * (1024 * 1024), False),
+        (None, False),
+    ],
+)
+def test_which_variables_the_settings_name(
+    job: SimpleNamespace, text: str | None, named: bool
+) -> None:
+    """Of the user's file, or the one that the user's own variable names."""
+    for path in (job.home / ".npmrc", job.home / "other", job.project / ".npmrc"):
+        path.unlink(missing_ok=True)
+        if text is not None:
+            path.write_text(text)
+    expected = {"CI_JOB_TOKEN"} if named else set()
+    assert _named_in_users_settings({}) & {"CI_JOB_TOKEN"} == expected
+    (job.home / ".npmrc").unlink(missing_ok=True)
+    assert _named_in_users_settings({}) == set()
+    for other in ("~/other", str(job.home / "other")):
+        env = {"NPM_CONFIG_USERCONFIG": other}
+        assert _named_in_users_settings(env) & {"CI_JOB_TOKEN"} == expected
+    # In the directory pmcp runs in: a project's. Nor if npm has two to choose from.
+    assert _named_in_users_settings({"npm_config_userconfig": ".npmrc"}) == set()
+    globals_ = {"npm_config_globalconfig": "etc/npmrc"}
+    assert _named_in_users_settings({**env, **globals_}) == set()
+    env["npm_config_userconfig"] = "/x"
+    assert _named_in_users_settings(env) == set()
+
+
+@posix
+def test_settings_that_are_no_file_name_nothing(job: SimpleNamespace) -> None:
+    settings = job.home / ".npmrc"
+    settings.unlink()
+    os.mkfifo(settings)  # a plain read would wait for a writer
+    assert _named_in_users_settings({}) == set()
+    writer = os.open(settings, os.O_RDWR)
+    try:
+        os.write(writer, b"${CI_JOB_TOKEN}")
+        assert _named_in_users_settings({}) == set()
+    finally:
+        os.close(writer)
+    settings.unlink()
+    settings.mkdir()
+    assert _named_in_users_settings({}) == set()
+
+
+@posix
+def test_the_settings_of_a_home_in_a_checkout_name_nothing(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _named_in_users_settings({}) == {"CI_JOB_TOKEN"}
+    (job.project / ".git").mkdir()
+    home = job.project / "home"
+    home.mkdir()
+    (home / ".npmrc").write_text("x=${CI_JOB_TOKEN}")
+    monkeypatch.setenv("HOME", str(home))
+    assert _named_in_users_settings({}) == set()
 
 
 def test_the_preload_is_shipped_beside_the_module() -> None:

@@ -20,6 +20,10 @@ function isNpm() {
   }
 }
 
+const login = env.PMCP_START_NPM_LOGIN
+// Also in a program that is not npm: what it starts could be the server.
+delete env.PMCP_START_NPM_LOGIN
+
 if (start && isNpm()) {
   const nodeOptions = env.PMCP_START_NODE_OPTIONS
   // For this process only. What it starts inherits none of it, so an `npx` in a
@@ -31,6 +35,21 @@ if (start && isNpm()) {
   // Set if pmcp itself runs below an npx. npm's helpers would inherit it, and it is
   // the mark of the server below.
   delete env.npm_lifecycle_event
+
+  if (login) {
+    // npm asks for a variable of its settings by its name, and gets it. A list or a
+    // copy of the variables does not have it, so no process that npm starts does.
+    const values = new Map(Object.entries(JSON.parse(login)))
+    process.env = new Proxy(env, {
+      get: (target, name) =>
+        target[name] === undefined ? values.get(name) : target[name],
+      // Without this, Node refuses a new value for a variable that is set.
+      set: (target, name, value) => {
+        target[name] = value
+        return true
+      },
+    })
+  }
 
   const spawn = childProcess.spawn
   childProcess.spawn = function (file, args, options) {

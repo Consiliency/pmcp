@@ -2093,8 +2093,40 @@ def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
         f"{'these values' if several else 'this value'} and the server needs more: "
         f"for this project, write {names} in the env of the server's entry in the "
         "project's .mcp.json and approve that file, or put the password in the address, "
-        f"if it can hold one; for every project, {everywhere}"
+        f"if it can hold one; for every project, {everywhere}{_npx_hint(config, withheld)}"
     )
+
+
+def _npx_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
+    from pmcp.env_store import sanitized_subprocess_env
+    from pmcp.npx_start import npm_login
+
+    local = config.config
+    values = only_for_npx(config, withheld)
+    if not values or not isinstance(local, LocalMcpServerConfig):
+        return ""
+    env = sanitized_subprocess_env(local.env, None)  # the root counts only if found
+    login = npm_login([local.command, *local.args], local.cwd, env, values)
+    if not login:
+        return ""
+    names = ", ".join(map(display_safe, login))
+    return f". npx itself gets {names}, which your own npm settings name"
+
+
+def only_for_npx(
+    config: ResolvedServerConfig, withheld: Iterable[str]
+) -> dict[str, str]:
+    """The variables ``withheld`` from the process of ``config`` that its npx may have
+    for its login (``npx_start.npm_login``), with their values. None if an entry or an
+    overlay of a project configures the server: its command line and its variables say
+    which npm runs, and with which settings."""
+    from pmcp.env_store import child_process_env, operator_managed_secret_keys
+
+    if config.source == "project" or config.project_decides or config.found:
+        return {}
+    left_out = {*operator_managed_secret_keys(), *config.withheld_env}
+    env = child_process_env()
+    return {n: env[n] for n in withheld if n in env and n not in left_out}
 
 
 _VARIABLE_IN_TEXT = re.compile(r"\$\{[A-Za-z_][^{}]*\}")
