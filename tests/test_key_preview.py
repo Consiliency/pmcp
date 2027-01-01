@@ -218,7 +218,7 @@ def test_what_is_left_out_today_is_not_named(box: Box) -> None:
     """Doctor has another line for that one."""
     _export(box, "A_KEY")
     (box.project / ".env").write_text("POSTGRES_URL=postgresql://project.example/db\n")
-    box.config({"postgres": {"args": LOCAL["postgres"].args}})
+    box.config({"postgres": {"env": {"PGPASSWORD": "${PGPASSWORD}"}}})
     assert _doctor(box) is None
     box.monkeypatch.setenv("POSTGRES_URL", "mine")
     assert "A_KEY" in (_doctor(box) or "")
