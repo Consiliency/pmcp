@@ -71,6 +71,7 @@ from pmcp.manifest.loader import (
     with_usable_key,
     withheld_env_vars,
 )
+from pmcp.npx_start import npx_directory
 from pmcp.parsing import load_json
 from pmcp.validation import (
     is_valid_package_version,
@@ -401,6 +402,7 @@ class JobManager:
                 child_env,
                 project_root,
             )
+            cwd = npx_directory(argv, None, child_env)
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
                     *argv,
@@ -408,6 +410,7 @@ class JobManager:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=child_env,
+                    cwd=cwd,
                     limit=_read_limit(job.asks),
                     # No controlling terminal (Consiliency/pmcp#388 round 5).
                     **detached(),
@@ -972,7 +975,7 @@ def spawn_argv(
     repeats it. The system's own process list shows it.
     """
     if variable is None:
-        return argv
+        return [*argv]  # the caller's own: `npx_directory` may change it
     value = env.get(variable, "")
     if not is_usable_credential_value(value, variable):
         path = resolve_scope_path("project", project_root)
@@ -1239,6 +1242,7 @@ async def install_server(
         argv = spawn_argv(
             install_cmd, key_argument(server_config, install_cmd), env, project_root
         )
+        cwd = npx_directory(argv, None, env)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *argv,
@@ -1246,6 +1250,7 @@ async def install_server(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                cwd=cwd,
                 **detached(),
             )
         )
@@ -1308,15 +1313,16 @@ async def verify_installation(
             f"{_render_install_argv(verify_cmd)}"
         )
         secrets = await resolve_install_secrets(server_config, project_root)
+        env = build_install_child_env(server_config, project_root, secrets=secrets)
+        cwd = npx_directory(verify_cmd, None, env)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *verify_cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_install_child_env(
-                    server_config, project_root, secrets=secrets
-                ),
+                env=env,
+                cwd=cwd,
                 **detached(),
             )
         )

@@ -16,8 +16,9 @@ recommended for everyone.
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for 8.0.0, in the same
 order. Each one answers four questions: **Am I affected?**, **What changed**, **What to do**, and
 **How to verify**. The [CHANGELOG](CHANGELOG.md) has the full detail. Below this guide are
-[the one for 7.1](#upgrading-from-70-to-71), the [6.x to 7.0 guide](#upgrading-from-6x-to-70), the
-[5.x to 6.0 guide](#upgrading-from-5x-to-60) and the [4.x to 5.0 guide](#upgrading-from-4x-to-50).
+[the one for 8.1](#upgrading-from-80-to-81), [the one for 7.1](#upgrading-from-70-to-71), the
+[6.x to 7.0 guide](#upgrading-from-6x-to-70), the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
+[4.x to 5.0 guide](#upgrading-from-4x-to-50).
 
 ## Which guides you need for 8.0
 
@@ -277,13 +278,23 @@ means there is something to do before you restart on 7.1.0.
 | [First-party Skills need the 8.0.0 manifest pin](#first-party-skills-need-the-800-manifest-pin) | Reverse: 7.1.0 has its own pin, `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
 
 
-<a id="unreleased-after-800"></a>
+# Upgrading from 8.0 to 8.1
 
-## Unreleased (after 8.0.0)
+**You are affected only if** one of these is true:
 
-This is on `main` and in no release yet.
+- a project's `.env` or `.env.pmcp` has the address of a server, and that server signs in with a key
+  or password that you export:
+  [exported keys](#exported-keys-beside-an-address-from-a-projects-env-files),
+- a project has settings, packages or programs of npm that a server used, or a Node version of its
+  own: [npx](#npx-takes-nothing-from-the-directory-pmcp-runs-in), or
+- you run an agent, a terminal or a script as a server, and it signs in to this gateway:
+  [pmcp's own tokens](#pmcps-own-tokens-are-not-passed-on).
 
-### Exported keys beside an address from a project's `.env` files
+Everyone else can upgrade without any step. All the steps work on 8.0.0 too, so you can do them
+before the upgrade. An approved `.mcp.json` must be approved again after a change. To go back to
+8.0.0, install it by its exact version. What you changed can stay.
+
+## Exported keys beside an address from a project's `.env` files
 
 **Am I affected?** You are if both are true for a local server:
 
@@ -313,7 +324,7 @@ entry, or if the project's files give the server only a key or an ID, such as
 **What changed.** Such a server starts without the exported variables that look like a key by their
 name, or that are a URL with a login in it. It may then fail to sign in. It still gets the variables
 that its catalog entry names, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings and
-those of the package managers. For every other server nothing changes: it still inherits what you
+those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes: it still inherits what you
 export, unless an agent registered it.
 
 **What to do.** Only if you trust the address, choose one:
@@ -332,13 +343,45 @@ export, unless an agent registered it.
   server's main key is from the project's files, as `SENTRY_AUTH_TOKEN` can be, only the export counts
   for `SENTRY_HOST`.
 
+If your `~/.npmrc` takes the login for a registry from another exported variable, such as
+`${GITHUB_TOKEN}`, `npx` does not see it for such a server either. Write the token itself into
+`~/.npmrc`, or export it as `NPM_TOKEN` and name that one there.
+
 Then run `gateway.refresh`. After you exported something, restart pmcp instead.
 
 **How to verify.** In the project's directory, `pmcp doctor` has no line with
 `from the environment, because a project's .env files set` for the server. It looks at the variables
 of your shell, not at those of the gateway's service, whose log has the same line.
 
-### pmcp's own tokens are not passed on
+## npx takes nothing from the directory pmcp runs in
+
+**What changed.** A server that `npx` or `npm exec` fetches takes nothing from the directory in
+which pmcp runs, or from those above it: no `.npmrc`, no `package.json`, no `node_modules`. This is
+so for the servers of the catalog, those an agent registered, and each entry without a `cwd` whose
+`command` is `npx` or `npm` and whose `args` have `-y` or name a version. The server itself still
+starts in that directory. npm 7 or newer is needed.
+
+**What to do.** Look at the directories in which you start pmcp, and at the entries with `npx` in the
+`.mcp.json` there and in your `~/.mcp.json`.
+
+| You have | What to do |
+|---|---|
+| a project `.npmrc` with the registry or the login for a server's package | Move those lines to your `~/.npmrc`, for example `@my-company:registry=https://npm.example.com/` and the login that belongs to it ([if it is in a variable](#exported-keys-beside-an-address-from-a-projects-env-files)). Or give the server's entry a `cwd`. |
+| an entry such as `npx -y my-server` that is meant to run the copy in the project's `node_modules` | Give the entry a `cwd`; in a project's `.mcp.json`, `"cwd": "."` is the project. Otherwise npm fetches the package from your registry, maybe in another version. |
+| a server that calls programs such as `eslint` or `tsc` from the project's `node_modules/.bin` | Give the entry a `cwd`. That folder is not on the server's `PATH` otherwise. |
+| a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
+| `NODE_OPTIONS` exported with a package that only the project has installed, such as `--import tsx` | Write the full path of its file there, or give the entry a `cwd`. pmcp does not start such a server otherwise, and says so. |
+
+An entry without `-y` and without a version, such as `npx my-server`, needs no change, also with
+`yes=true` in your `~/.npmrc`, nor does one that names a folder, such as `npx ./my-server`.
+
+npm keeps packages that it fetched earlier in `~/.npm/_npx`, and may use them again. To have all of
+them fetched again, delete that folder.
+
+**How to verify.** Call a tool of the server. If npm does not find a package, the message has `E404`
+and the address of the registry that it asked.
+
+## pmcp's own tokens are not passed on
 
 **Am I affected?** You are if you run an agent, a terminal or a script as a server, and it signs in
 to this gateway with the `PMCP_AUTH_TOKEN` it inherited. A client that `pmcp setup` configured reads
@@ -350,6 +393,7 @@ the token from that variable, so one that runs inside such a server gets HTTP 40
 does not fill in `${PMCP_AUTH_TOKEN}` there.
 
 **How to verify.** The program inside that server connects to the gateway again.
+
 
 # Upgrading from 7.0 to 7.1
 

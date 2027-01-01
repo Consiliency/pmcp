@@ -1415,6 +1415,10 @@ CWD_READERS = {
         "npm itself resolves from the spawn's working directory, so the "
         "shadow check must look where npm will"
     ),
+    ("pmcp.npx_start", "npx_directory"): (
+        "npx is started away from the working directory, and the server it runs "
+        "is given that directory back; nothing is read there"
+    ),
 }
 
 

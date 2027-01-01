@@ -1329,31 +1329,32 @@ def test_the_invalid_pin_text_is_true_with_sources_before_and_after_it(
     assert checked["server_version"] > 0 and checked["version"] > 0
 
 
-@pytest.mark.parametrize("cause", ["gateway-env-npm-config", "local-prefix"])
+@pytest.mark.parametrize("npm_config", [True, False])
 @pytest.mark.asyncio
 @pytest.mark.allow_servers("firecrawl")
 async def test_a_pinned_server_reports_failed_when_npm_config_is_out_of_sight(
-    cause: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    npm_config: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Round 1 on Consiliency/pmcp#323 (F4): locks the README's causes. With
-    `npm_config_cache` in the gateway's own environment, or with a
-    `package.json` in the directory the gateway runs in, main's resolver refuses
+    `npm_config_cache` in the gateway's own environment, the resolver refuses
     package detection. `update_server` reports "Could not determine a registry
-    package" instead of [PINNED], moves nothing, and the pin is still in args."""
+    package" instead of [PINNED], moves nothing, and the pin is still in args.
+    A `package.json` in the directory the gateway runs in is no cause: npx is not
+    started there (`pmcp.npx_start`)."""
     monkeypatch.setenv("FIRECRAWL_API_KEY", "k-test")
     _user_overlay('server_version:\n  firecrawl: "3.25.5"\n')
     manifest = load_manifest()
     gateway = _gateway(monkeypatch, tmp_path, manifest)  # clears host npm config
-    if cause == "gateway-env-npm-config":
+    (Path.cwd() / "package.json").write_text("{}\n")
+    if npm_config:
         monkeypatch.setenv("npm_config_cache", str(tmp_path / "npm-cache"))
-    else:
-        (Path.cwd() / "package.json").write_text("{}\n")
 
     result = await gateway.update_server({"server_name": "firecrawl"})
 
     assert result.ok is False
-    assert result.pinned_version is None
-    assert "Could not determine a registry package" in result.message
+    assert result.pinned_version == (None if npm_config else "3.25.5")
+    refused = "Could not determine a registry package" in result.message
+    assert refused == npm_config
     assert manifest.servers["firecrawl"].args == ["-y", "firecrawl-mcp@3.25.5"]
     assert all(
         argv[1:] == ["-y", "firecrawl-mcp@3.25.5"]

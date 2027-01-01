@@ -63,6 +63,7 @@ from pmcp.manifest.installer import (
     _render_install_argv,
     spawn_argv,
 )
+from pmcp.npx_start import npx_directory
 from pmcp.parsing import load_json
 from pmcp.types import LocalMcpServerConfig, ModernPeerConfig, ResolvedServerConfig
 from pmcp.validation import normalized_executable_name
@@ -406,10 +407,11 @@ async def _connection(
             env,
             project_root,
         )
+        cwd = npx_directory(argv, effective.cwd, env)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *argv,
-                cwd=effective.cwd,
+                cwd=cwd,
                 env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
