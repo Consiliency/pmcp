@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Literal
 from pmcp.child_output import detached, kill_tree, track
 from pmcp.argument_errors import exception_text
+from pmcp.npx_start import npx_directory
 from pmcp.parsing import load_json
 
 from pmcp.env_store import child_process_env
@@ -479,7 +480,8 @@ class NpmResolver:
         # nothing and a node-less host never even attempts a spawn for them.
         for gate in (
             _env_overlay_is_plain(env),
-            _has_local_prefix(cwd),
+            # Where npx is started, which is not always where the server runs.
+            _has_local_prefix(npx_directory([command, *args], cwd)),
         ):
             if gate is not None:
                 return _refused(gate)

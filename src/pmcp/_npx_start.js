@@ -1,0 +1,58 @@
+'use strict'
+// Loaded into npx by `pmcp.npx_start` (NODE_OPTIONS=--require). npx was started in
+// the root of the file system, where it finds no project; the server that it then
+// runs gets the directory it would have had. CommonJS, for every Node that npm 7+
+// supports.
+const childProcess = require('child_process')
+const fs = require('fs')
+const path = require('path')
+
+const env = process.env
+const start = env.PMCP_START_DIRECTORY
+
+/** Is this npm itself, and not a program that starts it? That one passes all on. */
+function isNpm() {
+  try {
+    const program = path.basename(fs.realpathSync(process.argv[1]))
+    return /^np[mx](-cli)?\.js$/.test(program)
+  } catch (_) {
+    return false
+  }
+}
+
+if (start && isNpm()) {
+  const nodeOptions = env.PMCP_START_NODE_OPTIONS
+  // For this process only. What it starts inherits none of it, so an `npx` in a
+  // package's install script stays in the folder of its package.
+  delete env.PMCP_START_DIRECTORY
+  delete env.PMCP_START_NODE_OPTIONS
+  if (nodeOptions === undefined) delete env.NODE_OPTIONS
+  else env.NODE_OPTIONS = nodeOptions
+  // Set if pmcp itself runs below an npx. npm's helpers would inherit it, and it is
+  // the mark of the server below.
+  delete env.npm_lifecycle_event
+
+  const spawn = childProcess.spawn
+  childProcess.spawn = function (file, args, options) {
+    const event = options && options.env && options.env.npm_lifecycle_event
+    // npm's name for the command that npx runs. Install scripts have their own.
+    if (event === 'npx') {
+      options = Object.assign({}, options, {
+        cwd: start,
+        // npm's names for the directory it was started in.
+        env: Object.assign({}, options.env, {
+          INIT_CWD: start,
+          npm_config_local_prefix: start,
+          npm_package_json: path.join(start, 'package.json'),
+        }),
+      })
+    } else if (!event && options && options.stdio === 'inherit') {
+      // The server, started in a way that is not known here.
+      throw new Error(
+        'pmcp cannot give the server its directory with this npx. Install npm 7 or ' +
+          'newer, or set "cwd" in the entry of the server.'
+      )
+    }
+    return spawn.call(this, file, args, options)
+  }
+}

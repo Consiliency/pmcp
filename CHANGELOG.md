@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A server that `npx` fetches takes nothing from the directory pmcp happens to start in.** You are affected if the `.npmrc` of a project sets the registry or the login for a server's package, if an entry with `npx -y` or with a version ran the copy that the project has in `node_modules`, if such a server calls programs from the project's `node_modules/.bin`, or if a version manager such as asdf, mise, volta or nodenv has a Node version only for the project. npm no longer reads the `.npmrc`, `package.json` and `node_modules` of pmcp's working directory, or of those above it, for a server of the catalog, one that an agent registered, or an entry without a `cwd` whose `command` is `npx` or `npm` and whose `args` have `-y` or name a version. `yes=true` in `~/.npmrc` does not count as `-y`. The server still starts in that directory. Your `~/.npmrc`, npm's global settings, exported `npm_config_*` variables and globally installed packages count as before. Move the registry and the login to your `~/.npmrc`, set a default Node version, or give the entry a `cwd`. An entry with a `cwd`, one without `-y` and without a version, such as `npx my-server`, and one that names a folder are as before. npm 7 or newer is needed. [Details](README.md#adding-custom-servers), [steps](MIGRATING.md#upgrading-from-80-to-81)
+- `pmcp update`, `gateway.update_server` and the version checks work for such servers also when pmcp runs inside a Node project. They answered that they could not determine a registry package.
+
 ## [8.0.0] - 2027-01-01
 
 ### Upgrade notes

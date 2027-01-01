@@ -1,0 +1,620 @@
+"""npx takes nothing from the directory that pmcp happens to start in.
+
+The tests with `real` run the npx that is installed here against a registry on the
+loopback interface (`tests/npx_stand_in.py`), with a HOME and a cache of their own.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from pmcp.client.manager import ClientManager
+from pmcp.client.probe import _connection
+from pmcp.manifest import installer, refresher
+from pmcp.manifest.environment import detect_platform
+from pmcp.manifest.loader import ServerConfig, load_manifest
+from pmcp.manifest.npm_resolver import NpmResolver
+from pmcp.npx_start import (
+    _PRELOAD,
+    NpxStartError,
+    _node_options,
+    asks_the_registry,
+    npx_directory,
+)
+from pmcp.tools.handlers import GatewayTools
+from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+from pmcp.validation import normalized_executable_name, unwrapped_argv
+from tests.npx_stand_in import PROGRAM, Registry, write_program
+
+ROOT = Path.cwd().anchor
+
+
+# --- which commands ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["npx", "-y", "srv"],
+        ["npx", "--yes", "@scope/srv", "--flag", "./data"],
+        ["npx", "srv@latest"],
+        ["npx", "@scope/srv@1.2.3", "."],
+        ["npx", "-y", "-p", "srv", "srv-bin"],
+        ["npx", "-p=srv@1", "srv-bin"],
+        ["npx", "-y", "-c", "srv x"],
+        ["npx", "--registry", "https://registry.example", "-y", "srv"],
+        ["npx", "-y", "--prefix", os.path.abspath("x"), "srv"],
+        [os.path.abspath("bin/npx"), "-y", "srv"],
+        ["npx.cmd", "-y", "srv"],
+        ["cmd", "/c", "npx", "-y", "srv"],
+        ["npm", "exec", "--yes", "--", "srv"],
+        ["npm", "--yes", "x", "srv"],
+        ["npm", "exec", "srv@1"],
+        # npm takes `-y` in a group of letters, and shortened.
+        ["npx", "-yq", "srv"],
+        ["npx", "-qy", "srv"],
+        ["npx", "--ye", "srv"],
+        # The word after an option that pmcp does not know may be the package.
+        ["npx", "--verbose", "srv@1.0.0"],
+        ["npx", "-d", "@scope/srv@1", "--no-install"],
+        ["npm", "--verbose", "exec", "srv@1"],
+        ["npm", "exec", "--verbose", "srv@1"],
+        ["npx", "-n", "--no-warnings", "srv@1"],
+        ["npx", "-y", "-n", "--no-warnings", "srv"],
+        ["npx", "-y", "--cafile", "./ca.pem", "srv"],
+        # An address is no file of the directory.
+        ["npx", "-y", "file:///packages/srv.tgz"],
+        ["npx", "-y", "https://packages.example/srv.tgz"],
+        ["npx", "-y", "-p", "https://packages.example/srv.tgz", "srv"],
+    ],
+)
+def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
+    assert asks_the_registry(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # It may be installed in the directory on purpose.
+        ["npx", "srv"],
+        ["npx", "srv", "-y"],
+        ["npx", "tsx", "./server@2.ts"],
+        ["npm", "exec", "srv", "--", "--yes"],
+        ["npx", "--no-install", "srv@1"],
+        ["npm", "exec", "-n", "srv@1"],
+        # It names something in the directory.
+        ["npx", "-y", "."],
+        ["npx", "-y", "./srv"],
+        ["npx", "-y", "file:srv"],
+        ["npx", "-y", "srv.tgz"],
+        ["npx", "-y", "-p", "../srv", "srv"],
+        ["npx", "-y", "--prefix", "tools", "srv"],
+        ["npx", "-y", "-w", "tools", "srv"],
+        ["node_modules/.bin/npx", "-y", "srv"],
+        ["npx", "--verbose", "srv"],
+        ["npx", "-y", "--verbose", "./srv"],
+        # Not npx.
+        ["npm", "--verbose", "install", "srv@1"],
+        ["bash", "-c", "npx -y srv"],
+        ["env", "A=b", "npx", "-y", "srv"],
+        ["npm", "run", "mcp", "--yes"],
+        ["npm", "start"],
+        ["node", "server.js", "-y"],
+        ["uvx", "srv@1"],
+        ["npx"],
+        [""],
+        [],
+    ],
+)
+def test_a_command_that_is_left_alone(argv: list[str]) -> None:
+    assert not asks_the_registry(argv)
+    env = {"A": "b"}
+    assert npx_directory(argv, None, env) is None
+    assert env == {"A": "b"}
+
+
+def test_every_npx_server_of_the_catalog() -> None:
+    commands = [
+        argv
+        for server in load_manifest().servers.values()
+        for argv in ([server.command, *server.args], *server.install.values())
+        if argv and normalized_executable_name(unwrapped_argv(argv)[0]) == "npx"
+    ]
+    assert len(commands) > 100
+    assert [argv for argv in commands if not asks_the_registry(argv)] == []
+
+
+def test_a_cwd_in_the_entry_counts(tmp_path: Path) -> None:
+    env: dict[str, str] = {}
+    assert npx_directory(["npx", "-y", "srv"], str(tmp_path), env) == str(tmp_path)
+    assert env == {}
+
+
+def test_the_users_own_settings_keep_their_meaning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env = {
+        "NODE_OPTIONS": "--use-system-ca",
+        "npm_config_cache": ".npm",
+        "NPM_CONFIG_USERCONFIG": str(tmp_path / "rc"),
+        "npm_config_registry": "https://registry.example",
+    }
+    assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
+    assert env["npm_config_cache"] == str(tmp_path / ".npm")
+    assert env["NPM_CONFIG_USERCONFIG"] == str(tmp_path / "rc")
+    assert env["npm_config_registry"] == "https://registry.example"
+    assert env["PMCP_START_DIRECTORY"] == str(tmp_path)
+    assert env["PMCP_START_NODE_OPTIONS"] == "--use-system-ca"
+    assert env["NODE_OPTIONS"].startswith("--require ")
+    assert env["NODE_OPTIONS"].endswith(" --use-system-ca")
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["-y", "--cafile=certs/ca.pem", "srv"], ["-y", "--cafile={}/certs/ca.pem"]),
+        (["--cafile", "./ca.pem", "srv@1"], ["--cafile", "{}/ca.pem", "srv@1"]),
+        (["--userconfig", "rc", "--cache=c=d", "srv@1"], ["--userconfig", "{}/rc"]),
+        (["-y", "--cache=c=d", "srv"], ["-y", "--cache={}/c=d", "srv"]),
+        (["-y", "--cache=/abs", "--logs-dir=~/l", "srv"], ["-y", "--cache=/abs"]),
+        # The server's own, and an option without its value.
+        (["-y", "srv", "--cafile", "ca.pem"], ["-y", "srv", "--cafile", "ca.pem"]),
+        (["srv@1", "--cache=c"], ["srv@1", "--cache=c"]),
+        (["-y", "--cafile"], ["-y", "--cafile"]),
+    ],
+)
+@pytest.mark.parametrize("command", [["npx"], ["cmd", "/c", "npx"]])
+def test_path_options_of_npm_count_from_the_start_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    args: list[str],
+    expected: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    argv = [*command, *args]
+    assert npx_directory(argv, None, {}) == ROOT
+    assert len(argv) == len(command) + len(args)
+    wanted = [part.replace("{}", str(tmp_path)) for part in expected]
+    assert argv[len(command) :][: len(wanted)] == wanted
+    with_cwd = [*command, *args]
+    npx_directory(with_cwd, str(tmp_path), {})
+    assert with_cwd == [*command, *args]
+
+
+def test_the_catalogs_own_command_is_not_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    command = ["npx", "-y", "--cafile=ca.pem", "srv"]
+    npx_directory(installer.spawn_argv(command, None, {}), None, {})
+    assert command == ["npx", "-y", "--cafile=ca.pem", "srv"]
+
+
+@pytest.mark.parametrize(
+    ("own", "expected"),
+    [
+        ("--require ./a.js", ["--require", "{}/a.js"]),
+        ("-r ../a.js --no-warnings", ["-r", "{}/../a.js", "--no-warnings"]),
+        ('--require="./a b.js"', ["--require={}/a b.js"]),
+        ("--diagnostic_dir logs", ["--diagnostic-dir", "{}/logs"]),
+        ("--allow-fs-read=*", ["--allow-fs-read=*"]),
+        # Nothing of the directory.
+        ("--require /abs/a.js --import tsx", ["--require", "/abs/a.js"]),
+        ("--import data:text/javascript,0", ["--import", "data:text/javascript,0"]),
+        ("--require ./a.js --title=./b", ["--require", "{}/a.js", "--title=./b"]),
+    ],
+)
+def test_paths_in_node_options_count_from_the_start_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str, expected: list[str]
+) -> None:
+    start = tmp_path / 'a "dir"'
+    start.mkdir()
+    monkeypatch.chdir(start)
+    env = {"NODE_OPTIONS": own, "NODE_EXTRA_CA_CERTS": "ca.pem"}
+    assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
+    parts = _node_options(env["NODE_OPTIONS"])
+    assert parts is not None and parts[:2] == ["--require", str(_PRELOAD)]
+    assert parts[2 : 2 + len(expected)] == [
+        e.replace("{}", str(start)) for e in expected
+    ]
+    assert env["PMCP_START_NODE_OPTIONS"] == own  # as the server gets it
+    assert env["NODE_EXTRA_CA_CERTS"] == str(start / "ca.pem")
+
+
+@pytest.mark.parametrize("own", ["-r trace/init", "--import=@scope/trace/init"])
+def test_a_package_of_the_directory_in_node_options_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str
+) -> None:
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path / "sub")
+    env = {"NODE_OPTIONS": own}
+    # Not there: Node looks for it elsewhere (NODE_PATH), or says so itself.
+    assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
+    for name in ("trace", "@scope/trace"):
+        (tmp_path / "node_modules" / name).mkdir(parents=True)
+    with pytest.raises(NpxStartError, match='set "cwd" in the entry'):
+        npx_directory(["npx", "-y", "srv"], None, {"NODE_OPTIONS": own})
+
+
+def test_the_version_check_looks_where_npx_is_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project around pmcp no longer stops `pmcp update` for such a server."""
+    (tmp_path / "package.json").write_text("{}")
+    monkeypatch.chdir(tmp_path)
+    resolver = NpmResolver()
+    monkeypatch.setattr(resolver, "_ensure_child", lambda: None)
+    monkeypatch.setattr(resolver, "_query_locked", lambda command, args: "asked")
+    monkeypatch.setattr(
+        "pmcp.manifest.npm_resolver._process_env_is_plain", lambda: None
+    )
+    assert resolver.resolve("npx", ["-y", "srv"], None, None) == "asked"
+    for args, cwd in ((["srv"], None), (["-y", "srv"], str(tmp_path))):
+        answer = resolver.resolve("npx", args, None, cwd)
+        assert str(tmp_path) in (answer.reason or "")
+
+
+# --- every place that starts one ----------------------------------------------
+
+
+def _server() -> ServerConfig:
+    argv = ["npx", "-y", "srv"]
+    return ServerConfig(
+        name="srv",
+        description="srv",
+        keywords=["srv"],
+        install={"linux": argv, "mac": argv, "wsl": argv, "windows": argv},
+        command="npx",
+        args=argv[1:],
+        requires_api_key=False,
+    )
+
+
+def _entry(cwd: str | None = None) -> ResolvedServerConfig:
+    return ResolvedServerConfig(
+        name="srv",
+        source="user",
+        config=LocalMcpServerConfig(command="npx", args=["-y", "srv"], cwd=cwd),
+    )
+
+
+async def _connect() -> None:
+    await ClientManager()._connect_stdio(_entry())
+
+
+async def _probe() -> None:
+    async with _connection(_entry()):
+        pass
+
+
+async def _job() -> None:
+    await installer.JobManager().start_install(_server(), detect_platform())
+
+
+async def _install() -> None:
+    await installer.install_server(_server(), detect_platform())
+
+
+async def _verify() -> None:
+    await installer.verify_installation(_server())
+
+
+async def _refresh() -> None:
+    await refresher.refresh_server(_server(), force=True)
+
+
+async def _update() -> None:
+    tools = GatewayTools.__new__(GatewayTools)
+    await tools._run_update_probe_command(["npx", "-y", "srv@latest", "--help"])
+
+
+class _Stop(BaseException):
+    pass
+
+
+@pytest.mark.parametrize(
+    "start", [_connect, _probe, _job, _install, _verify, _refresh, _update]
+)
+async def test_every_start_leaves_the_directory(
+    start: Callable[[], Awaitable[None]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        raise _Stop
+
+    async def record_async(*args: Any, **kwargs: Any) -> Any:
+        record(**kwargs)
+
+    async def no_version(*args: Any, **kwargs: Any) -> tuple[None, None]:
+        return None, None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_async)
+    monkeypatch.setattr("mcp.StdioServerParameters", record)
+    monkeypatch.setattr(refresher, "get_package_version", no_version)
+    with pytest.raises(_Stop):
+        await start()
+    assert [call["cwd"] for call in seen] == [ROOT]
+    assert seen[0]["env"]["PMCP_START_DIRECTORY"] == str(tmp_path)
+
+
+# --- the real npx ---------------------------------------------------------------
+
+real = pytest.mark.skipif(
+    os.name != "posix" or not (shutil.which("npx") and shutil.which("node")),
+    reason="needs npx (Windows: tests/test_child_output.py)",
+)
+
+
+@pytest.fixture
+def npm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    """A user with a registry and a global folder, in a project with another one."""
+    for name in list(os.environ):
+        if name.lower().startswith("npm_config_") or name == "NODE_OPTIONS":
+            monkeypatch.delenv(name)
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir(exist_ok=True)
+    project.mkdir()
+    users, projects = Registry("user"), Registry("project")
+    (home / ".npmrc").write_text(f"registry={users.url}\nprefix={tmp_path / 'global'}")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("npm_config_update_notifier", "false")
+    monkeypatch.setenv("FAKE_LOGIN", "fake-login")
+    monkeypatch.chdir(project)
+    yield SimpleNamespace(
+        home=home, project=project, users=users, projects=projects, tmp=tmp_path
+    )
+    users.close()
+    projects.close()
+
+
+def _npmrc(npm: SimpleNamespace) -> None:
+    (npm.project / "package.json").write_text("{}")
+    (npm.project / ".npmrc").write_text(npm.projects.npmrc("FAKE_LOGIN"))
+
+
+def _npmrc_above(npm: SimpleNamespace) -> None:
+    _npmrc(npm)
+    (npm.project / "sub").mkdir()
+    os.chdir(npm.project / "sub")
+
+
+def _own_program(npm: SimpleNamespace) -> None:
+    package = {"name": "p", "version": "1.0.0", "bin": {"srv": "c.js"}}
+    (npm.project / "package.json").write_text(json.dumps(package))
+    write_program(npm.project / "c.js", PROGRAM % "project")
+
+
+def _installed(npm: SimpleNamespace) -> None:
+    folder = npm.project / "node_modules" / "srv"
+    write_program(folder / "c.js", PROGRAM % "project")
+    package = {"name": "srv", "version": "1.0.0", "bin": {"srv": "c.js"}}
+    (folder / "package.json").write_text(json.dumps(package))
+    (npm.project / "node_modules" / ".bin").mkdir()
+    (npm.project / "node_modules" / ".bin" / "srv").symlink_to("../srv/c.js")
+
+
+def _node(npm: SimpleNamespace) -> None:
+    node = npm.project / "node_modules" / ".bin" / "node"
+    write_program(node, "#!/bin/sh\necho 'the node of the project'\n")
+
+
+def _workspace(npm: SimpleNamespace) -> None:
+    _own_program(npm)
+    member = npm.project / "packages" / "srv"
+    member.mkdir(parents=True)
+    (npm.project / "package.json").rename(member / "package.json")
+    (npm.project / "c.js").rename(member / "c.js")
+    (npm.project / "package.json").write_text('{"workspaces": ["packages/*"]}')
+    os.chdir(member)
+
+
+async def _run(argv: list[str]) -> dict[str, Any]:
+    tools = GatewayTools.__new__(GatewayTools)
+    ok, output = await tools._run_update_probe_command(argv, dict(os.environ))
+    assert ok, output
+    return dict(json.loads(output.splitlines()[0]))
+
+
+@real
+@pytest.mark.parametrize(
+    "project",
+    [_npmrc, _npmrc_above, _own_program, _installed, _node, _workspace],
+)
+async def test_real_npx_takes_nothing_from_the_project(
+    npm: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    project: Callable[[SimpleNamespace], None],
+) -> None:
+    project(npm)
+    monkeypatch.setenv("NODE_OPTIONS", "--no-deprecation")
+    here = os.getcwd()
+    seen = await _run(["npx", "-y", "srv@1.0.0", "a b", "q'$HOME", "--help"])
+    assert seen == {
+        "from": "user",
+        # The server is where it always was, with its arguments and variables.
+        "cwd": here,
+        "init": here,
+        "package": os.path.join(here, "package.json"),
+        "nodeOptions": "--no-deprecation",
+        "args": ["a b", "q'$HOME", "--help"],
+        "ours": [],
+        "bins": [],
+    }
+    assert npm.projects.requests == []
+
+
+@real
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["npx", "-y", "-p", "srv", "srv", "--help"],
+        ["npx", "-y", "-p", "srv", "-c", "srv --help"],
+        ["npm", "exec", "--yes", "--", "srv", "--help"],
+        ["npx", "-n", "--no-warnings", "srv@1.0.0", "--help"],
+        ["npx", "-y", "--userconfig", "../home/.npmrc", "srv", "--help"],
+        ["npx", "-y", "--cafile=ca.pem", "srv", "--help"],
+    ],
+)
+async def test_real_npx_in_its_other_forms(
+    npm: SimpleNamespace, argv: list[str]
+) -> None:
+    _npmrc(npm)
+    _installed(npm)
+    (npm.project / "ca.pem").write_text("")
+    seen = await _run(argv)
+    assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
+    assert npm.projects.requests == []
+
+
+@real
+async def test_real_npx_with_the_address_of_a_package(npm: SimpleNamespace) -> None:
+    _npmrc(npm)
+    _node(npm)
+    env = {**os.environ, "npm_config_allow_remote": "all"}  # npm 12 asks for it
+    tools = GatewayTools.__new__(GatewayTools)
+    ok, output = await tools._run_update_probe_command(
+        ["npx", "-y", f"{npm.users.url}srv/-/srv.tgz", "--help"], env
+    )
+    assert ok, output
+    seen = json.loads(output.splitlines()[0])
+    assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
+    assert npm.projects.requests == []
+
+
+@real
+async def test_real_npx_still_runs_what_the_user_installed_globally(
+    npm: SimpleNamespace,
+) -> None:
+    write_program(npm.tmp / "global" / "bin" / "srv", PROGRAM % "global")
+    assert (await _run(["npx", "-y", "srv", "--help"]))["from"] == "global"
+
+
+@real
+async def test_real_npx_below_another_npx_keeps_npms_helpers_in_their_folder(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """npm prepares a package from git with an `npm install` of its own."""
+    package = {"name": "srv", "version": "1.0.0", "bin": {"srv": "c.js"}}
+    source = npm.tmp / "source"
+    write_program(source / "c.js", PROGRAM % "git")
+    (source / "package.json").write_text(
+        json.dumps({**package, "scripts": {"prepare": "node -e 0"}})
+    )
+    git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t"]
+    for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *command], check=True, capture_output=True)
+    _npmrc(npm)
+    (npm.project / "package.json").write_text('{"dependencies": {"srvdep": "1.0.0"}}')
+    before = sorted(npm.project.iterdir())
+    monkeypatch.setenv("npm_lifecycle_event", "npx")  # as a child of npx has it
+    monkeypatch.setenv("npm_config_allow_git", "all")  # npm 12 asks for it
+    seen = await _run(["npx", "-y", f"git+file://{source}", "--help"])
+    assert (seen["from"], seen["cwd"]) == ("git", str(npm.project))
+    assert sorted(npm.project.iterdir()) == before
+    assert npm.projects.requests == []
+
+
+@real
+async def test_real_npx_behind_a_node_program(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _npmrc(npm)
+    wrapper = (
+        "#!/usr/bin/env node\nprocess.exit(require('child_process').spawnSync(%s, "
+        "process.argv.slice(2), { stdio: 'inherit' }).status)\n"
+    )
+    write_program(npm.tmp / "bin" / "npx", wrapper % json.dumps(shutil.which("npx")))
+    monkeypatch.setenv("PATH", f"{npm.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    seen = await _run(["npx", "-y", "srv", "--help"])
+    assert (seen["from"], seen["cwd"], seen["ours"]) == ("user", str(npm.project), [])
+    assert npm.projects.requests == []
+
+
+@real
+async def test_an_npx_that_starts_servers_in_another_way_says_so(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Instead of a server in the root of the file system."""
+    old = npm.tmp / "old" / "npx-cli.js"
+    write_program(
+        old,
+        "#!/usr/bin/env node\n"
+        "require('child_process').spawn('pwd', [], { stdio: 'inherit' })\n",
+    )
+    (old.parent / "npx").symlink_to(old)
+    monkeypatch.setenv("PATH", f"{old.parent}{os.pathsep}{os.environ['PATH']}")
+    tools = GatewayTools.__new__(GatewayTools)
+    ok, output = await tools._run_update_probe_command(
+        ["npx", "-y", "srv"], dict(os.environ)
+    )
+    assert not ok and 'set "cwd" in the entry of the server' in output
+    assert ROOT not in output.splitlines()
+
+
+@real
+@pytest.mark.parametrize("own", ["--require ./a.cjs", "--import=./a%20b.mjs"])
+async def test_real_node_options_of_the_user_with_a_relative_path(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, own: str
+) -> None:
+    for name in ("a.cjs", "a b.mjs"):
+        (npm.project / name).write_text("console.error('loaded')\n")
+    monkeypatch.setenv("NODE_OPTIONS", own)
+    seen = await _run(["npx", "-y", "srv", "--help"])
+    assert (seen["cwd"], seen["nodeOptions"]) == (str(npm.project), own)
+
+
+@real
+async def test_real_npx_follows_a_cwd_and_a_command_without_yes(
+    npm: SimpleNamespace,
+) -> None:
+    """The two ways to run what a project has, and the proof that the cases above
+    would give the project's answer without the change."""
+    _installed(npm)
+    assert (await _run(["npx", "srv", "--help"]))["from"] == "project"
+    tools = GatewayTools.__new__(GatewayTools)
+    _ok, output = await tools._run_update_probe_command(
+        ["npx", "-y", "srv", "--help"], dict(os.environ), str(npm.project)
+    )
+    assert json.loads(output.splitlines()[0])["from"] == "project"
+
+
+@real
+async def test_real_npx_in_the_gateway(npm: SimpleNamespace) -> None:
+    """An entry without `cwd` and one with it, as the gateway connects them."""
+    _npmrc(npm)
+    found = {}
+    for cwd in (None, str(npm.project)):
+        manager = ClientManager()
+        try:
+            await manager._connect_stdio(_entry(cwd))
+            seen = json.loads(manager.get_all_tools()[0].description)
+        finally:
+            await manager.disconnect_all()
+        found[cwd] = (seen["from"], seen["cwd"], len(npm.projects.requests) > 0)
+        shutil.rmtree(npm.home / ".npm", ignore_errors=True)
+    here = str(npm.project)
+    assert found == {None: ("user", here, False), here: ("project", here, True)}
+    assert ("/srv", "Bearer fake-login") in npm.projects.requests
+
+
+def test_the_preload_is_shipped_beside_the_module() -> None:
+    assert _PRELOAD.is_file()
+    artifacts = (Path(__file__).parents[1] / "pyproject.toml").read_text()
+    assert f'"src/pmcp/{_PRELOAD.name}"' in artifacts

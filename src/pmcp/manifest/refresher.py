@@ -42,6 +42,7 @@ from pmcp.manifest.version_checker import (
     detect_package_type,
     get_package_version,
 )
+from pmcp.npx_start import npx_directory
 from pmcp.parsing import load_yaml
 
 from pmcp.types import (
@@ -429,10 +430,14 @@ async def refresh_server(
         # from pmcp's environment), as before -- passed explicitly through the
         # one spawn builder (env_store.child_process_env) so the spawn
         # inventory can see where it comes from.
+        env = child_process_env(base=get_default_environment())
+        argv = [server_config.command, *server_config.args]
+        cwd = npx_directory(argv, None, env)
         server_params = StdioServerParameters(
-            command=server_config.command,
-            args=server_config.args,
-            env=child_process_env(base=get_default_environment()),
+            command=argv[0],
+            args=argv[1:],
+            env=env,
+            cwd=cwd,
         )
 
         # Connect and fetch tools. Bounded (Consiliency/pmcp#297, round-13

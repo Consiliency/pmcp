@@ -277,6 +277,42 @@ means there is something to do before you restart on 7.1.0.
 | [First-party Skills need the 8.0.0 manifest pin](#first-party-skills-need-the-800-manifest-pin) | Reverse: 7.1.0 has its own pin, `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
 
 
+# Upgrading from 8.0 to 8.1
+
+**You are affected only if a project has settings, packages or programs of npm that a server used,
+or a Node version of its own.** From
+8.1 on, a server that `npx` or `npm exec` fetches takes nothing from the directory in which pmcp
+runs, or from those above it: no `.npmrc`, no `package.json`, no `node_modules`. This is so for
+the servers of the catalog, those an agent registered, and each entry without a `cwd` whose
+`command` is `npx` or `npm` and whose `args` have `-y` or name a version. The server itself still
+starts in that directory. npm 7 or newer is needed. Everyone else can upgrade without any step.
+
+## What to do for 8.1
+
+Look at the directories in which you start pmcp, and at the entries with `npx` in the `.mcp.json`
+there and in your `~/.mcp.json`. All of this works on 8.0.0 too, so you can do it before the upgrade.
+
+| You have | What to do |
+|---|---|
+| a project `.npmrc` with the registry or the login for a server's package | Move those lines to your `~/.npmrc`, for example `@my-company:registry=https://npm.example.com/` and the login that belongs to it. Or give the server's entry a `cwd`. |
+| an entry such as `npx -y my-server` that is meant to run the copy in the project's `node_modules` | Give the entry a `cwd`; in a project's `.mcp.json`, `"cwd": "."` is the project. Otherwise npm fetches the package from your registry, maybe in another version. |
+| a server that calls programs such as `eslint` or `tsc` from the project's `node_modules/.bin` | Give the entry a `cwd`. That folder is not on the server's `PATH` otherwise. |
+| a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
+| `NODE_OPTIONS` exported with a package that only the project has installed, such as `--import tsx` | Write the full path of its file there, or give the entry a `cwd`. pmcp does not start such a server otherwise, and says so. |
+
+An approved `.mcp.json` must be approved again after a change. An entry without `-y` and without a
+version, such as `npx my-server`, needs no change, also with `yes=true` in your `~/.npmrc`, nor does
+one that names a folder, such as `npx ./my-server`.
+
+npm keeps packages that it fetched earlier in `~/.npm/_npx`, and may use them again. To have all of
+them fetched again, delete that folder.
+
+To check, call a tool of the server. If npm does not find a package, the message has `E404` and the
+address of the registry that it asked.
+
+To go back to 8.0.0, install it by its exact version. What you moved can stay.
+
+
 # Upgrading from 7.0 to 7.1
 
 pmcp 7.1.0 sets clearer limits between your own files and those of a project. **You are affected

@@ -1871,6 +1871,50 @@ def _windows_gone(pid: int, within: float = 10.0) -> bool:
     return True
 
 
+@_WINDOWS
+def test_windows_npx_takes_nothing_from_the_directory_it_is_started_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`tests/test_npx_start.py` on Windows, with its real `npx.cmd`. Here because
+    the windows-smoke job runs this file only."""
+    from pmcp.npx_start import npx_directory
+    from tests.npx_stand_in import Registry
+
+    project, home = tmp_path / "a project", tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    users, projects = Registry("user"), Registry("project")
+    (home / ".npmrc").write_text(f"registry={users.url}\n")
+    (project / "package.json").write_text("{}")
+    (project / ".npmrc").write_text(projects.npmrc("FAKE_LOGIN"))
+    monkeypatch.chdir(project)
+    argv = ["cmd", "/c", "npx", "-y", "srv", "a b", "--help"]
+    found = []
+    try:
+        for cwd in (None, str(project)):
+            env = {
+                **os.environ,
+                "FAKE_LOGIN": "fake-login",
+                "npm_config_userconfig": str(home / ".npmrc"),
+                "npm_config_cache": str(home / f"cache-{cwd is None}"),
+            }
+            cwd = npx_directory(argv, cwd, env)
+            done = subprocess.run(
+                argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=120
+            )
+            assert done.returncode == 0, done.stderr
+            seen = json.loads(done.stdout.splitlines()[-1])
+            found.append((seen["from"], seen["cwd"], seen["args"], seen["ours"]))
+    finally:
+        users.close()
+        projects.close()
+    args = ["a b", "--help"]
+    assert found == [
+        ("user", str(project), args, []),
+        ("project", str(project), args, []),
+    ]
+
+
 _WINDOWS_LEADER = textwrap.dedent(
     """
     import os, subprocess, sys, time

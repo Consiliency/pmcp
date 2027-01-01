@@ -2168,19 +2168,15 @@ under, so a `windows:` argv using `npx.cmd` refuses the pin on Linux or macOS. F
 cargo or docker, or any other case, pin the version in the server's own `command`/`args` in
 `.mcp.json` (or the file you pass with `--config`).
 
-The pin fixes the npm spec; npm resolves it in your own environment (your `.npmrc`, npm's
-cache, and a `node_modules` in the directory pmcp runs in; a `.npmrc` there can also set
-the npm keys allowed next to a pin). `gateway.update_server` does not move a pinned server.
+The pin fixes the npm spec; npm resolves it in your own environment: your `~/.npmrc` and
+npm's cache, not the directory pmcp runs in ([what npm reads](#adding-custom-servers)).
+`gateway.update_server` does not move a pinned server.
 `pmcp update` shows it as `[PINNED]` with the version you wrote, except when npm
-configuration is set where pmcp cannot see past it. That happens in three cases:
+configuration is set where pmcp cannot see past it. That happens in two cases:
 - the entry itself sets an npm setting such as `npm_config_loglevel`;
 - the gateway process's own environment sets any `npm_config_*` variable (for example an
   exported `npm_config_cache`) or `NODE_OPTIONS`, which turns off package detection for
-  the whole process;
-- the directory the gateway runs in, or any directory above it, contains a `package.json`
-  or a `node_modules` directory (npm would then read that project's `.npmrc` or run a
-  local bin). This covers running pmcp from inside a Node project, or anywhere under a
-  directory tree with a `node_modules` higher up.
+  the whole process.
 
 In each case it prints `[FAILED] … Could not determine a registry package`, and still moves
 nothing: the pin is still in every argv.
@@ -2230,9 +2226,8 @@ entry (`{}`) leaves the name to the catalog's server.
 own working directory, wherever its entry comes from: your user config, the
 project's `.mcp.json`, `-c` or the manifest. `--project` does not change that:
 `pmcp --project B` started from A starts such a server in A, where it sees A's
-`./.env`, `.npmrc` and `node_modules`. To choose the directory, set `cwd` in the
-server's entry; a relative path counts from the folder of the config file it is
-in:
+`./.env`. To choose the directory, set `cwd` in the server's entry; a relative path
+counts from the folder of the config file it is in:
 
 ```json
 {
@@ -2250,6 +2245,27 @@ A local manifest server takes a `cwd` the same way: give it an entry in your
 `~/.mcp.json` that has its name and only `"cwd"`. The files in that directory can
 influence the server, so do not point a server that holds your credentials at a
 checkout you do not trust.
+
+**What npm reads.** A server that `npx` or `npm exec` fetches gets no settings,
+packages or programs from the gateway's working directory: its `.npmrc`,
+`package.json` and `node_modules`, and those of the directories above it, do not
+count. The server itself still starts in that directory. Your `~/.npmrc`, npm's global
+settings, exported `npm_config_*` variables and what you installed with
+`npm install -g` count as always. So a registry or a login for a package belongs in
+your `~/.npmrc`. This is so for every server of the catalog, every server an agent
+registered, and each entry without a `cwd` whose `command` is `npx` or `npm`, also
+behind `cmd /c`, and whose `args` have `-y` or name a version, such as
+`npx -y my-server` or `npx my-server@1.2.3`. It does not matter which file the entry is in.
+Not among them are an `npx` inside `bash -c` or behind `env`, one with `--no-install`,
+and one with `yes=true` in your `~/.npmrc` instead of `-y`. npm 7 or newer is needed.
+
+To run a server that is installed in a project, or with the project's `.npmrc`, give
+its entry a `cwd`. So also for a server that calls programs such as `eslint` from the
+project's `node_modules/.bin`, which is not on its `PATH` otherwise, and for a Node
+version that is set only for the project (asdf, mise, volta, nodenv), unless you set a
+default version. An entry without `-y` and without a version, such as
+`npx my-server`, runs what the gateway's working directory has installed and reads its
+settings, as does one that names a folder, such as `npx ./my-server`, or a workspace.
 
 #### `index-it-mcp` code-index pilot
 

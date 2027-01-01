@@ -147,6 +147,7 @@ packages = ["src/pmcp"]
 # from the installed wheel in install-smoke and min-version-smoke.
 artifacts = [
     "src/pmcp/manifest/_npm_resolve.js",
+    "src/pmcp/_npx_start.js",
     "src/pmcp/skills/builtin/**",
 ]
 
