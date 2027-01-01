@@ -38,8 +38,11 @@
     `credential_rejected`, `insufficient_scope`, `policy_denied` or `unknown`.
   - `credential_reason`: why the server's credential, another of its variables or
     its config entry cannot be used, when known. `project_configured` means that the
-    user has set the key for themselves, but a project configures the server. It
-    then gets only a key of that project, or one exported where pmcp starts.
+    user has set the key, or an address that the server needs, for themselves, but
+    a project configures the server. It then gets only a key of that project, or one
+    exported where pmcp starts. An address that goes with an exported key does not
+    come from the project's `.env` files either: the user writes it in the project's
+    configuration file and approves that again, or exports it too.
     `own_command_line` means that the server's command line is from the user's own
     manifest overlay, and a project's file adds something to it. pmcp does not run
     the two together. The user decides how to change the project's file, and

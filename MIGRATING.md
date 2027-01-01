@@ -1,3 +1,271 @@
+# Upgrading from 7.x to 8.0
+
+pmcp 8.0.0 is a major release because it needs Python 3.12 or newer. It also changes what a
+project's `.env` files give to a server for which you have settings or a key of your own. You are
+affected if:
+
+- pmcp runs on Python 3.10 or 3.11,
+- a project's `.env` or `.env.pmcp` has an address, an ID or an account for a server, and you have
+  arguments, variables or an exported key of your own for that server,
+- you run pmcp in a container or from a checkout with `uv.lock`, which get a newer MCP SDK, or
+- you use first-party Skills.
+
+Everyone else can upgrade without any other step. **7.x gets no more fixes,** so the upgrade is
+recommended for everyone.
+
+This guide has a section for every item in the CHANGELOG's *Upgrade notes* for 8.0.0, in the same
+order. Each one answers four questions: **Am I affected?**, **What changed**, **What to do**, and
+**How to verify**. The [CHANGELOG](CHANGELOG.md) has the full detail. Below this guide are
+[the one for 7.1](#upgrading-from-70-to-71), the [6.x to 7.0 guide](#upgrading-from-6x-to-70), the
+[5.x to 6.0 guide](#upgrading-from-5x-to-60) and the [4.x to 5.0 guide](#upgrading-from-4x-to-50).
+
+## Which guides you need for 8.0
+
+| You run now | Read and do, in this order |
+|---|---|
+| 7.1.0 | The [checklist for 8.0](#upgrade-checklist-for-80) |
+| a build from `main` after 7.1.0 | The same. You may have done some of the steps already |
+| 7.0.0 | Steps 1 and 2 of [the guide for 7.1](#what-to-do-for-71), then the [checklist for 8.0](#upgrade-checklist-for-80) |
+| 4.x, 5.x or 6.0.0 | The guides in between, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70), then the [checklist for 8.0](#upgrade-checklist-for-80). You install once |
+| 3.x or 2.x | First the archived guides that [the table for 7.0](#which-guides-you-need-for-70) names |
+
+## Upgrade checklist for 8.0
+
+### Before you upgrade to 8.0
+
+1. **See which Python runs pmcp.** [The section below](#pmcp-needs-python-312-or-newer) has a command
+   for each kind of installation. On an older one, the usual upgrade commands report no error and
+   leave you on 7.x.
+
+2. **See which servers lose a value from a project's files.** In the directory of each project that
+   has a `.env` or `.env.pmcp`, run the new version once, without installing it:
+
+   ```bash
+   uvx --python 3.12 pmcp@8.0.0 doctor
+   ```
+
+   Look for lines with `in a project's .env files, not used`, and for failed ones with
+   `project_configured`. Each names a server and a variable.
+   If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before the command.
+   It looks at the variables of your shell, not at those of the gateway's service. If only the
+   service exports a key, put the key before the command too, such as `MYSQL_PASS=x`: the name
+   counts here, not the value.
+
+3. **Give those servers the value in another way,** as
+   [the section below](#a-projects-env-files-count-less-beside-your-own-settings-and-keys) says.
+   7.1.0 accepts all of it, so you can do it before the upgrade.
+
+### Install 8.0.0
+
+4. **Install the new version,** in the way you installed pmcp:
+
+   | You installed with | Command |
+   |---|---|
+   | `uv tool install pmcp` | `uv tool install --force --python 3.12 pmcp`. uv downloads that Python if you have none. Name a newer one if you prefer it |
+   | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment if it has Python 3.12 or newer, else [in a new one](#pmcp-needs-python-312-or-newer) |
+   | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment if it has Python 3.12 or newer, else [in a new one](#pmcp-needs-python-312-or-newer) |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
+   | a container | build the image again, see [Python](#pmcp-needs-python-312-or-newer) |
+
+   To stay on 7.x for now, use `uv tool install --force 'pmcp<8'`, `pip install 'pmcp<8'`,
+   `uv pip install 'pmcp<8'` or `uvx pmcp@7.1.0`, and pin `pmcp<8` in any requirements file or
+   lockfile that installs pmcp.
+
+5. **Restart the gateway,** with `systemctl --user restart pmcp`. If a client starts pmcp itself,
+   restart the client. **Check that `pmcp --version` prints `pmcp 8.0.0` or later.** If it prints an
+   older version, pmcp still runs on an older Python.
+
+### After the upgrade to 8.0
+
+6. **Check the servers,** in each project's directory:
+
+   ```bash
+   pmcp secrets check
+   pmcp doctor
+   ```
+
+7. **With first-party Skills,** review them and export the
+   [new pin](#first-party-skills-need-the-800-manifest-pin).
+
+If anything blocks you, [roll back to 7.1.0](#rolling-back-to-710).
+
+<a id="unreleased-after-710"></a>
+
+## Breaking changes in 8.0
+
+### pmcp needs Python 3.12 or newer
+
+**Am I affected?** You are if pmcp runs on Python 3.10 or 3.11, for example the system Python of
+Debian 12 or Ubuntu 22.04. To see which one it is, run the line for your installation:
+
+```bash
+"$(uv tool dir)/pmcp/bin/python" --version    # a uv tool install
+python3 --version                              # a pip install, in its environment
+uvx --from pmcp python --version               # a client or service that runs uvx pmcp
+```
+
+`uvx pmcp` takes the first Python that uv finds, also if a newer one is on the computer, and the last
+pmcp that runs on it. The container image that you build from this repository already has Python 3.12.
+
+**What changed.** pmcp 7.x also runs on 3.10 and 3.11; 8.0.0 does not. Nothing tells you: on an older
+Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp`, `pmcp upgrade` and `uvx pmcp` report no
+error and stay on the last 7.x, which gets no more fixes. Only a command that names the version, such
+as `uvx pmcp@8.0.0`, fails there.
+
+**What to do.** It depends on how you installed pmcp:
+
+- **uv tool:** install it again with a newer Python. uv downloads one if you have none:
+
+  ```bash
+  uv tool install --python 3.12 pmcp
+  ```
+
+- **uvx:** where a client or service runs `uvx pmcp`, name the Python there. uv downloads this one too:
+
+  ```bash
+  uvx --python 3.12 pmcp
+  ```
+
+- **pip:** make a new environment with Python 3.12 or newer and install pmcp there. If a service or a
+  client starts pmcp by its path, give it the new path:
+
+  ```bash
+  python3.12 -m venv ~/pmcp-venv
+  ~/pmcp-venv/bin/pip install pmcp
+  ```
+
+  Without a Python 3.12, uv can fetch one:
+
+  ```bash
+  uv venv --python 3.12 ~/pmcp-venv
+  uv pip install --python ~/pmcp-venv pmcp
+  ```
+
+- **container:** build the image again from a clone of the new version. If you have a `Dockerfile` of
+  your own that installs pmcp, let it start from an image with Python 3.12 or newer, such as
+  `python:3.12-slim`.
+
+Your configuration, approvals and stored keys stay as they are. You can do all this before the
+upgrade: 7.x runs on 3.12 too.
+
+**How to verify.** Restart the gateway. `pmcp --version`, or `uvx --python 3.12 pmcp --version`,
+prints the new version, and the command at the top prints Python 3.12 or newer.
+
+### A project's `.env` files count less beside your own settings and keys
+
+**Am I affected?** You are if a project's `.env` or `.env.pmcp` has an address, an ID or an account
+for a local server, such as `GRAFANA_URL`, `MYSQL_HOST` or `SENTRY_HOST`, you have not set that value
+yourself, and one of these is so. If an approved file of the project configures the server, a value that
+you only stored is as good as not set.
+
+- Your `~/.mcp.json`, `-c` file or `~/.pmcp/manifest.yaml` has variables for that server, or arguments
+  other than the catalog's. A version alone does not count.
+- You export a key that goes to that address, such as `GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`.
+  This concerns `argocd`, `clickhouse`, `dbt`, `grafana`, `meilisearch`, `mysql`, `neo4j`, `qdrant` and
+  `snowflake`, also if an approved file of the project configures the server.
+
+You are not affected if the project is your home directory, or by a key that you only stored.
+
+**What changed.** In both cases the project's `.env` files give the server its key and nothing else.
+For the rest it starts as in a directory without these files. So it may use a default address of its
+own, or not start if it needs the value.
+
+**What to do.** [Step 2 of the checklist](#before-you-upgrade-to-80) lists the servers and the
+variables. For each one, do one of these:
+
+| The value is for | What to do |
+|---|---|
+| all your projects | Export it where the gateway starts, or run `pmcp secrets set GRAFANA_URL --scope user`, or write it in the `env` of your own entry for the server. |
+| a server that an approved file of the project configures | Write it in the `env` of the server's entry in the project's `.mcp.json`, and approve the file again. Or export it. Your store does not count for such a server. |
+| one project, and you exported the key | Give the project a key of its own, with `pmcp secrets set GRAFANA_SERVICE_ACCOUNT_TOKEN --scope project`, and do not export yours. Then the address in the project's `.env` counts. |
+
+Do not write an address with a password in it in the project's `.mcp.json`. Then run
+`gateway.refresh`, or restart pmcp.
+[The README](README.md#your-own-settings-and-a-projects-env-files) has the rules in full.
+
+**How to verify.** `pmcp doctor`, run in the project's directory, has no line with
+`in a project's .env files, not used` or `project_configured` for the server.
+
+### The container image and checkouts get MCP Python SDK 2.4.1
+
+**Am I affected?** You are if you run pmcp in a container or from a checkout with `uv.lock`, and a
+program of yours reads the answers to malformed requests, or you connect to streamable HTTP servers
+that send very large events. A new installation on Python 3.11 or newer had this SDK already. One that
+was only upgraded may have an older one.
+
+**What changed.**
+
+- `PMCP_MAX_SSE_EVENT_SIZE_BYTES` counts for every streamable HTTP server. An event over it closes
+  the connection to that server.
+- Over HTTP, a request on an `initialize` connection that is JSON but no JSON-RPC message gets the error
+  code `-32600`. It was `-32602`. Over stdio, a malformed request with a `method` and an `id` gets
+  `-32600` too. It got no answer.
+- The answer to `initialize` has no empty `experimental` in its `capabilities`.
+
+**What to do.** In a program that reads these answers, accept `-32600` as well as `-32602`. If a server
+sends larger events that you need, set `PMCP_MAX_SSE_EVENT_SIZE_BYTES` to a larger number where the
+gateway starts. If you pinned `mcp` or `httpx2` beside pmcp, allow `mcp>=2.4.1` and `httpx2>=2.10.0`.
+
+**How to verify.** The first call to a streamable HTTP server logs a line with `mcp_sdk=2.4.1` or later
+and `enforcement=supported`.
+
+### First-party Skills need the 8.0.0 manifest pin
+
+**Am I affected?** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`. First-party Skills are off by
+default.
+
+**What changed.** The packaged `gateway-health` skill now says where an address goes if a project
+configures the server. So the SHA-256 of `pmcp/skills/builtin/manifest.json` is another one, as with
+every release. With the pin of 7.1.0, `skills/list` is empty.
+
+**What to do.** Review the files in `pmcp/skills/builtin` of the installed package. Then print the pin
+with the Python environment pmcp is installed in, and export it in the gateway's own environment:
+
+```bash
+"$(uv tool dir)/pmcp/bin/python" -m pmcp.skills.upstream    # a uv tool install
+python3 -m pmcp.skills.upstream                              # a pip install
+systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<printed value>
+systemctl --user restart pmcp
+```
+
+For 8.0.0 it prints `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`.
+
+**How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
+`gateway-health` skill. An empty list usually means that the pin does not match the installed
+version.
+
+## Rolling back to 7.1.0
+
+Install 7.1.0 by its exact version, in the way you installed pmcp, and restart the gateway:
+
+```bash
+uv tool install --force 'pmcp==7.1.0'
+# or, in the environment that has pmcp:
+pip install 'pmcp==7.1.0'
+uv pip install 'pmcp==7.1.0'
+# then
+systemctl --user restart pmcp
+pmcp --version
+```
+
+Where a client or service runs `uvx pmcp` with a later version, write `uvx pmcp@7.1.0` and restart it.
+With `uv tool`, that version then stays pinned. To upgrade again, run
+`uv tool install --force --python 3.12 pmcp`.
+
+### Undo what you changed for 8.0
+
+What you configured, approved or stored works in 7.1.0 as it is, except the Skills pin. "Reverse:"
+means there is something to do before you restart on 7.1.0.
+
+<!-- rollback-table -->
+| Section | On 7.1.0 |
+|---|---|
+| [pmcp needs Python 3.12 or newer](#pmcp-needs-python-312-or-newer) | Safe on 7.1.0: it runs on Python 3.12 and newer too. |
+| [A project's `.env` files count less beside your own settings and keys](#a-projects-env-files-count-less-beside-your-own-settings-and-keys) | Safe on 7.1.0: what you exported, stored or wrote in an entry can stay. An address in a project's `.env` files counts again for every server, for some before the one you stored. |
+| [The container image and checkouts get MCP Python SDK 2.4.1](#the-container-image-and-checkouts-get-mcp-python-sdk-241) | Safe on 7.1.0: it runs with this SDK too. An image or checkout of 7.1.0 has the older one again. |
+| [First-party Skills need the 8.0.0 manifest pin](#first-party-skills-need-the-800-manifest-pin) | Reverse: 7.1.0 has its own pin, `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
+
+
 # Upgrading from 7.0 to 7.1
 
 pmcp 7.1.0 sets clearer limits between your own files and those of a project. **You are affected
@@ -12,22 +280,25 @@ Everyone else can upgrade without any of the steps below, unless you use a `regi
 recommended. The [CHANGELOG](CHANGELOG.md) has every change. If you run an older version, start with
 the table in [the guide for 7.0](#which-guides-you-need-for-70).
 
+**The commands in this guide now use 8.0.0 or later,** and 7.x gets no more fixes. So do steps 1 and 2
+here, then the [checklist for 8.0](#upgrade-checklist-for-80). You install once.
+
 ## What to do for 7.1
 
 1. **See which servers are affected.** In the directory of each project whose file you approved,
    run the new version once, without installing it:
 
    ```bash
-   uvx pmcp@7.1.0 secrets check
-   uvx pmcp@7.1.0 trust approve --dry-run .pmcp/manifest.yaml
+   uvx --python 3.12 pmcp@8.0.0 secrets check
+   uvx --python 3.12 pmcp@8.0.0 trust approve --dry-run .pmcp/manifest.yaml
    ```
 
    If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before each command.
 
-   The first lists, under `unavailable_servers`, each server that 7.1.0 does not start, and what to
-   do. It names one missing value per server at a time, so run it again after step 2. The second,
+   The first lists, under `unavailable_servers`, each server that this version does not start, and
+   what to do. It names one missing value per server at a time, so run it again after step 2. The second,
    for a project that has this file, approves nothing. It says `your own config has one` for each
-   server that 7.1.0 starts as your own file has it, without what the project's file adds. Both
+   server that pmcp starts as your own file has it, without what the project's file adds. Both
    look at the variables of your shell, not at those of the gateway's service.
 
 2. **Correct them:**
@@ -41,13 +312,14 @@ the table in [the guide for 7.0](#which-guides-you-need-for-70).
    7.0.0 accepts all of this too, so you can do it before the upgrade.
    [The README](README.md#a-server-that-a-project-configures) has the rules in full.
 
-3. **Install 7.1.0** as [the guide for 7.0](#install-700) says, and restart the gateway. To stay on
-   7.0 for now, pin `pmcp==7.0.0`. Check that `pmcp --version` prints `pmcp 7.1.0` or later.
+3. **Install the new version** as [the guide for 8.0](#install-800) says, and restart the gateway. To
+   stay on 7.0 for now, pin `pmcp==7.0.0`. Check that `pmcp --version` prints `pmcp 7.1.0` or later.
 
 4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
    release: the packaged `gateway-health` skill explains `own_command_line`. Review the files, then
    [print the pin and export it](#first-party-skills-need-the-700-manifest-pin). For 7.1.0 it is
-   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`.
+   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. 8.0.0 has
+   [another one](#first-party-skills-need-the-800-manifest-pin).
 
 Two more things, for few people:
 
@@ -71,7 +343,7 @@ systemctl --user restart pmcp
 pmcp --version
 ```
 
-Where a client or service runs `uvx pmcp@7.1.0`, write `uvx pmcp@7.0.0`. What you did in step 2 can
+Where a client or service runs `uvx pmcp` with a later version, write `uvx pmcp@7.0.0`. What you did in step 2 can
 stay. Three things are as before again:
 
 - The variables and arguments of your own `~/.pmcp/manifest.yaml` reach a server that a project
@@ -80,50 +352,6 @@ stay. Three things are as before again:
   needs a [key of the project](#a-project-that-configures-a-server-gives-it-the-key).
 - 7.0.0 has its own Skills pin,
   `9ed8b325394b7de92ec5ae265c470e3e31d1fcdb736d8a947ff8cb6e2e3d496e`.
-
-## Unreleased (after 7.1.0)
-
-This is on `main` and in no release yet. Some installations of 7.x cannot take it as they are, so it
-belongs in a new major version.
-
-### pmcp needs Python 3.12 or newer
-
-**Am I affected?** You are if pmcp runs on Python 3.10 or 3.11, for example the system Python of
-Debian 12 or Ubuntu 22.04. To see which one it is, run the line for your installation:
-
-```bash
-"$(uv tool dir)/pmcp/bin/python" --version    # a uv tool install
-python3 --version                              # a pip install, in its environment
-```
-
-If you start pmcp with `uvx pmcp`, you are affected when the computer has only an older Python: uv
-uses the one it finds, and the last pmcp that runs on it.
-
-**What changed.** pmcp 7.x also runs on 3.10 and 3.11; the next major version does not. Nothing
-tells you: on an older Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp` and `uvx pmcp`
-report no error and stay on the last 7.x, which gets no more fixes.
-
-**What to do.** For a uv tool, install it again with a newer Python. uv downloads one if you have
-none:
-
-```bash
-uv tool install --python 3.12 pmcp
-```
-
-Where a client or service runs `uvx pmcp`, name the Python there. uv downloads this one too:
-
-```bash
-uvx --python 3.12 pmcp
-```
-
-For pip, make a new environment with Python 3.12 or newer and install pmcp there. If a service or a
-client starts pmcp by its path, give it the new path. Your configuration, approvals and stored keys
-stay as they are. You can do all this before the upgrade: 7.x runs on 3.12 too.
-
-**How to verify.** Restart the gateway. `pmcp --version`, or `uvx --python 3.12 pmcp --version`,
-prints the new version, and the command at the top prints Python 3.12 or newer.
-
-To stay on 7.x for now, pin a version below 8.
 
 
 # Upgrading from 6.x to 7.0
@@ -134,11 +362,12 @@ a server that a project configures gets its key from that project, no longer fro
 Skills, you can upgrade without any other step. If you work with project files, the upgrade is
 recommended.
 
-**The install commands in this guide now install 7.1.0 or later.** So read the
-[guide for 7.1](#upgrading-from-70-to-71) too. It is short, and most people are not affected.
+**The install commands in this guide now install 8.0.0 or later.** So read the
+[guide for 7.1](#upgrading-from-70-to-71) and the [guide for 8.0](#upgrading-from-7x-to-80) too. They need Python 3.12 or newer. On an
+older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
 
-This file has four guides: [the one for 7.1](#upgrading-from-70-to-71), this one, the
-[5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
+This file has five guides: [the one for 8.0](#upgrading-from-7x-to-80),
+[the one for 7.1](#upgrading-from-70-to-71), this one, the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
 [4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
 CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four questions:
 **Am I affected?**, **What changed**, **What to do**, and **How to verify**. The
@@ -148,33 +377,33 @@ CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four 
 
 | You run now | Read and do, in this order |
 |---|---|
-| 7.0.0 | Not this guide: read [the one for 7.1](#upgrading-from-70-to-71) |
-| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70), then [the guide for 7.1](#what-to-do-for-71) |
+| 7.0.0 or 7.1.0 | Not this guide: read [the table for 8.0](#which-guides-you-need-for-80) |
+| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70), then steps 1 and 2 of [the guide for 7.1](#what-to-do-for-71) and the [checklist for 8.0](#upgrade-checklist-for-80). You install once |
 | a build from `main` after 6.0.0 | The same. You may have done some of the steps already |
-| 5.0.0 | The guides for 6.0, 7.0 and 7.1, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 5.0.0 | The guides for 6.0, 7.0, 7.1 and 8.0, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 4.0.0 or 4.0.1 | All guides in this file, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
 
 ### From 4.x or 5.x to 7.0
 
-You can install the newest version, 7.1.0, in one step. Do the steps of each guide that applies:
+You can install the newest version, 8.0.0, in one step. Do the steps of each guide that applies:
 
 1. Before the install: from 4.x, the steps that the [4.x to 5.0 guide](#before-you-install) lists.
    Its commands that name 5.0.0 work as they stand, and later versions keep what they save. Then
    the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60) and
-   [Before you upgrade to 7.0](#before-you-upgrade-to-70), and steps 1 and 2 of
-   [the guide for 7.1](#what-to-do-for-71).
-2. Install and restart once, as [Install 7.0.0](#install-700) says, and store the
+   [Before you upgrade to 7.0](#before-you-upgrade-to-70), steps 1 and 2 of
+   [the guide for 7.1](#what-to-do-for-71), and [Before you upgrade to 8.0](#before-you-upgrade-to-80).
+2. Install and restart once, as [Install 8.0.0](#install-800) says, and store the
    [second variable](#install-600) that four servers need since 6.0.0.
 3. After it: the last steps of the [guide for 5.0](#after-the-upgrade), if you come from 4.x, and
    those [for 6.0](#after-the-upgrade-to-60). Take the Skills pin from
-   [the guide for 7.1](#what-to-do-for-71).
+   [the guide for 8.0](#first-party-skills-need-the-800-manifest-pin).
 
 To go back later, use the rollback section for the version you had:
 [5.0.0](#rolling-back-to-500) or [4.0.1](#rolling-back-to-401). For 4.0.1, first do what the
 [table for 5.0.0](#undo-what-you-changed-for-60) says, because 4.0.1 behaves in the same way. What
-you did for 7.0 can stay. Only the Skills pin is another one for each version: the section gives it.
+you did for 7.0 and later can stay. Only the Skills pin is another one for each version: the section gives it.
 
 ## Upgrade checklist for 7.0
 
@@ -184,8 +413,8 @@ you did for 7.0 can stay. Only the Skills pin is another one for each version: t
    run the new version once, without installing it:
 
    ```bash
-   uvx pmcp@7.1.0 secrets check
-   uvx pmcp@7.1.0 trust approve --dry-run .mcp.json
+   uvx --python 3.12 pmcp@8.0.0 secrets check
+   uvx --python 3.12 pmcp@8.0.0 trust approve --dry-run .mcp.json
    ```
 
    The first lists, under `unavailable_servers`, each server that this version does not start, with
@@ -212,7 +441,7 @@ you did for 7.0 can stay. Only the Skills pin is another one for each version: t
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.1.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 6.x for now, use `uv tool install --force 'pmcp<7'`, `pip install 'pmcp<7'`,
    `uv pip install 'pmcp<7'` or `uvx pmcp@6.0.0`, and pin `pmcp<7` in any requirements file or
@@ -373,9 +602,10 @@ through a chat client, and use none of the servers in
 [this table](#catalog-servers-get-more-of-your-stored-values) and no first-party Skills, you can
 upgrade without any other step.
 
-**The install commands in this guide now install 7.1.0 or later.** So read the
+**The install commands in this guide now install 8.0.0 or later.** So read the
 [guide for 7.0](#upgrading-from-6x-to-70) too. It says how to
-[do both in one step](#from-4x-or-5x-to-70).
+[do all in one step](#from-4x-or-5x-to-70). They need Python 3.12 or newer. On an
+older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
 
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for 6.0.0, in the same
 order. Each one answers four questions: **Am I affected?**, **What changed**, **What to do**, and
@@ -385,7 +615,7 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
 
 | You run now | Read and do, in this order |
 |---|---|
-| 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60), then the one [for 7.0](#upgrade-checklist-for-70) |
+| 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60), then the later guides, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | a build from `main` after 5.0.0 | The same. You may have done some of the steps already |
 | 6.0.0 | Not this guide: read [the one for 7.0](#upgrading-from-6x-to-70) |
 | 4.0.0 or 4.0.1 | All guides in this file, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
@@ -431,7 +661,7 @@ You can install the newest version in one step, but every guide in between appli
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.1.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
    `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
@@ -673,9 +903,10 @@ allow each one, and a gateway over HTTP without a login serves only the computer
 it runs on. Some keys have a new name, and some settings that were ignored now
 stop the start.
 
-**The install commands in this guide now install 7.1.0 or later.** So read the
+**The install commands in this guide now install 8.0.0 or later.** So read the
 guides [for 6.0](#upgrading-from-5x-to-60) and [for 7.0](#upgrading-from-6x-to-70)
-too. The last one says how to [do all in one step](#from-4x-or-5x-to-70).
+too. The last one says how to [do all in one step](#from-4x-or-5x-to-70). They need Python 3.12 or newer. On an
+older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
 
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for
 5.0.0, in the same order. Each one answers four questions: **Am I affected?**,
@@ -869,7 +1100,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@7.1.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not

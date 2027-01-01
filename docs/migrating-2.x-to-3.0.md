@@ -3,7 +3,7 @@
 > **Archived guide.** This is the 2.x → 3.0 upgrade guide, last extended for
 > 3.1.0, with short notes where a later release changed something. To upgrade
 > from 3.x to 4.0, read the [3.x → 4.0 guide](migrating-3.x-to-4.0.md), and
-> after it [MIGRATING.md](../MIGRATING.md) for 5.0, 6.0, 7.0 and 7.1.
+> after it [MIGRATING.md](../MIGRATING.md) for 5.0, 6.0, 7.0, 7.1 and 8.0.
 
 pmcp 3.0.0 is a major release because it refuses things 2.7.3 accepted. Most
 of the changes come from the v13 trust boundary described in
