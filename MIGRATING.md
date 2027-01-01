@@ -27,16 +27,19 @@ the line.
 
 ## `npx` gets the login that your `.npmrc` names
 
-**Am I affected?** You are if your `~/.npmrc` takes the login for a registry from an exported variable
-other than `NPM_TOKEN` or `NODE_AUTH_TOKEN`, such as `_authToken=${CI_JOB_TOKEN}`, and a server that
-`npx` starts has its address from a project's `.env` or `.env.pmcp`. In 8.1, `npx` did not see that
-variable, and could not get a package that needs the login. Now `npx` gets it. The server does not,
-nor does an install script of its package.
+**Am I affected?** You are if your `~/.npmrc` takes the login for a registry from an exported
+variable other than `NPM_TOKEN` or `NODE_AUTH_TOKEN`, in a line that starts with `//`, such as
+`//registry.example.com/:_authToken=${CI_JOB_TOKEN}`, and a server that `npx` starts has its address
+from a project's `.env` or `.env.pmcp`. In 8.1, `npx` did not see that variable, and could not get a
+package that needs the login. Now `npx` gets it. The server does not, nor does an install script of
+its package.
 
 **What to do.** Nothing. If you exported the token as `NPM_TOKEN` for 8.1, or wrote it into `~/.npmrc`,
 that still works. Keep it so if you use Windows or an `npx` of a version manager that starts another
 one, such as that of asdf or volta, or if a project's `.mcp.json` or `.pmcp/manifest.yaml` configures
-the server: `npx` does not get the variable there.
+the server: `npx` does not get the variable there. Nor does it get one that another line of `~/.npmrc`
+or an exported `npm_config_*` variable also names, such as in the address of `registry` or
+`https-proxy`: npm would give that setting to the server. Name the variable only in the login line.
 
 **How to verify.** In the project's directory, the line of `pmcp doctor` for the server ends with
 `npx itself gets CI_JOB_TOKEN`. pmcp's log has the same line.

@@ -16,10 +16,13 @@ Only a command that asks for a package of the registry is started this way: with
 the directory, and ``npx ./my-server`` names it.
 
 npm signs in to a registry with what the user's ``~/.npmrc`` says, and that may name
-an exported variable: ``_authToken=${CI_JOB_TOKEN}``. Where the server does not
+an exported variable: ``//host/:_authToken=${CI_JOB_TOKEN}``. Where the server does not
 inherit that variable, npx gets it from here all the same (:func:`npm_login`).
 ``_npx_start.js`` lets npm look it up, and npm passes it to no process it starts:
-not to the server, nor to a package's install script.
+not to the server, nor to a package's install script. That is so for the settings of one
+registry, whose lines start with ``//``. npm passes most others on, filled in, such as
+the address in ``registry=https://user:${CI_JOB_TOKEN}@host``, so a variable that is
+also anywhere else in the settings is not passed.
 """
 
 from __future__ import annotations
@@ -280,11 +283,36 @@ def _node_options_from(text: str, start: Path) -> str:
     return text if moved == parts else " ".join(map(_quoted, moved))
 
 
-def _named_in_users_settings(env: Mapping[str, str]) -> set[str]:
-    """The variables that the user's own npm settings name: those of ``~/.npmrc``, or
-    of the file that ``npm_config_userconfig`` names. None if npm would read a file with
-    a relative path: that is one of the start directory. Nor if the home directory is in a
-    checkout."""
+def _only_in_logins(text: str) -> set[str]:
+    """The variables that npm settings take a login from, and nothing else.
+
+    npm keeps a setting to itself if its key starts with ``//``. Its parser ends a line
+    at CR or LF, and the key at the first ``=``. What is not surely such a line counts
+    as one that is passed on: a comment after a value, a key in quotes. A section makes
+    other settings of its lines, and a backslash can hide a name in any but these.
+    """
+    logins: set[str] = set()
+    others: set[str] = set()
+    for line in re.split(r"[\r\n]+", text):
+        line = line.strip(" \t")
+        if line.startswith(("#", ";")):
+            continue
+        key, _, value = line.partition("=")
+        if line.startswith("//"):
+            logins.update(_NAMED.findall(value))
+            others.update(_NAMED.findall(key))
+        elif line.startswith("[") or "\\" in line:
+            return set()
+        else:
+            others.update(_NAMED.findall(line))
+    return logins - others
+
+
+def _logins_in_users_settings(env: Mapping[str, str]) -> set[str]:
+    """The variables that only the logins of the user's own npm settings name: those of
+    ``~/.npmrc``, or of the file that ``npm_config_userconfig`` names. None if npm would
+    read a file with a relative path: that is one of the start directory. Nor if the home
+    directory is in a checkout."""
     given = [(k.lower(), v) for k, v in env.items() if v]
     files = {v for k, v in given if k == "npm_config_userconfig"}
     others = [v for k, v in given if k == "npm_config_globalconfig"]
@@ -304,7 +332,7 @@ def _named_in_users_settings(env: Mapping[str, str]) -> set[str]:
         return set()
     if len(text) > _MAX_SETTINGS:
         return set()
-    return set(_NAMED.findall(text.decode("utf-8", "replace")))
+    return _only_in_logins(text.decode("utf-8", "replace"))
 
 
 def _is_npms_own(command: str, env: Mapping[str, str]) -> bool:
@@ -331,14 +359,17 @@ def npm_login(
     withheld: Mapping[str, str],
 ) -> dict[str, str]:
     """Which of the variables *withheld* from a server, which are not in *env*, its
-    npx gets all the same: those that the user's own npm settings name."""
+    npx gets all the same: those that a login in the user's own npm settings names."""
     if not withheld or cwd is not None or not asks_the_registry(argv):
         return {}
     if any(argument.partition("=")[0] in _SETTINGS for argument in argv):
         return {}
-    # npm passes its options on to the server, filled in.
-    said = {name for argument in argv for name in _NAMED.findall(argument)}
-    names = (_named_in_users_settings(env) & withheld.keys()) - said
+    # npm passes its options on to the server, filled in, and its variables are options.
+    options = [
+        f"{k}={v}" for k, v in env.items() if k.lower().startswith("npm_config_")
+    ]
+    said = {name for text in (*argv, *options) for name in _NAMED.findall(text)}
+    names = (_logins_in_users_settings(env) & withheld.keys()) - said
     if not names or not _is_npms_own(argv[0], env):
         return {}
     return {name: withheld[name] for name in sorted(names)}

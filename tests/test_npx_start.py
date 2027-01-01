@@ -35,7 +35,7 @@ from pmcp.manifest.npm_resolver import NpmResolver
 from pmcp.npx_start import (
     _PRELOAD,
     NpxStartError,
-    _named_in_users_settings,
+    _logins_in_users_settings,
     _node_options,
     asks_the_registry,
     npm_login,
@@ -702,7 +702,7 @@ async def test_real_npx_signs_in_and_its_server_does_not_get_the_login(
     assert seen["cwd"] == str(job.project) and "POSTGRES_URL" in seen["names"]
     assert logins == {"Bearer fake-login"}
     assert re.search(r"does not get [\w, ]*\bCI_JOB_TOKEN, [\w, ]* from", caplog.text)
-    assert "npx itself gets CI_JOB_TOKEN, which your own npm settings" in caplog.text
+    assert "npx itself gets CI_JOB_TOKEN, for a login line of your own" in caplog.text
     assert "fake-login" not in caplog.text
 
 
@@ -716,6 +716,44 @@ async def test_an_install_script_does_not_get_the_login(
     _seen, logins = await _started(job, _postgres(job, "srv-script"))
     assert logins == {"Bearer fake-login"}
     assert "fake-login" not in out.read_text() and "POSTGRES_URL" in out.read_text()
+
+
+@real
+@pytest.mark.parametrize("package", ["srv", "srv-script"])
+@pytest.mark.parametrize("setting", ["registry", "https-proxy", "//r.example/:x=1\nca"])
+@pytest.mark.parametrize("file", ["users", "global"])
+async def test_a_setting_that_npm_passes_on_does_not_have_the_login(
+    job: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    file: str,
+    setting: str,
+    package: str,
+) -> None:
+    """npm gives most settings, filled in, to what it starts. So a variable in one of
+    them is not for npx, also if a login names it too. What npm's global file names is
+    not known before; it is taken out of what npm starts."""
+    out = job.tmp / "script.json"
+    monkeypatch.setenv("FAKE_SCRIPT_OUT", str(out))
+    monkeypatch.setenv("npm_config_dangerously_allow_all_scripts", "true")  # npm 12
+    monkeypatch.setenv("npm_config_noproxy", "127.0.0.1")
+    address = job.users.url.replace("//", "//u:${CI_JOB_TOKEN}@")
+    line = f"{setting}={address}\n"
+    settings = job.home / ".npmrc"
+    signs_in = file == "global"
+    if signs_in:
+        _first, login = settings.read_text().splitlines()
+        settings.write_text(f"{login}\n")
+        others = f"registry={job.users.url}\n" if setting != "registry" else ""
+        (job.tmp / "npmrc").write_text(others + line)
+        monkeypatch.setenv("npm_config_globalconfig", str(job.tmp / "npmrc"))
+    else:
+        settings.write_text(settings.read_text() + line)
+    seen, logins = await _started(job, _postgres(job, package))
+    assert ("Bearer fake-login" in logins) is signs_in
+    name = f"npm_config_{setting.split()[-1].replace('-', '_')}"
+    assert (name in seen["names"]) is not signs_in
+    if package == "srv-script":
+        assert "fake-login" not in out.read_text()
 
 
 _SHELL = '#!/bin/sh\nexec %s "$@"\n'
@@ -766,6 +804,33 @@ def test_no_process_of_npx_gets_the_login(tmp_path: Path, name: str) -> None:
         assert run.stdout == "fake-login,false,2,2\n", run.stderr
     else:  # its `npx` needs the other variables, which are no secret
         assert run.stdout.startswith(",true,") and "fake-login" not in run.stdout
+
+
+@real
+def test_what_npm_sets_with_a_login_in_it_is_left_out(tmp_path: Path) -> None:
+    """Also as an address has it. Not what was there before, nor a path."""
+    program = tmp_path / "npx-cli.js"
+    program.write_text(
+        "const c = require('child_process'), e = process.env\n"
+        "e.npm_config_registry = new URL(`http://u:${e.A_LOGIN}@r.example`).href\n"
+        "e.npm_config_proxy = `http://u:${e.A_LOGIN}@r.example`\n"
+        "e.npm_config_cache = `/home/${e.A_NAME}/.npm`; e.npm_config_x = 'x'\n"
+        "const o = { stdio: ['ignore', 1, 2] }\n"
+        "c.spawn('env', [], o).on('exit', () => c.spawn('env', o).on('exit', () =>\n"
+        "  c.spawn('env', [], { ...o, env: { ...e, OWN: e.A_LOGIN } })))\n"
+    )
+    env = {
+        "PATH": os.environ["PATH"],
+        "GIVEN": "someone",
+        "PMCP_START_DIRECTORY": str(tmp_path),
+        "PMCP_START_NPM_LOGIN": json.dumps({"A_LOGIN": "a{b%7Dü", "A_NAME": "someone"}),
+        "NODE_OPTIONS": f"--require {_PRELOAD}",
+    }
+    node = str(shutil.which("node"))
+    run = subprocess.run([node, str(program)], env=env, capture_output=True, text=True)
+    left = [line for line in run.stdout.splitlines() if not line.startswith("PATH=")]
+    each = {"GIVEN=someone", "npm_config_cache=/home/someone/.npm", "npm_config_x=x"}
+    assert len(left) == 9 and {*left} == each, run.stderr
 
 
 def _npms_own(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -830,6 +895,9 @@ def test_a_start_that_gets_no_login(
     assert not gets(config)
     # npm writes its options to the variables of the server, filled in.
     assert not gets(_postgres(job, "--registry=https://${CI_JOB_TOKEN}@r.example", "a"))
+    monkeypatch.setenv("NPM_CONFIG_PROXY", "http://u:${CI_JOB_TOKEN}@r.example")
+    assert not gets(_postgres(job))
+    monkeypatch.delenv("NPM_CONFIG_PROXY")
     for option in ("--prefix=/x", "--userconfig=/x/.npmrc", "--globalconfig=/x/npmrc"):
         assert not gets(_postgres(job, option, "srv"))
     # A project could choose another npm, or other settings for it.
@@ -871,21 +939,38 @@ def test_a_stored_or_reserved_name_is_not_for_npx(
     assert only_for_npx(_postgres(job), names) == {}
 
 
+_LINE = "//r.example/:_authToken=${CI_JOB_TOKEN}"
+
+
 @posix
 @pytest.mark.parametrize(
     ("text", "named"),
     [
         ("//r.example/:_authToken=${CI_JOB_TOKEN}", True),
         ("//r.example/:_authToken=${CI_JOB_TOKEN?}", True),
-        ("registry=https://u:${CI_JOB_TOKEN}@r.example/${OTHER}/", True),
+        ('\t//${HOST}/:_authToken = "${CI_JOB_TOKEN}"', True),
+        (f"{_LINE}\r# ca=${{CI_JOB_TOKEN}}\r\n ;ca=${{CI_JOB_TOKEN}}", True),
+        (f"{_LINE}\nregistry=https://${{HOST}}/", True),
+        # npm passes these on, filled in, or that is not sure.
+        ("registry=https://u:${CI_JOB_TOKEN}@r.example/", False),
+        (f"{_LINE}\nhttps-proxy=http://u:${{CI_JOB_TOKEN}}@r.example/", False),
+        (f"{_LINE}\rca[]=${{CI_JOB_TOKEN}}", False),
+        (f"{_LINE}\n'registry'=${{CI_JOB_TOKEN?}}", False),
+        (f"{_LINE}\n${{CI_JOB_TOKEN}}=x", False),
+        (f'{_LINE}\nregistry="https://u:\\u0024{{CI_JOB_TOKEN}}@r.example/"', False),
+        (f"{_LINE}\nregistry=https://r.example/ ; ${{CI_JOB_TOKEN}}", False),
+        (f"{_LINE}\n@x:registry=https://u:${{CI_JOB_TOKEN}}@r.example/", False),
+        ("//${CI_JOB_TOKEN}/:_authToken=${CI_JOB_TOKEN}", False),
+        (f"[x]\n{_LINE}", False),
+        ("_authToken=${CI_JOB_TOKEN}", False),
         ("//r.example/:_authToken=$CI_JOB_TOKEN", False),
         ("//r.example/:_authToken=${CI_JOB_TOKEN-x}", False),  # not npm's
         ("//r.example/:_authToken=${OTHER}", False),
-        ("${CI_JOB_TOKEN}" + "#" * (1024 * 1024), False),
+        (_LINE + "#" * (1024 * 1024), False),
         (None, False),
     ],
 )
-def test_which_variables_the_settings_name(
+def test_which_variables_are_only_in_a_login(
     job: SimpleNamespace, text: str | None, named: bool
 ) -> None:
     """Of the user's file, or the one that the user's own variable names."""
@@ -894,18 +979,18 @@ def test_which_variables_the_settings_name(
         if text is not None:
             path.write_text(text)
     expected = {"CI_JOB_TOKEN"} if named else set()
-    assert _named_in_users_settings({}) & {"CI_JOB_TOKEN"} == expected
+    assert _logins_in_users_settings({}) & {"CI_JOB_TOKEN"} == expected
     (job.home / ".npmrc").unlink(missing_ok=True)
-    assert _named_in_users_settings({}) == set()
+    assert _logins_in_users_settings({}) == set()
     for other in ("~/other", str(job.home / "other")):
         env = {"NPM_CONFIG_USERCONFIG": other}
-        assert _named_in_users_settings(env) & {"CI_JOB_TOKEN"} == expected
+        assert _logins_in_users_settings(env) & {"CI_JOB_TOKEN"} == expected
     # In the directory pmcp runs in: a project's. Nor if npm has two to choose from.
-    assert _named_in_users_settings({"npm_config_userconfig": ".npmrc"}) == set()
+    assert _logins_in_users_settings({"npm_config_userconfig": ".npmrc"}) == set()
     globals_ = {"npm_config_globalconfig": "etc/npmrc"}
-    assert _named_in_users_settings({**env, **globals_}) == set()
+    assert _logins_in_users_settings({**env, **globals_}) == set()
     env["npm_config_userconfig"] = "/x"
-    assert _named_in_users_settings(env) == set()
+    assert _logins_in_users_settings(env) == set()
 
 
 @posix
@@ -913,29 +998,29 @@ def test_settings_that_are_no_file_name_nothing(job: SimpleNamespace) -> None:
     settings = job.home / ".npmrc"
     settings.unlink()
     os.mkfifo(settings)  # a plain read would wait for a writer
-    assert _named_in_users_settings({}) == set()
+    assert _logins_in_users_settings({}) == set()
     writer = os.open(settings, os.O_RDWR)
     try:
-        os.write(writer, b"${CI_JOB_TOKEN}")
-        assert _named_in_users_settings({}) == set()
+        os.write(writer, _LINE.encode())
+        assert _logins_in_users_settings({}) == set()
     finally:
         os.close(writer)
     settings.unlink()
     settings.mkdir()
-    assert _named_in_users_settings({}) == set()
+    assert _logins_in_users_settings({}) == set()
 
 
 @posix
 def test_the_settings_of_a_home_in_a_checkout_name_nothing(
     job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _named_in_users_settings({}) == {"CI_JOB_TOKEN"}
+    assert _logins_in_users_settings({}) == {"CI_JOB_TOKEN"}
     (job.project / ".git").mkdir()
     home = job.project / "home"
     home.mkdir()
-    (home / ".npmrc").write_text("x=${CI_JOB_TOKEN}")
+    (home / ".npmrc").write_text(_LINE)
     monkeypatch.setenv("HOME", str(home))
-    assert _named_in_users_settings({}) == set()
+    assert _logins_in_users_settings({}) == set()
 
 
 def test_the_preload_is_shipped_beside_the_module() -> None:

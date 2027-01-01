@@ -2110,7 +2110,7 @@ def _npx_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
     if not login:
         return ""
     names = ", ".join(map(display_safe, login))
-    return f". npx itself gets {names}, which your own npm settings name"
+    return f". npx itself gets {names}, for a login line of your own npm settings"
 
 
 def only_for_npx(
