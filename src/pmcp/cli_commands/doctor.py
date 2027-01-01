@@ -27,6 +27,7 @@ from pmcp.credential_state import (
 )
 from pmcp.provision_gate import operator_safe
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
+from pmcp.validation import is_key_name
 
 
 if TYPE_CHECKING:
@@ -1070,7 +1071,7 @@ def collect_credential_sources(
             try:
                 value = (
                     cast("SourcedValue | None", find(key))
-                    if decides
+                    if decides and (is_key_name(key) or not only_keys)
                     else credential_as_set(key, root=project_root)
                 )
             except CredentialUnavailableError as exc:

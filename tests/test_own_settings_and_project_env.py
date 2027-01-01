@@ -31,6 +31,7 @@ from pmcp.manifest.installer import (
     check_api_key,
 )
 from pmcp.manifest.loader import load_manifest
+from pmcp.project_file_listing import list_project_file
 from pmcp.types import ResolvedServerConfig
 from pmcp.validation import is_key_name
 from tests.test_further_vars import (  # noqa: F401 - `box` is a fixture
@@ -495,18 +496,80 @@ def test_a_projects_own_command_gets_the_projects_address(
     assert argv == ["--projects"] and child["GRAFANA_URL"].startswith("projects-")
 
 
-def test_a_server_that_a_project_configures_gets_the_exported_key(
-    box: Box, approve_project_file: Any
+@pytest.mark.parametrize("name", KEYS)
+def test_a_server_that_a_project_configures_gets_no_address_either(
+    box: Box, approve_project_file: Any, name: str
 ) -> None:
-    """The user approved that file, and pmcp tells them to export the key."""
-    _project_entry(box, approve_project_file, "grafana", {"args": ["--projects"]})
-    _projects(box, "GRAFANA_URL")
-    _have(box, "exported", KEYS["grafana"])
-    loaded = _resolved(box, "grafana")
+    """Beside an exported key. The file is approved, a later ``.env`` is not."""
+    _project_entry(box, approve_project_file, name, {"args": ["--projects"]})
+    _projects(box, *(n for n in _all_names(name) if n != KEYS[name]))
+    assert CATALOG[name].env_var in _given(box, name)
+    _have(box, "exported", KEYS[name])
+    loaded = _resolved(box, name)
     for config in (loaded, with_current_credential(loaded, box.project)[0]):
         env = config.config.env or {}  # type: ignore[union-attr]
-        assert env["GRAFANA_URL"].startswith("projects-")
-        assert env[KEYS["grafana"]] == SECRET
+        given = {key for key, value in env.items() if value.startswith("projects-")}
+        assert given == ({"SNOWFLAKE_PAT"} if name == "snowflake" else set())
+        assert env[KEYS[name]] == SECRET
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_the_answers_for_a_server_that_a_project_configures(
+    box: Box, approve_project_file: Any, stored: bool
+) -> None:
+    """Also if the user stored another address, which is not for it."""
+    _have(box, "exported", KEYS["grafana"])
+    _projects(box, "GRAFANA_URL")
+    if stored:
+        box.store(GRAFANA_URL="http://users.example")
+    _project_entry(box, approve_project_file, "grafana", {"args": ["--projects"]})
+    server = {"server_name": "grafana"}
+    call = {**server, "env_var": "GRAFANA_URL", "credential": "http://x.example"}
+    answers = box.run(
+        ("connect_server", server),
+        ("restart_server", server),
+        ("provision", server),
+        ("auth_connect", {**call, "scope": "project"}),
+        ("auth_connect", {**call, "scope": "user"}),
+    )
+    assert box.spawns() == []
+    for answer in answers:
+        text = _text(answer)
+        assert not answer.ok and "write GRAFANA_URL in the env of" in text, text
+        assert "secrets set GRAFANA_URL" not in text
+    said = [t for *_, t in collect_credential_sources(box.project) if "GRAFANA_U" in t]
+    report = _check(box)
+    if stored:
+        assert "write GRAFANA_URL in the env of" in said[0]
+        step = report["unavailable_servers"]["grafana"]["next_step"]
+        assert "write GRAFANA_URL in the env of" in step
+    else:
+        assert said == [f"server 'grafana': GRAFANA_URL: {NOT_BESIDE_YOURS}."]
+        assert report["missing_keys"] == ["GRAFANA_URL"]
+
+
+@pytest.mark.parametrize("args", [[], ["--projects"]])
+def test_the_approval_does_not_call_the_projects_value_stored(
+    box: Box, args: list[str]
+) -> None:
+    _have(box, "exported", KEYS["snowflake"])
+    _projects(box, "SNOWFLAKE_PAT", "SNOWFLAKE_ACCOUNT")
+    file = box.project / ".mcp.json"
+    file.write_text(json.dumps({"mcpServers": {"snowflake": {"args": args}}}))
+    text = "\n".join(list_project_file(file.read_bytes(), file))
+    assert "gets SNOWFLAKE_PAT from the project's .env files" in text
+    assert "SNOWFLAKE_ACCOUNT" not in text
+
+
+def test_the_approval_says_what_does_not_help(box: Box) -> None:
+    _have(box, "exported", KEYS["grafana"])
+    box.store(GRAFANA_URL="http://users.example")
+    file = box.project / ".mcp.json"
+    entry = {"args": ["--projects"]}
+    file.write_text(json.dumps({"mcpServers": {"grafana": entry}}))
+    text = " ".join(list_project_file(file.read_bytes(), file))
+    assert "does not get your stored GRAFANA_URL" in text
+    assert "but not an address that an exported key goes to:" in text
 
 
 @pytest.mark.parametrize("how", ["exported", "stored"])

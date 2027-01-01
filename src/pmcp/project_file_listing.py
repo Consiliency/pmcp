@@ -18,6 +18,7 @@ from typing import Any
 import httpx2
 
 from pmcp.config.loader import (
+    NOT_BESIDE_YOURS,
     listed_for,
     load_configs,
     manifest_server_to_config,
@@ -158,7 +159,8 @@ def _keys(
             and not entry.project_decides
         ):
             gets.setdefault(" from your own overlay", []).append(name)
-    kept = [*entry.unused_vars, *(entry.overlay_vars if entry.project_decides else ())]
+    kept = [n for n, why in entry.unused_vars.items() if why != NOT_BESIDE_YOURS]
+    kept += entry.overlay_vars if entry.project_decides else ()
     lines, reason = [], entry.credential_unavailable
     if isinstance(reason, VariableReason) and reason == PROJECT_CONFIGURED:
         kept.insert(0, reason.variable)
@@ -347,7 +349,8 @@ def list_project_file(content: bytes, path: Path) -> list[str]:
         lines += [
             "A server for which a project's file says more than its name does not get what",
             "you stored. Export it where pmcp starts. Its own key, and if that is this",
-            "project's also the rest, can be stored in the project's directory instead:",
+            "project's also the rest, can be stored in the project's directory instead, but",
+            "not an address that an exported key goes to:",
             "  pmcp secrets set NAME --scope project",
         ]
     return [

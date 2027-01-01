@@ -113,6 +113,7 @@ from pmcp.config.loader import (
     project_decides,
     missing_vars,
     mixes_command_lines,
+    has_users_key,
     only_keys_from_project,
     summarize_startup_resolution,
     var_hint,
@@ -128,6 +129,7 @@ from pmcp.credential_state import (
     REASONS,
     VariableReason,
     next_step_for,
+    project_entry_step,
     with_next_step,
 )
 from pmcp.errors import (
@@ -5060,14 +5062,15 @@ class GatewayTools:
         """
         return bool(credential_value(env_var, root=self._project_root))
 
-    @staticmethod
     def _ask_for_key(
-        server_name: str, server: ServerConfig | None, decides: bool
+        self, server_name: str, server: ServerConfig | None, decides: bool
     ) -> str:
         if not decides:
             return f"gateway.auth_connect(server_name='{server_name}')"
         name = credential_storage_key(server) if server else None
         if name and is_address_name(name):  # `auth_connect` may not take it
+            if has_users_key(server_name, self._project_root):
+                return project_entry_step(name)
             return store_hint(name, "project")
         return f"gateway.auth_connect(server_name='{server_name}', scope='project')"
 
@@ -6512,9 +6515,8 @@ class GatewayTools:
             None,
         )
 
-    @staticmethod
     def _missing_key_next_step(
-        config: ResolvedServerConfig, entry: ServerConfig | None
+        self, config: ResolvedServerConfig, entry: ServerConfig | None
     ) -> str:
         """Store the key, or declare that it is not needed.
 
@@ -6523,7 +6525,7 @@ class GatewayTools:
         an MCP config usually has its own.
         """
         name = config.name
-        next_step = GatewayTools._ask_for_key(name, entry, config.project_decides)
+        next_step = self._ask_for_key(name, entry, config.project_decides)
         if config.credential_lookup is None or entry is None:
             return next_step
         if entry.api_key_optional_when and not entry.url:
@@ -8497,6 +8499,8 @@ class GatewayTools:
         if not why and env_var == main and scope != "user" and only_keys:
             if not is_key_name(env_var):
                 why = f"The server does not use {env_var} from a project"
+        if why and decides and only_keys:
+            return f"{why}, so pmcp does not take it. {project_entry_step(env_var)}"
         return why and (
             f"{why}, so pmcp does not take it here. Ask the user to run `pmcp secrets "
             f"set {env_var} --scope {'project' if decides else 'user'}` in their own "

@@ -2699,6 +2699,8 @@ Then run `gateway.refresh`. Until you do, a server whose key is only in your use
 log, `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this
 server", and name the command. The command writes to `.env.pmcp`. A value for the same name in
 `.env` counts before it, so remove an old one, or a sample text, there; a blank one does not matter.
+An address in these files does not count while you export the key that goes to it: see
+[the next part](#your-own-settings-and-a-projects-env-files).
 
 What else your own `~/.pmcp/manifest.yaml` sets for such a server, in `server_env` or `extra_env`,
 does not reach it either. It may be a secret, a limit or an address, so the server does not start
@@ -2743,7 +2745,8 @@ It is also so without any setting if you exported a key that goes to the server'
 `GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`. Of the catalog's servers this concerns `argocd`,
 `clickhouse`, `dbt`, `grafana`, `meilisearch`, `mysql`, `neo4j`, `qdrant` and `snowflake`. A stored
 key, or one in `~/.env`, changes nothing: it is not used beside the project's address. Nor does an
-exported name, ID or limit.
+exported name, ID or limit. With an exported key, this also holds for a server that an approved file
+of the project configures: that file can be approved, a later change of `.env` is not.
 
 - The server's main variable counts as a key if its name ends like one, such as `_TOKEN`, `_KEY`,
   `_SECRET`, `_PASSWORD` or `_PAT`. An address or an ID, such as `GRAFANA_URL`, `MYSQL_HOST` or
@@ -2755,13 +2758,12 @@ exported name, ID or limit.
   and `pmcp doctor` say "in a project's .env files, not used".
 
 To use the value, write it in your own entry, export it where pmcp starts, or run
-`pmcp secrets set NAME --scope user`. For one project only, write the value in the `env` of the
+`pmcp secrets set NAME --scope user`; your store does not count for a server that the project
+configures. For one project only, write the value in the `env` of the
 server's entry in the project's `.mcp.json`, and approve it. The server then gets your key only if it
-is [exported](#a-server-that-a-project-configures). A server without such settings or keys gets
-everything from the project's files as before, and so does one that an approved file of the project
-configures. Write an address without a password in that file: one in `.env` can change without a new
-approval. `gateway.auth_connect` does not take an address in the project scope that the server would
-not use.
+is [exported](#a-server-that-a-project-configures). Do not write an address with a password in that
+file. A server without such settings or keys gets everything from the project's files as before.
+`gateway.auth_connect` does not take an address in the project scope that the server would not use.
 
 #### Servers that need more than one variable
 
