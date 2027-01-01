@@ -2042,8 +2042,9 @@ def withheld_beside_project(
     """What the process of ``config`` does not inherit because a project's ``.env``
     files may say where it connects: the exported variables that look like a key and
     that pmcp's catalog does not name for the server, also not in its instructions for
-    the user. What its entry or an overlay sets is passed all the same. Nothing if the
-    project is the user's home.
+    the user. What its entry or an overlay sets is passed all the same, but not an
+    exported variable (``env_store.passes_exported``). Nothing if the project is the
+    user's home.
     """
     from pmcp.env_store import resolve_project_root
     from pmcp.home_identity import is_home
@@ -2056,7 +2057,7 @@ def withheld_beside_project(
 def keys_beside_address(config: ResolvedServerConfig) -> list[str]:
     """:func:`withheld_beside_project`, whatever the project is. Two configs of one
     server with different answers need a new process."""
-    from pmcp.env_store import exported_key_names
+    from pmcp.env_store import exported_key_names, passes_exported
     from pmcp.manifest.loader import named_variables, shipped_servers
 
     if not projects_addresses(config):
@@ -2064,7 +2065,11 @@ def keys_beside_address(config: ResolvedServerConfig) -> list[str]:
     shipped = shipped_servers().get(config.name)
     passed = {
         *(named_variables(shipped) if shipped else ()),
-        *(_local_env(config) or ()),
+        *(
+            n
+            for n, v in (_local_env(config) or {}).items()
+            if not passes_exported(n, v)
+        ),
     }
     return sorted(exported_key_names() - passed)
 
@@ -2092,11 +2097,66 @@ def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
     )
 
 
+_VARIABLE_IN_TEXT = re.compile(r"\$\{[A-Za-z_][^{}]*\}")
+
+
+def _report_exported_lines(config: ResolvedServerConfig) -> None:
+    """Say in the log, once per server and variable, which ``${...}`` in the ``env``
+    of ``config`` does not give its process an exported variable. Names, no value.
+    What pmcp looked up is not meant, nor what :func:`withheld_hint` says."""
+    from pmcp.env_store import (
+        environment_holds,
+        operator_managed_secret_keys,
+        passes_exported,
+    )
+    from pmcp.validation import is_dangerous_env_var
+
+    for name, value in (_local_env(config) or {}).items():
+        if was_looked_up(config, name) or not _VARIABLE_IN_TEXT.search(value):
+            continue
+        shown = display_safe(name)
+        line = f'"{shown}": "${{{shown}}}"'
+        if value == f"${{{name}}}" and is_dangerous_env_var(name):
+            why = (
+                f"gets {line} as it is written: pmcp does not fill in a variable that "
+                "decides which code a program loads. Without the line, the server gets "
+                f"{shown} as you exported it"
+            )
+        elif value == f"${{{name}}}" and not passes_exported(name, value):
+            why = (
+                f"gets {line} as it is written: {shown} is for pmcp alone. If the "
+                "server needs it, write the value itself"
+            )
+        elif not passes_exported(name, value):
+            why = (
+                f"gets the env value of {shown} as it is written: pmcp fills in only "
+                f"{line}, a variable's own name as the whole value"
+            )
+        elif environment_holds(name) != "external":
+            why = (
+                f"does not get {shown}: its env has {line}, and {shown} is not "
+                "exported where pmcp starts"
+            )
+        elif name in operator_managed_secret_keys():
+            why = (
+                f"does not get {shown}: its env has {line}, but {shown} is also in "
+                "your pmcp store, and a stored key goes only to the server it is for. "
+                "Remove it there, or write the value in the env"
+            )
+        else:
+            continue
+        _report_unusable(
+            f"Server '{display_safe(config.name)}' {why}.", config.name, name, "env"
+        )
+
+
 def withheld_at_start(
     config: ResolvedServerConfig, project_root: Path | None
 ) -> tuple[str, ...]:
     """What a start of ``config`` leaves out of the inherited environment. Says in the
-    log, once per server, what is left out because of a project's address."""
+    log, once per server, what is left out because of a project's address, and which
+    variables its ``env`` asks for in vain."""
+    _report_exported_lines(config)
     beside = withheld_beside_project(config, project_root)
     if beside:
         _report_unusable(
@@ -2266,11 +2326,10 @@ def _merge_manifest_defaults(
 
         env_var = manifest_server.env_var
         existing = (merged.env or {}).get(env_var)
-        # A local stdio server's env is passed verbatim — ${VAR}/$VAR placeholders
-        # are NOT expanded (only remote headers are). So a pmcp-init-style
-        # {"API_TOKEN": "${API_TOKEN}"} (or a hand-authored "$API_TOKEN") is a
-        # non-functional literal that merely clobbers the inherited value; treat
-        # such an unexpanded placeholder as unset and resolve the real credential.
+        # A placeholder for a server's own key, the pmcp-init-style
+        # {"API_TOKEN": "${API_TOKEN}"} (or a hand-authored "$API_TOKEN"), counts
+        # as unset: resolve the real credential, from the store too. (For any other
+        # variable, ``env_store.passes_exported``.)
         # A concrete value is a genuine user override and is preserved. For a
         # value in a config, this is one rule with the credential gates and
         # `_configured_credential_lookup`, or the child gets a value here that

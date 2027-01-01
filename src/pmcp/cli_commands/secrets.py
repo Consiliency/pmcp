@@ -33,6 +33,7 @@ from pmcp.env_store import (
     copyable_from_repository,
     resolve_project_root,
     credential_lookup,
+    passes_exported,
     read_store,
     read_store_for_update,
     resolve_scope_path,
@@ -275,6 +276,9 @@ def _extract_required_keys(
                 env_key in manifest_extra_env
                 and manifest_extra_env[env_key] == env_value
             ):
+                continue
+            # An exported variable: a store does not count for it.
+            if env_key not in cfg.further_vars and passes_exported(env_key, env_value):
                 continue
             # What the entry sets itself is there; no store has to hold it.
             usable = is_usable_credential_value(env_value, env_key)

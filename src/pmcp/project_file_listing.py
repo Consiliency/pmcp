@@ -33,7 +33,12 @@ from pmcp.credential_state import (
     CredentialUnavailableError,
     VariableReason,
 )
-from pmcp.env_store import TenantStoreNames, credential_layers, project_scope_root
+from pmcp.env_store import (
+    TenantStoreNames,
+    credential_layers,
+    passes_exported,
+    project_scope_root,
+)
 from pmcp.manifest.loader import (
     OPERATOR_OVERLAYS,
     ServerConfig,
@@ -196,10 +201,16 @@ def _entry(
         runs = f": {address}"
     else:
         raise CannotListError(f"pmcp cannot read the address of {name}")
+    # For a variable that pmcp looks up, such a line says nothing.
+    env = getattr(run, "env", None) or {}
+    passed = [n for n, v in sets.items() if passes_exported(n, v) and env.get(n) == v]
+    sets = {name: value for name, value in sets.items() if name not in passed}
     if sets:
         # The addresses first: they say where a key would go.
         shown = [_set(name, value) for name, value in sets.items()]
         more.append(f"sets {', '.join(sorted(shown, key=lambda s: '=' not in s))}")
+    if passed:
+        more.append(f"gets your own exported {', '.join(map(_shown, passed))}")
     more += _keys(entry, server, root)
     return [f"  {name}{runs}", *(f"    {line}" for line in more)]
 

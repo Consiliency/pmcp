@@ -1,3 +1,29 @@
+# Upgrading from 8.1 to 8.2
+
+## `${NAME}` in `env` passes on an exported variable
+
+**Am I affected?** You are if the `env` of a local server, or `server_env` or `extra_env` in a
+manifest overlay, has a line such as `"PGPASSWORD": "${PGPASSWORD}"`, with the same name on both
+sides. Up to 8.1 the server got this text. Now it gets the variable that you exported where pmcp
+starts, and nothing if you did not export it. This command finds such lines in your own files; give it
+a project's `.mcp.json` and `.pmcp/manifest.yaml` too:
+
+```bash
+grep -nE '"?([A-Za-z_][A-Za-z0-9_]*)"?: *"?\$\{\1\}' ~/.mcp.json ~/.pmcp/manifest.yaml
+```
+
+Lines under `headers`, and for the key of a catalog server, work as before.
+
+**What to do.** Nothing, if the server is to have the variable. If it is not to have it, write `"PGPASSWORD": ""`. Without a line,
+a server inherits what you export. A project's file that you approved needs no new approval: the line
+gives the server only what it would inherit without it.
+
+**How to verify.** Connect the server and read pmcp's log. It names a variable that is not exported.
+The [README](README.md#passing-on-an-exported-variable) has the exact rules.
+
+**If you go back to 8.1,** the server gets the text again. Write the value in its place, or take out
+the line.
+
 # Upgrading from 8.0 to 8.1
 
 pmcp 8.1.0 limits what a local server takes from the directory in which pmcp runs, and which of your
