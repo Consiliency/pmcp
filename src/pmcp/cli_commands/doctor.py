@@ -27,6 +27,7 @@ from pmcp.credential_state import (
 )
 from pmcp.provision_gate import operator_safe
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
+from pmcp.validation import is_key_name
 
 
 if TYPE_CHECKING:
@@ -984,6 +985,7 @@ def collect_credential_sources(
     """
     from pmcp.cli_commands.migrate_op import reference_is_id_based
     from pmcp.config.loader import (
+        NOT_BESIDE_YOURS,
         has_further_vars,
         listed_for,
         load_configs,
@@ -991,6 +993,7 @@ def collect_credential_sources(
         manifest_server_to_config,
         missing_vars,
         mixes_command_lines,
+        only_keys_from_project,
         project_decides,
         var_hint,
         was_looked_up,
@@ -1058,6 +1061,7 @@ def collect_credential_sources(
         answered = False
         keys = credential_lookup_keys(server)
         find = main_key_lookup(keys, config or server, project_root)
+        only_keys = only_keys_from_project(config or server, project_root)
         if decides and config and config.credential_lookup is None and not failed:
             keys = []  # the entry sets the key: nothing is looked up
         # What it would get instead is said below.
@@ -1067,7 +1071,7 @@ def collect_credential_sources(
             try:
                 value = (
                     cast("SourcedValue | None", find(key))
-                    if decides
+                    if decides and (is_key_name(key) or not only_keys)
                     else credential_as_set(key, root=project_root)
                 )
             except CredentialUnavailableError as exc:
@@ -1085,6 +1089,11 @@ def collect_credential_sources(
                 )
             else:
                 if value is None:
+                    continue
+                if only_keys and value.strip() and find(key) is None:
+                    text = f"{_manifest_name(name)}: {plain_name(key)}"
+                    text = f"{text}: {NOT_BESIDE_YOURS}."
+                    checks.append(("credential-source", "warn", text))
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level, what = described(value, key)

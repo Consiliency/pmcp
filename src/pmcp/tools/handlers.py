@@ -113,6 +113,8 @@ from pmcp.config.loader import (
     project_decides,
     missing_vars,
     mixes_command_lines,
+    has_users_key,
+    only_keys_from_project,
     summarize_startup_resolution,
     var_hint,
     was_looked_up,
@@ -127,6 +129,7 @@ from pmcp.credential_state import (
     REASONS,
     VariableReason,
     next_step_for,
+    project_entry_step,
     with_next_step,
 )
 from pmcp.errors import (
@@ -178,7 +181,7 @@ from pmcp.validation import (
     discovered_env_var_refusal_reason,
     env_var_allowed,
     is_address_name,
-    is_credential_shaped,
+    is_key_name,
     is_valid_package_name,
     is_valid_package_version,
 )
@@ -5059,16 +5062,29 @@ class GatewayTools:
         """
         return bool(credential_value(env_var, root=self._project_root))
 
-    @staticmethod
     def _ask_for_key(
-        server_name: str, server: ServerConfig | None, decides: bool
+        self, server_name: str, server: ServerConfig | None, decides: bool
     ) -> str:
         if not decides:
             return f"gateway.auth_connect(server_name='{server_name}')"
         name = credential_storage_key(server) if server else None
         if name and is_address_name(name):  # `auth_connect` may not take it
+            if has_users_key(server_name, self._project_root):
+                return project_entry_step(name)
             return store_hint(name, "project")
         return f"gateway.auth_connect(server_name='{server_name}', scope='project')"
+
+    @staticmethod
+    def _key_instructions(text: str | None, decides: bool) -> str | None:
+        """The catalog's ``env_instructions``, which may say to store the key for the
+        user. A server that a project configures gets nothing from there."""
+        if not text or not decides:
+            return text
+        return (
+            f"{text.rstrip().rstrip('.')}. A project configures this server, so what is "
+            "stored with `--scope user` does not count: do what the next_step of "
+            "gateway.provision says."
+        )
 
     def _check_any_api_key_available(
         self,
@@ -6511,9 +6527,8 @@ class GatewayTools:
             None,
         )
 
-    @staticmethod
     def _missing_key_next_step(
-        config: ResolvedServerConfig, entry: ServerConfig | None
+        self, config: ResolvedServerConfig, entry: ServerConfig | None
     ) -> str:
         """Store the key, or declare that it is not needed.
 
@@ -6522,7 +6537,7 @@ class GatewayTools:
         an MCP config usually has its own.
         """
         name = config.name
-        next_step = GatewayTools._ask_for_key(name, entry, config.project_decides)
+        next_step = self._ask_for_key(name, entry, config.project_decides)
         if config.credential_lookup is None or entry is None:
             return next_step
         if entry.api_key_optional_when and not entry.url:
@@ -6682,7 +6697,10 @@ class GatewayTools:
             return (
                 requires_api_key,
                 credential_name(manifest_server),
-                manifest_server.env_instructions,
+                self._key_instructions(
+                    manifest_server.env_instructions,
+                    self._project_decides(manifest_server, configured),
+                ),
             )
 
         # No explicit API key metadata for plain .mcp.json entries.
@@ -7509,7 +7527,9 @@ class GatewayTools:
                     ),
                     needs_api_key=True,
                     env_var=credential_name(manifest_server),
-                    env_instructions=manifest_server.env_instructions,
+                    env_instructions=self._key_instructions(
+                        manifest_server.env_instructions, configured.project_decides
+                    ),
                     auth_required=True,
                     auth_mode="api_key",
                     auth_methods=self._auth_methods_for_server(server_name),
@@ -7700,7 +7720,9 @@ class GatewayTools:
                     ),
                     needs_api_key=True,
                     env_var=credential_name(server_config),
-                    env_instructions=server_config.env_instructions,
+                    env_instructions=self._key_instructions(
+                        server_config.env_instructions, project_decides(server_config)
+                    ),
                     auth_required=True,
                     auth_mode="api_key",
                     auth_methods=self._auth_methods_for_server(server_name),
@@ -7918,7 +7940,9 @@ class GatewayTools:
                 needs_api_key=True,
                 env_var=e.env_var,
                 missing_env_vars=[e.env_var],
-                env_instructions=e.env_instructions,
+                env_instructions=self._key_instructions(
+                    e.env_instructions, project_decides(server_config)
+                ),
                 auth_required=True,
                 auth_mode="api_key",
                 auth_methods=self._auth_methods_for_server(server_name),
@@ -8206,7 +8230,12 @@ class GatewayTools:
         further = server_config.further_vars if server_config else {}
         decides = self._project_decides(server_config, entry)
         refused = self._further_var_refusal(
-            server_config, env_var, parsed.scope, declared_storage_key, decides
+            server_config,
+            env_var,
+            parsed.scope,
+            declared_storage_key,
+            decides,
+            only_keys_from_project(entry or server_config, self._project_root),
         )
         if (
             refused is not None
@@ -8465,16 +8494,18 @@ class GatewayTools:
         scope: str,
         main: str | None,
         decides: bool,
+        only_keys: bool = False,
     ) -> str | None:
         """Why ``gateway.auth_connect`` does not store ``env_var`` for a server with
         further variables, else ``None``. ``main``: the name its own key has.
         ``decides``: a project configures it, so its values belong to the project.
+        ``only_keys``: it takes nothing else from the project's files.
 
         The value comes from an agent. One that is no key, such as an address, can
         decide who gets the user's keys, so only the user sets it.
         """
         further = server.further_vars if server is not None else {}
-        keys = [n for n in further if is_credential_shaped(n) or n.endswith("_PASS")]
+        keys = list(filter(is_key_name, further))
         if env_var in keys and scope != "user" and not decides:
             return (
                 f"{env_var} is read from the user's own store only: call "
@@ -8486,6 +8517,11 @@ class GatewayTools:
         elif env_var == main and is_address_name(env_var):
             sent = next(filter(self._check_api_key_available, keys), None)
             why = sent and f"{env_var} decides where {sent}, already set, is sent"
+        if not why and env_var == main and scope != "user" and only_keys:
+            if not is_key_name(env_var):
+                why = f"The server does not use {env_var} from a project"
+        if why and decides and only_keys:
+            return f"{why}, so pmcp does not take it. {project_entry_step(env_var)}"
         return why and (
             f"{why}, so pmcp does not take it here. Ask the user to run `pmcp secrets "
             f"set {env_var} --scope {'project' if decides else 'user'}` in their own "

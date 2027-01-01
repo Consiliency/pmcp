@@ -2699,6 +2699,8 @@ Then run `gateway.refresh`. Until you do, a server whose key is only in your use
 log, `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this
 server", and name the command. The command writes to `.env.pmcp`. A value for the same name in
 `.env` counts before it, so remove an old one, or a sample text, there; a blank one does not matter.
+An address in these files does not count while you export the key that goes to it: see
+[the next part](#your-own-settings-and-a-projects-env-files).
 
 What else your own `~/.pmcp/manifest.yaml` sets for such a server, in `server_env` or `extra_env`,
 does not reach it either. It may be a secret, a limit or an address, so the server does not start
@@ -2731,6 +2733,38 @@ what the project's file says about the server.
   cannot list is not approved, and the command says why. Add `--dry-run` to see the list and approve
   nothing.
 
+#### Your own settings and a project's `.env` files
+
+If you wrote arguments or variables of your own for a local server, a project's `.env` and
+`.env.pmcp` give it its key and nothing else. This is so for arguments other than the catalog's,
+apart from a version, and for a variable that is not blank and no placeholder, in your
+`~/.mcp.json`, your `-c` file or your `~/.pmcp/manifest.yaml`. Such a setting may be a secret, and
+an address from the project's files would decide where it is sent.
+
+It is also so without any setting if you exported a key that goes to the server's address, such as
+`GRAFANA_SERVICE_ACCOUNT_TOKEN` or `MYSQL_PASS`. Of the catalog's servers this concerns `argocd`,
+`clickhouse`, `dbt`, `grafana`, `meilisearch`, `mysql`, `neo4j`, `qdrant` and `snowflake`. A stored
+key, or one in `~/.env`, changes nothing: it is not used beside the project's address. Nor does an
+exported name, ID or limit. With an exported key, this also holds for a server that an approved file
+of the project configures: that file can be approved, a later change of `.env` is not.
+
+- The server's main variable counts as a key if its name ends like one, such as `_TOKEN`, `_KEY`,
+  `_SECRET`, `_PASSWORD` or `_PAT`. An address or an ID, such as `GRAFANA_URL`, `MYSQL_HOST` or
+  `AWS_ACCESS_KEY_ID`, does not, nor does a `_DSN`, which has an address in it.
+- [Further variables](#servers-that-need-more-than-one-variable), such as `SENTRY_HOST`, come only
+  from the environment, your user store or `~/.env`.
+- The server starts as in a directory without such files, so it may use a default address of its own.
+  If it needs the variable, `gateway.connect_server` names it and does not start the server. The log
+  and `pmcp doctor` say "in a project's .env files, not used".
+
+To use the value, write it in your own entry, export it where pmcp starts, or run
+`pmcp secrets set NAME --scope user`; your store does not count for a server that the project
+configures. For one project only, write the value in the `env` of the
+server's entry in the project's `.mcp.json`, and approve it. The server then gets your key only if it
+is [exported](#a-server-that-a-project-configures). Do not write an address with a password in that
+file. A server without such settings or keys gets everything from the project's files as before.
+`gateway.auth_connect` does not take an address in the project scope that the server would not use.
+
 #### Servers that need more than one variable
 
 27 catalog entries list further variables that their server reads, such as `SLACK_TEAM_ID` for
@@ -2746,6 +2780,8 @@ pmcp secrets set SLACK_TEAM_ID --scope user
   your home directory), and gives it to that server only. A value in the `env` of your own entry wins.
 - It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
   (its `env_var`) comes from there too: then those files count, and your store does not.
+  If you have [settings or a key of your own](#your-own-settings-and-a-projects-env-files) for the
+  server, they do not count then either.
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
   variable, argument, `cwd` or a version that is not exact, PMCP holds your own value back, as
   it does with [your stored key](#a-server-that-a-project-configures). The server then does not

@@ -216,6 +216,14 @@ def is_credential_shaped(name: str) -> bool:
     return bool(_CREDENTIAL_NAME_RE.fullmatch(name))
 
 
+def is_key_name(name: str) -> bool:
+    """True when *name* is that of a key and of nothing else. A DSN is an address
+    with a key in it."""
+    return (is_credential_shaped(name) or name.endswith("_PASS")) and not name.endswith(
+        "_DSN"
+    )
+
+
 def is_address_name(name: str) -> bool:
     """True when *name* says where a server connects (``_URL``, ``_HOST``, ``_ADDR``)."""
     return name.endswith(("_URL", "_HOST", "_ADDR"))

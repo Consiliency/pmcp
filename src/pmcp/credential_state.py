@@ -189,14 +189,26 @@ class VariableReason(str):
     """
 
     variable: str
+    in_entry: bool  # what to do is :func:`project_entry_step`
 
-    def __new__(cls, reason: str, variable: str) -> VariableReason:
+    def __new__(
+        cls, reason: str, variable: str, in_entry: bool = False
+    ) -> VariableReason:
         made = super().__new__(cls, reason)
-        made.variable = variable
+        made.variable, made.in_entry = variable, in_entry
         return made
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return VariableReason, (str(self), self.variable)
+        return VariableReason, (str(self), self.variable, self.in_entry)
+
+
+def project_entry_step(name: str) -> str:
+    """For an address that an exported key goes to."""
+    return (
+        f"A project configures this server. Ask the user to write {name} in the env of "
+        "the server's entry in the project's .mcp.json and approve it, or to export it "
+        "where the gateway starts."
+    )
 
 
 def project_key_step(name: str) -> str:
@@ -214,7 +226,7 @@ def next_step_for(reason: str) -> str | None:
         return step
     name = reason.variable
     if reason == PROJECT_CONFIGURED:
-        return project_key_step(name)
+        return (project_entry_step if reason.in_entry else project_key_step)(name)
     if reason == REFERENCE_NOT_ALLOWED_HERE:
         return (
             f"{name} is an op:// reference, and pmcp resolves one only from the "
