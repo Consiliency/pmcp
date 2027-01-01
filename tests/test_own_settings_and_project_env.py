@@ -366,6 +366,15 @@ def test_a_stored_key_is_not_used_beside_the_projects_address(
     assert SECRET not in _env(box, name).values()
 
 
+@pytest.mark.parametrize("how", ["exported", "~/.env"])
+@pytest.mark.parametrize("name", KEYS)
+def test_a_blank_key_is_none(box: Box, name: str, how: str) -> None:
+    _projects(box, *(n for n in _all_names(name) if n != KEYS[name]))
+    before = _given(box, name)
+    _have(box, how, KEYS[name], "")
+    assert CATALOG[name].env_var in before and _given(box, name) == before
+
+
 @pytest.mark.parametrize("name", [n for n in KEYS if n != "snowflake"])
 def test_a_reference_in_a_projects_file_is_no_key(box: Box, name: str) -> None:
     """The process would have the one from ``~/.env``."""

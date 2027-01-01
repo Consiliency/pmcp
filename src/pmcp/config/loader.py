@@ -1679,11 +1679,7 @@ def has_users_key(name: str, project_root: Path | None) -> bool:
     """Does the process of the catalog's server ``name`` inherit a key of the user's
     beside its main variable, and could a project's ``.env`` files say where it goes?
     Not if the project is the user's home."""
-    from pmcp.env_store import (
-        credential_value_sourced,
-        environment_holds,
-        resolve_project_root,
-    )
+    from pmcp.env_store import credential_value_sourced, resolve_project_root
     from pmcp.home_identity import is_home
     from pmcp.manifest.loader import shipped_servers
     from pmcp.secret_refs import is_reference_shaped
@@ -1695,8 +1691,15 @@ def has_users_key(name: str, project_root: Path | None) -> bool:
         return False
 
     def inherited(key: str) -> bool:
-        if (held := environment_holds(key)) != "home_dotenv":
-            return held == "external"
+        try:  # a blank or a placeholder is none
+            value = credential_value_sourced(
+                key, startup_files=False, root=project_root
+            )
+        except CredentialUnavailableError:
+            return False  # a reference in ``~/.env``, or an unreadable store
+        source = value.source if value else ""
+        if source != "home_dotenv":
+            return source == "environment"
         # The project's own key takes the place of one from ``~/.env``.
         projects = credential_value_sourced(
             key, environ=False, root=project_root, past_blank=True
