@@ -812,6 +812,8 @@ def test_the_command_stores_for_the_package_and_shows_no_value(
         ["ACME_TOKEN", "--package", FOUND, "--scope", "project"],
         ["PATH", "--package", FOUND],
         ["PMCP_X_TOKEN", "--package", FOUND],
+        # Keys that no found server inherits either: MIGRATING.md says so.
+        *([name, "--package", FOUND] for name in ("X_HEADERS", "X_PW", "X_CREDS")),
     ],
 )
 def test_the_command_refuses_another_package_scope_or_name(

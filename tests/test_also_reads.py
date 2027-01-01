@@ -86,6 +86,23 @@ def test_only_pmcps_own_catalog_lists_them(
     assert "AWS_SECRET_ACCESS_KEY" not in caplog.text
 
 
+@pytest.mark.parametrize("raw", [["AWS_SECRET_ACCESS_KEY"], ["*"], "AWS_KEY"])
+def test_a_base_manifest_of_the_users_own_lists_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, raw: Any
+) -> None:
+    """Loaded instead of pmcp's catalog, also for a server that the catalog has."""
+    document = yaml.safe_load(loader._SHIPPED_MANIFEST_PATH.read_text())
+    servers = {name: document["servers"][name] for name in ("postgres", "slack")}
+    assert servers["postgres"]["also_reads"]
+    servers["slack"]["also_reads"] = raw
+    path = tmp_path / "base.yaml"
+    path.write_text(yaml.safe_dump({**document, "servers": servers}))
+    loaded = load_manifest(path).servers
+    assert {n: s.also_reads for n, s in loaded.items()} == {"postgres": [], "slack": []}
+    assert caplog.text.count("Ignored the 'also_reads'") == 2
+    assert "AWS_" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "wrong",
     ["*", "A_*", "SLACK_*", "*_KEY", "SLACK_*_KEY", "SLACK_KEY*", "slack_key", "", 1],
