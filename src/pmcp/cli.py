@@ -2385,9 +2385,9 @@ async def run_init(args: argparse.Namespace) -> None:
             # Check for API key. Resolve availability through the server's
             # (optionally namespaced) storage key so a credential stored under a
             # secret_key like BRIGHTDATA_API_TOKEN is recognized. Do NOT write a
-            # {env_var: "${env_var}"} placeholder: local stdio env is passed
-            # verbatim (no ${VAR} expansion), so it would be a dead literal — PMCP
-            # resolves the credential from the store at load time instead.
+            # {env_var: "${env_var}"} placeholder: for a server's own key it
+            # counts as not set — PMCP resolves the credential from the store at
+            # load time anyway.
             if server.env_var:
                 from pmcp.manifest.loader import (
                     credential_lookup_keys,

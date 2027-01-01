@@ -33,7 +33,12 @@ from pmcp.credential_state import (
     CredentialUnavailableError,
     VariableReason,
 )
-from pmcp.env_store import TenantStoreNames, credential_layers, project_scope_root
+from pmcp.env_store import (
+    TenantStoreNames,
+    credential_layers,
+    passes_exported,
+    project_scope_root,
+)
 from pmcp.manifest.loader import (
     OPERATOR_OVERLAYS,
     ServerConfig,
@@ -47,7 +52,7 @@ from pmcp.policy.policy import PROJECT_POLICY_PATHS
 from pmcp.project_consent import as_if_approved
 from pmcp.provision_gate import _npm_command_specs, operator_safe
 from pmcp.remote_auth import collect_remote_header_env_vars
-from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+from pmcp.types import LocalMcpServerConfig, McpServerConfig, ResolvedServerConfig
 from pmcp.uv_command import uv_tool_requirements
 from pmcp.validation import is_address_name
 
@@ -178,6 +183,13 @@ def _keys(
     return lines + ([_NOT_GIVEN + listed(kept)] if kept else [])
 
 
+def _passed_on(run: McpServerConfig, sets: Mapping[str, str]) -> list[str]:
+    """The names in ``sets`` that only pass on the user's exported variable. For a
+    variable that pmcp looks up, such a line says nothing."""
+    env = getattr(run, "env", None) or {}
+    return [n for n, v in sets.items() if passes_exported(n, v) and env.get(n) == v]
+
+
 def _entry(
     entry: ResolvedServerConfig,
     server: ServerConfig | None,
@@ -196,10 +208,14 @@ def _entry(
         runs = f": {address}"
     else:
         raise CannotListError(f"pmcp cannot read the address of {name}")
+    passed = _passed_on(run, sets)
+    sets = {n: v for n, v in sets.items() if n not in passed}
     if sets:
         # The addresses first: they say where a key would go.
         shown = [_set(name, value) for name, value in sets.items()]
         more.append(f"sets {', '.join(sorted(shown, key=lambda s: '=' not in s))}")
+    if passed:
+        more.append(f"gets your own exported {', '.join(map(_shown, passed))}")
     more += _keys(entry, server, root)
     return [f"  {name}{runs}", *(f"    {line}" for line in more)]
 

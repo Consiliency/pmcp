@@ -1978,6 +1978,28 @@ def load_discovered_dotenv(path: Path) -> None:
 PMCPS_OWN_TOKENS = frozenset({"PMCP_AUTH_TOKEN", "PMCP_FEEDBACK_TOKEN"})
 
 
+def _never_inherited(name: str) -> bool:
+    """Does ``name`` stay in pmcp, whatever program it starts?"""
+    upper = name.upper()
+    return (
+        (_never_loaded_name(name) and upper not in ("HOME", "USERPROFILE"))
+        or is_package_key_name(name)
+        or upper in PMCPS_OWN_TOKENS
+    )
+
+
+def passes_exported(name: str, value: object) -> bool:
+    """Is ``value``, which an entry or an overlay sets for ``name``, ``${name}``: the
+    exported variable of that name?
+
+    The process then gets ``name`` as it inherits an exported variable, instead of
+    this text, so the line gives it nothing that it would not get without it: also
+    for ``PATH`` or ``NODE_OPTIONS``, which each process has from the user. Any other
+    ``${...}`` is text, and so is this one for what no process inherits.
+    """
+    return value == f"${{{name}}}" and not _never_inherited(name)
+
+
 def child_process_env(
     overlay: Mapping[str, str] | None = None,
     *,
@@ -1999,13 +2021,7 @@ def child_process_env(
         # token, from its own builder. An explicit ``base`` is an environment
         # the caller already built -- a server's own env included (the update
         # probe, #499 r1 N4) -- and an overlay is governed by plan 3.2.4.
-        for name in [
-            n
-            for n in env
-            if (_never_loaded_name(n) and n.upper() not in ("HOME", "USERPROFILE"))
-            or is_package_key_name(n)
-            or n.upper() in PMCPS_OWN_TOKENS
-        ]:
+        for name in [n for n in env if _never_inherited(n)]:
             env.pop(name, None)
     if overlay:
         env.update(overlay)
@@ -2738,6 +2754,9 @@ def sanitized_subprocess_env(
     this server. It inherits nothing that looks like a key or that pmcp knows as
     one, exported or not (``package_keys.withheld_from_found``). Its own keys
     are in ``own_env``: those stored for its package.
+
+    ``"A": "${A}"`` in ``own_env`` sets nothing: ``A`` is what is inherited, if it is
+    (:func:`passes_exported`). So every limit above holds for it.
     """
     env = child_process_env()
     strip = (
@@ -2748,8 +2767,9 @@ def sanitized_subprocess_env(
         strip = strip.union(withheld_from_found(env, known, files))
     for key in (*strip, *withheld):
         env.pop(key, None)
-    if own_env:
-        env.update(own_env)
+    for key, value in (own_env or {}).items():
+        if not passes_exported(key, value):
+            env[key] = value
     return env
 
 
@@ -2812,7 +2832,8 @@ def download_env(
     keys.update(name for name in named if not _for_the_download(name))
     needed = {k: v for k, v in own.items() if k not in keys and _for_the_download(k)}
     names = keys.union(own).difference(needed)
-    values = {own.get(name) or os.environ.get(name) or "" for name in names}
+    written = {k: v for k, v in own.items() if not passes_exported(k, v)}
+    values = {written.get(name) or os.environ.get(name) or "" for name in names}
     values = {value for value in values if len(value) >= 8}
     withheld = {*config.withheld_env, *names}
     env = sanitized_subprocess_env(needed, project, withheld=withheld)

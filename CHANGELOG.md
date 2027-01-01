@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **An entry can pass on a variable that you exported.** `"PGPASSWORD": "${PGPASSWORD}"` in the `env` of a local server, or in `server_env` or `extra_env` of a manifest overlay, now gives the server the exported variable of the same name. Before, the server got this text. Only the variable's own name as the whole value counts, and only what is exported where pmcp starts, not your store or a `.env` file. If it is not exported, the server does not get it and the log names it once. Any other `${...}` stays text, and the log says so. The line gives a server nothing that it would not inherit without it, so files that you approved stay approved, and a key is still not passed beside an address from a project's `.env` files. `pmcp trust approve` shows such a line as your own exported variable, and `pmcp secrets check` counts it as present only if it is exported and the server gets it, no longer asks for the `B` in `"A": "${B}"`, and says in the new `env_notes` which lines give a server nothing. [README](README.md#passing-on-an-exported-variable), [what to check](MIGRATING.md#name-in-env-passes-on-an-exported-variable)
+
 ## [8.1.0] - 2027-01-01
 
 ### Upgrade notes

@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -619,6 +620,9 @@ def test_phase4_secrets_reports_missing_and_success_paths(
 
     env = os.environ.copy()
     env["HOME"] = str(home)
+    own_key = "GITHUB_PERSONAL_ACCESS_TOKEN"  # which the catalog lists for `github`
+    for name in ("OPENAI_API_KEY", own_key):
+        env.pop(name, None)
 
     set_result = _run_pmcp(
         [
@@ -642,16 +646,34 @@ def test_phase4_secrets_reports_missing_and_success_paths(
     env_path = project / ".env.pmcp"
     assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
 
-    check_result = _run_pmcp(
-        ["secrets", "check", "--project", str(project)],
-        env=env,
-        cwd=project,
-    )
-    assert check_result.returncode == 0, check_result.stderr
-    check_output = json.loads(check_result.stdout)
+    def _check(**exported: str) -> dict[str, Any]:
+        check_result = _run_pmcp(
+            ["secrets", "check", "--project", str(project)],
+            env={**env, **exported},
+            cwd=project,
+        )
+        assert check_result.returncode == 0, check_result.stderr
+        return dict(json.loads(check_result.stdout))
+
+    # `"A": "${A}"` passes on what is exported, so the stored value does not count.
+    check_output = _check()
     assert check_output["ok"] is False
-    assert "OPENAI_API_KEY" not in check_output["missing_keys"]
-    assert "GITHUB_TOKEN" in check_output["missing_keys"]
+    assert "OPENAI_API_KEY" in check_output["project_scope"]["keys"]
+    assert check_output["missing_keys"] == [own_key, "GITHUB_TOKEN", "OPENAI_API_KEY"]
+    assert "Export it there" in check_output["env_notes"]["github"]["OPENAI_API_KEY"]
+
+    check_output = _check(OPENAI_API_KEY="sk-exported")
+    assert check_output["ok"] is False
+    assert check_output["missing_keys"] == [own_key, "GITHUB_TOKEN"]
+    assert "OPENAI_API_KEY" in check_output["available_keys"]
+    assert check_output["env_notes"] == {}
+
+    # `$NAME` is never filled in: the entry needs the value itself.
+    config["mcpServers"]["github"]["env"]["GITHUB_TOKEN"] = "sk-written"
+    (project / ".mcp.json").write_text(json.dumps(config))
+    approve_project_file(project / ".mcp.json", home)
+    check_output = _check(OPENAI_API_KEY="sk-exported", **{own_key: "sk-own"})
+    assert check_output["ok"] is True and check_output["missing_keys"] == []
 
     sync_result = _run_pmcp(
         ["secrets", "sync", "--from-scope", "project", "--to-scope", "project"],

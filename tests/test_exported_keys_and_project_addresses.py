@@ -208,12 +208,14 @@ def test_paths_proxies_and_the_package_managers_settings_stay(box: Box) -> None:
     assert {name: env.get(name) for name in stays} == stays
 
 
-def test_what_the_users_entry_sets_is_passed(box: Box) -> None:
-    """A placeholder is passed as it is written, as before."""
+def test_what_an_approved_entry_sets_is_passed(
+    box: Box, approve_project_file: Any
+) -> None:
     _projects(box, POSTGRES_URL=POSTGRES)
-    box.config({"postgres": {"env": {"PGPASSWORD": "${PGPASSWORD}"}}})
+    entry = {"env": {"PGPASSWORD": "typed"}}
+    _project_entry(box, approve_project_file, "postgres", entry)
     env = _started(box, "postgres")
-    assert env["PGPASSWORD"] == "${PGPASSWORD}" and "GITHUB_TOKEN" not in env
+    assert env["PGPASSWORD"] == "typed" and "GITHUB_TOKEN" not in env
 
 
 def test_the_project_is_the_users_home(box: Box) -> None:

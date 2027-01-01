@@ -753,8 +753,8 @@ def is_usable_credential_value(value: Any, name: str) -> bool:
     ``${ANY_NAME}`` is one. ``$NAME`` is one only for *name* itself, or another
     name of the same key: any other (``$ecretToken1``) may be a real key.
 
-    Local stdio env is passed to child processes verbatim, with no shell
-    expansion (see config/loader.py's env-merge comments), so a literal
+    Local stdio env is passed to child processes with no shell expansion, apart
+    from a variable's own name (``env_store.passes_exported``), so a literal
     ``${FIRECRAWL_API_URL}`` reaching the child is a dead string, not a real
     URL, and must not relax a credential gate. Public (not underscore-
     prefixed) because it is also used to recognize a concrete credential

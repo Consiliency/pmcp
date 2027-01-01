@@ -79,7 +79,7 @@ def test_credential_values_are_not_scanned_for_required_keys(
     )
 
     keys, per_server, _, fallbacks = _extract_required_keys(tmp_path)
-    expected = {"CONFIG_PATH", "CONFIG_ROOT"}
+    expected = {"CONFIG_PATH"}  # not the variable in its text: pmcp fills none in
     if required and not relaxed:
         expected.add(storage_key)
     assert set(keys) == expected
@@ -333,10 +333,12 @@ class TestSecretsHandlers:
         assert project_env.read_text() == "BAD-NAME=local\n"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("exported", [False, True])
     async def test_run_secrets_check_reports_missing_required(
-        self, tmp_path: Path, approve_project_file
+        self, tmp_path: Path, approve_project_file, exported: bool
     ) -> None:
-        """check reports missing keys from MCP config env refs."""
+        """check reports missing keys from MCP config env refs. ``"A": "${A}"`` passes
+        on what is exported, so a stored value does not count for it."""
         home = tmp_path / "home"
         project = tmp_path / "project"
         user_env = home / ".config" / "pmcp" / "pmcp.env"
@@ -346,7 +348,7 @@ class TestSecretsHandlers:
         user_env.parent.mkdir(parents=True, exist_ok=True)
         project.mkdir(parents=True, exist_ok=True)
 
-        user_env.write_text("OPENAI_API_KEY=sk-test\n")
+        user_env.write_text("" if exported else "OPENAI_API_KEY=sk-test\n")
         project_env.write_text("")
 
         config = {
@@ -366,14 +368,19 @@ class TestSecretsHandlers:
         # A project-scoped .mcp.json is read only once approved
         # (CONSENT, #230); approve it in the home this test drives.
         approve_project_file(project / ".mcp.json", home)
-        with patch.dict("os.environ", {"HOME": str(home)}):
+        environment = {"HOME": str(home)}
+        if exported:
+            environment["OPENAI_API_KEY"] = "sk-test"
+        with patch.dict("os.environ", environment):
             args = argparse.Namespace(project=project)
             output = await run_secrets_check(args)
 
         assert output["command"] == "secrets.check"
         assert "OPENAI_API_KEY" in output["required_keys"]
         assert "GITHUB_TOKEN" in output["required_keys"]
-        assert "OPENAI_API_KEY" not in output["missing_keys"]
+        assert ("OPENAI_API_KEY" in output["missing_keys"]) is not exported
+        assert ("OPENAI_API_KEY" in output["available_keys"]) is exported
+        assert ("Export it" in str(output["env_notes"])) is not exported
         assert "GITHUB_TOKEN" in output["missing_keys"]
 
     @pytest.mark.asyncio
@@ -513,7 +520,7 @@ class TestSecretsHandlers:
 
         user_env.parent.mkdir(parents=True, exist_ok=True)
         project.mkdir(parents=True, exist_ok=True)
-        user_env.write_text("LOCAL_API_KEY=stored-local\n")
+        user_env.write_text("")
         config_path.write_text(
             json.dumps(
                 {
@@ -535,7 +542,8 @@ class TestSecretsHandlers:
         # A project-scoped .mcp.json is read only once approved
         # (CONSENT, #230); approve it in the home this test drives.
         approve_project_file(project / ".mcp.json", home)
-        with patch.dict("os.environ", {"HOME": str(home)}, clear=True):
+        environment = {"HOME": str(home), "LOCAL_API_KEY": "exported-local"}
+        with patch.dict("os.environ", environment, clear=True):
             output = await run_secrets_check(argparse.Namespace(project=project))
 
         assert output["required_by_server"]["local-api"] == ["LOCAL_API_KEY"]
@@ -543,7 +551,7 @@ class TestSecretsHandlers:
         assert output["required_keys"] == ["LOCAL_API_KEY", "REMOTE_API_TOKEN"]
         assert output["available_keys"] == ["LOCAL_API_KEY"]
         assert output["missing_keys"] == ["REMOTE_API_TOKEN"]
-        assert "stored-local" not in json.dumps(output)
+        assert "exported-local" not in json.dumps(output)
 
 
 class TestSecretDirectoryPermissions:

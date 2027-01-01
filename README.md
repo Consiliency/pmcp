@@ -2102,7 +2102,7 @@ server_env:
 Both parties must act — the manifest entry names the variable, and the
 operator supplies it — so no overlay can unilaterally relax a credential the
 entry never declared relaxable. A server naming its own credential as its own
-relaxer is ignored, and an unset, empty, or unexpanded `${VAR}` value fails
+relaxer is ignored, and an unset, empty, or `${VAR}` value (even its own name) fails
 closed: the credential stays required.
 
 A server listed in your MCP config with its own `command` (or `url`) that is
@@ -2289,7 +2289,8 @@ settings, as does one that names a folder, such as `npx ./my-server`, or a works
 
 For a fleet pilot of the local-first code indexer, add `index-it-mcp` to your
 `.mcp.json` with a **pinned** version and its operational env. PMCP spawns it
-over stdio and applies the `env` block **verbatim** on top of the gateway's
+over stdio and applies the `env` block **as written**, apart from
+[`"A": "${A}"`](#passing-on-an-exported-variable), on top of the gateway's
 environment, minus PMCP-stored credentials and keys PMCP loaded from `.env` /
 `.env.pmcp` (`_connect_stdio` builds the child env with
 `sanitized_subprocess_env(config.env, project_root)`), so this is the supported
@@ -2721,8 +2722,13 @@ Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
 Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
-entry sets in its own `env` is not listed, unless it is empty, a `${NAME}`, or an
-`op://` reference that the entry does not ask pmcp to resolve.
+entry sets in its own `env` is not listed, unless it is empty and you did not export the
+variable, a `${NAME}`, or an `op://` reference that the entry does not ask pmcp to resolve.
+A variable that an entry [passes on](#passing-on-an-exported-variable) is present only if
+it is exported in the shell in which you run the command and the server gets it: not if it is
+in your store too, or [beside a project's address](#exported-keys-beside-a-projects-address).
+`env_notes` says which `${NAME}` gives a server nothing, and what to do. Do not store such a
+variable; if you did, export it and remove it from your store.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
@@ -2824,7 +2830,8 @@ every other server nothing changes.
 - Left out is what looks like a key by its name, such as `PGPASSWORD`, `MYSQL_PWD` or `GITHUB_TOKEN`,
   and a URL with a login in it. The server still gets the variables that its catalog entry names, in
   its list or its instructions, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings,
-  those of the package managers, such as `NPM_TOKEN`, and what the `env` of its entry sets. If your
+  those of the package managers, such as `NPM_TOKEN`, and what the `env` of its entry sets, but not
+  a key that it only [passes on](#passing-on-an-exported-variable). If your
   `~/.npmrc` names another exported variable, such as `${GITHUB_TOKEN}`, `npx` does not see it either.
 - The server starts, and may then fail to sign in. The log names the variables once per server, and
   `pmcp doctor` does too. An agent reads in `gateway.connect_server`, `gateway.health` and
@@ -2836,6 +2843,35 @@ password in the address in `.env`, if it can hold one. For every project, export
 PMCP starts, or store it with `pmcp secrets set NAME --scope user`; that one is then used in all your
 projects. For a [further variable](#servers-that-need-more-than-one-variable) such as `SENTRY_HOST`,
 your store does not count while the server's main key is from the project.
+
+#### Passing on an exported variable
+
+In the `env` of a local server, and in `server_env` or `extra_env` of a manifest overlay,
+`"${NAME}"` stands for the variable that you exported where PMCP starts, if `NAME` is the same
+name:
+
+```json
+{"mcpServers": {"postgres": {"env": {"PGPASSWORD": "${PGPASSWORD}"}}}}
+```
+
+The server gets the value as it gets any other variable that you export. PMCP reads it when it
+starts the server and writes it nowhere. After you change an export, restart PMCP.
+
+- It must be the whole value, and the name of the variable itself. `"A": "${B}"`, `"${A:-x}"` and
+  `"x${A}"` reach the server as this text, and the log says so once.
+- Only an exported variable counts, not your store, `~/.env` or a project's `.env` files. If it is
+  not exported, the server does not get it, and the log names it once. It also gets none that is in
+  your store as well: a stored key goes only to the server it is for.
+- The line opens nothing that is closed without it. A key is not passed on
+  [beside a project's address](#exported-keys-beside-a-projects-address), nor to a server that an
+  agent registered.
+- PMCP never fills in its own `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, or the variables that
+  configure 1Password, such as `OP_SERVICE_ACCOUNT_TOKEN`.
+- For the key and the [further variables](#servers-that-need-more-than-one-variable) of a catalog
+  server, a `${NAME}` counts as not set, whatever the name: PMCP looks the variable up as if the line
+  were not there, also in your store.
+- A project's file may use it once you approved the file. `pmcp trust approve` lists it as
+  "gets your own exported PGPASSWORD".
 
 #### Servers that need more than one variable
 
