@@ -1,3 +1,187 @@
+# Upgrading from 8.0 to 8.1
+
+pmcp 8.1.0 limits what a local server takes from the directory in which pmcp runs, and which of your
+exported keys it inherits. **You are affected only if** one of these is true:
+
+- a project's `.env` or `.env.pmcp` has the address of a server, and that server signs in with a key
+  or password that you export, or your `~/.npmrc` takes the login for a registry from an exported
+  variable such as `${GITHUB_TOKEN}` (`${NPM_TOKEN}` works as before):
+  [exported keys](#exported-keys-beside-an-address-from-a-projects-env-files),
+- a project has settings, packages or programs of npm that a server used, or a Node version of its
+  own: [npx](#npx-takes-nothing-from-the-directory-pmcp-runs-in),
+- you run an agent, a terminal or a script as a server, and it signs in to this gateway:
+  [pmcp's own tokens](#pmcps-own-tokens-are-not-passed-on), or
+- you use first-party Skills: [step 4](#what-to-do-for-81).
+
+Everyone else can upgrade without any step. The [CHANGELOG](CHANGELOG.md) has every change. If you
+run an older version, start with the table in [the guide for 8.0](#which-guides-you-need-for-80).
+
+## What to do for 8.1
+
+1. **See which servers are affected.** In the directory of each project that has a `.env` or
+   `.env.pmcp`, run the new version once, without installing it:
+
+   ```bash
+   uvx --python 3.12 pmcp@8.1.0 doctor
+   ```
+
+   If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before the command.
+
+   A line with `from the environment, because a project's .env files set` names a server and the
+   exported variables that it no longer gets. Whether the server needs one of them, only you know. The
+   command looks at the variables of your shell, not at those of the gateway's service. If only
+   the service exports a key, put the key before the command too, such as `PGPASSWORD=x`.
+
+   No command finds the other two cases. Read [npx](#npx-takes-nothing-from-the-directory-pmcp-runs-in)
+   if you start pmcp in a directory with a `.npmrc`, a `package.json`, a `node_modules` or a file that
+   sets a Node version, and [pmcp's own tokens](#pmcps-own-tokens-are-not-passed-on) if an agent,
+   a terminal or a script is one of your servers.
+
+2. **Correct them** as the three sections below say. All their steps work on 8.0.0 too, so you can do
+   them before the upgrade. Approve a project's `.mcp.json` again after you changed it.
+
+3. **Install the new version** as [the guide for 8.0](#install-800) says, and restart the gateway. To
+   stay on 8.0 for now, pin `pmcp==8.0.0`. Check that `pmcp --version` prints `pmcp 8.1.0` or later.
+
+4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
+   release: the packaged `gateway-health` skill explains a new note in `next_step`. Review the files,
+   then [print the pin and export it](#first-party-skills-need-the-800-manifest-pin). For 8.1.0 it is
+   `36143386a0d73db3cbc687f8a851ab6b78761bdb67b99803b432bfc6b128b93b`.
+
+If anything blocks you, [roll back to 8.0.0](#rolling-back-to-800).
+
+## Exported keys beside an address from a project's `.env` files
+
+**Am I affected?** You are if pmcp takes the address of a local server from a project's `.env` or
+`.env.pmcp`, and one of these is true. That file is also where `pmcp secrets set NAME --scope project`
+and `gateway.auth_connect` with `scope="project"` store the address.
+
+- The server signs in with a key or password that you export where pmcp starts, and that is neither
+  in the address nor named in the server's catalog entry. The table has examples.
+- `npx` starts the server, and your `~/.npmrc` takes the login for a registry from an exported
+  variable such as `${GITHUB_TOKEN}`. The server itself need not use an exported key. `${NPM_TOKEN}`
+  and `${NODE_AUTH_TOKEN}` work as before.
+
+| Server | Address in the project's files | Exported, and no longer inherited beside it |
+|---|---|---|
+| `postgres` | `POSTGRES_URL` without a password | `PGPASSWORD` |
+| `mysql` | `MYSQL_HOST` | `MYSQL_PWD`, `MYSQL_PASSWORD` |
+| `redis` | `REDIS_URL` without a password | `REDIS_PASSWORD`, `REDIS_PWD` |
+| `grafana` | `GRAFANA_URL` | `GRAFANA_PASSWORD`, `GRAFANA_API_KEY` |
+| `mongodb` | `MDB_MCP_CONNECTION_STRING` with an AWS sign-in | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
+| `aws-kb-retrieval` | `AWS_REGION` | `AWS_SESSION_TOKEN` |
+| `dbt` | `DBT_HOST` | passwords that your dbt profiles read from the environment |
+| `sentry` | `SENTRY_HOST` | `OPENAI_API_KEY` and keys of other model providers |
+| `argocd`, `clickhouse`, `confluence`, `dynatrace`, `elasticsearch`, `home-assistant`, `jira`, `meilisearch`, `neo4j`, `qdrant`, `snowflake` | their address, site or account | every key that the entry does not name |
+| a server from your own or a project's `.pmcp/manifest.yaml` | the value of its `env_var`, if that is no key's name | every key, such as `GITHUB_TOKEN` |
+
+This is often so in CI, where the job exports the keys and the address is in a file of the
+repository. You are not affected if the address is exported, in your user store or in the server's
+entry, or if the project's files give the server only a key or an ID, such as
+`AZURE_SUBSCRIPTION_ID`, `BIGQUERY_PROJECT` or `XERO_CLIENT_ID`.
+
+**What changed.** Such a server starts without the exported variables that look like a key by their
+name, or that are a URL with a login in it. It may then fail to sign in. It still gets the variables
+that its catalog entry names, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings and
+those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes: it still inherits what you
+export, unless an agent registered it.
+
+**What to do.** Only if you trust the address, choose one:
+
+- For this project: write the address in the `env` of the server's entry in the project's
+  `.mcp.json`, and run `pmcp trust approve` for that file. Or put the password in the address in
+  `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can. A server with its address in
+  the project's entry gets the keys that you export, not those in your user store.
+- For every project: export the address where pmcp starts, or store it:
+
+  ```bash
+  pmcp secrets set POSTGRES_URL --scope user
+  ```
+
+  It is then used in all your projects, also where a project's `.env` has another one. If the
+  server's main key is from the project's files, as `SENTRY_AUTH_TOKEN` can be, only the export counts
+  for `SENTRY_HOST`.
+
+If your `~/.npmrc` takes the login for a registry from another exported variable, such as
+`${GITHUB_TOKEN}`, `npx` does not see it for such a server either. Write the token itself into
+`~/.npmrc`, or export it as `NPM_TOKEN` and name that one there.
+
+Then run `gateway.refresh`. After you exported something, restart pmcp instead.
+
+**How to verify.** In the project's directory, `pmcp doctor` has no line with
+`from the environment, because a project's .env files set` for the server. It looks at the variables
+of your shell, not at those of the gateway's service, whose log has the same line. The line stays if
+you put the password in the address, or changed only your `~/.npmrc`. Then check that the server
+starts and can sign in.
+
+## npx takes nothing from the directory pmcp runs in
+
+**What changed.** A server that `npx` or `npm exec` fetches takes nothing from the directory in
+which pmcp runs, or from those above it: no `.npmrc`, no `package.json`, no `node_modules`. This is
+so for the servers of the catalog, those an agent registered, and each entry without a `cwd` whose
+`command` is `npx` or `npm`, also behind `cmd /c`, and whose `args` have `-y` or name a version. The
+server itself still starts in that directory. npm 7 or newer is needed.
+
+**What to do.** Look at the directories in which you start pmcp, and at the entries with `npx` in the
+`.mcp.json` there and in your `~/.mcp.json`.
+
+| You have | What to do |
+|---|---|
+| a project `.npmrc` with the registry or the login for a server's package | Move those lines to your `~/.npmrc`, for example `@my-company:registry=https://npm.example.com/` and the login that belongs to it ([if it is in a variable](#exported-keys-beside-an-address-from-a-projects-env-files)). Or give the server's entry a `cwd`. |
+| an entry such as `npx -y my-server` that is meant to run the copy in the project's `node_modules` | Give the entry a `cwd`; in a project's `.mcp.json`, `"cwd": "."` is the project. Otherwise npm fetches the package from your registry, maybe in another version. |
+| a server that calls programs such as `eslint` or `tsc` from the project's `node_modules/.bin` | Give the entry a `cwd`. That folder is not on the server's `PATH` otherwise. |
+| a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
+| `NODE_OPTIONS` exported with a package that only the project has installed, such as `--import tsx` | Write the full path of its file there, or give the entry a `cwd`. pmcp does not start such a server otherwise, and says so. |
+
+An entry without `-y` and without a version, such as `npx my-server`, needs no change, also with
+`yes=true` in your `~/.npmrc`, nor does one that names a folder, such as `npx ./my-server`.
+
+npm keeps packages that it fetched earlier in `~/.npm/_npx`, and may use them again. To have all of
+them fetched again, delete that folder.
+
+**How to verify.** The server starts, for example at a call of one of its tools. If it does not, run
+pmcp with `--log-level debug`: its log then has npm's own message, such as `E404` with the address of
+the registry that npm asked.
+
+## pmcp's own tokens are not passed on
+
+**Am I affected?** You are if you run an agent, a terminal or a script as a server, and it signs in
+to this gateway with the `PMCP_AUTH_TOKEN` it inherited. A client that `pmcp setup` configured reads
+the token from that variable, so one that runs inside such a server gets HTTP 401.
+
+**What changed.** No program that pmcp starts inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`.
+
+**What to do.** Write the token in the `env` of that server's entry, in your own `~/.mcp.json`. pmcp
+does not fill in `${PMCP_AUTH_TOKEN}` there.
+
+**How to verify.** The program inside that server connects to the gateway again.
+
+## Rolling back to 8.0.0
+
+Install 8.0.0 by its exact version, in the way you installed pmcp, and restart the gateway:
+
+```bash
+uv tool install --force --python 3.12 'pmcp==8.0.0'
+# or, in the environment that has pmcp:
+pip install 'pmcp==8.0.0'
+uv pip install 'pmcp==8.0.0'
+# then
+systemctl --user restart pmcp
+pmcp --version
+```
+
+Where a client or service runs `uvx` with a later version, write `uvx --python 3.12 pmcp@8.0.0` and
+restart it. With `uv tool`, that version then stays pinned. To upgrade again, run
+`uv tool install --force --python 3.12 pmcp`. What you did in step 2 can stay. Three things are as
+before again:
+
+- A server inherits the keys that you export also beside an address from a project's `.env` files, and
+  `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, unless an agent registered it.
+- `npx` reads the `.npmrc`, `package.json` and `node_modules` of the directory that pmcp runs in.
+- 8.0.0 has its own Skills pin,
+  `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`.
+
+
 # Upgrading from 7.x to 8.0
 
 pmcp 8.0.0 is a major release because it needs Python 3.12 or newer. It also changes what a
@@ -13,10 +197,14 @@ affected if:
 Everyone else can upgrade without any other step. **7.x gets no more fixes,** so the upgrade is
 recommended for everyone.
 
+**The commands in this guide now use 8.1.0 or later.** So read the
+[guide for 8.1](#upgrading-from-80-to-81) too. It is short, and most people are not affected. You
+install once.
+
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for 8.0.0, in the same
 order. Each one answers four questions: **Am I affected?**, **What changed**, **What to do**, and
-**How to verify**. The [CHANGELOG](CHANGELOG.md) has the full detail. Below this guide are
-[the one for 8.1](#upgrading-from-80-to-81), [the one for 7.1](#upgrading-from-70-to-71), the
+**How to verify**. The [CHANGELOG](CHANGELOG.md) has the full detail. Above this guide is
+[the one for 8.1](#upgrading-from-80-to-81). Below it are [the one for 7.1](#upgrading-from-70-to-71), the
 [6.x to 7.0 guide](#upgrading-from-6x-to-70), the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
 [4.x to 5.0 guide](#upgrading-from-4x-to-50).
 
@@ -24,10 +212,11 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
 
 | You run now | Read and do, in this order |
 |---|---|
-| 7.1.0 | The [checklist for 8.0](#upgrade-checklist-for-80) |
+| 8.0.0 | Not this guide: read [the one for 8.1](#upgrading-from-80-to-81) |
+| 7.1.0 | Steps 1 and 2 of [the guide for 8.1](#what-to-do-for-81), then the [checklist for 8.0](#upgrade-checklist-for-80) |
 | a build from `main` after 7.1.0 | The same. You may have done some of the steps already |
-| 7.0.0 | Steps 1 and 2 of [the guide for 7.1](#what-to-do-for-71), then the [checklist for 8.0](#upgrade-checklist-for-80) |
-| 4.x, 5.x or 6.0.0 | The guides in between, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70), then the [checklist for 8.0](#upgrade-checklist-for-80). You install once |
+| 7.0.0 | Steps 1 and 2 of [the guide for 7.1](#what-to-do-for-71), then the row for 7.1.0 |
+| 4.x, 5.x or 6.0.0 | The guides in between, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70), then the row for 7.1.0. You install once |
 | 3.x or 2.x | First the archived guides that [the table for 7.0](#which-guides-you-need-for-70) names |
 
 ## Upgrade checklist for 8.0
@@ -42,7 +231,7 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
    has a `.env` or `.env.pmcp`, run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.0.0 doctor
+   uvx --python 3.12 pmcp@8.1.0 doctor
    ```
 
    Look for lines with `in a project's .env files, not used`, and for failed ones with
@@ -67,7 +256,7 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
    | `uv tool install pmcp` | `uv tool install --force --python 3.12 pmcp`. uv downloads that Python if you have none. Name a newer one if you prefer it |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment if it has Python 3.12 or newer, else [in a new one](#pmcp-needs-python-312-or-newer) |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment if it has Python 3.12 or newer, else [in a new one](#pmcp-needs-python-312-or-newer) |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.1.0` there, and for `pmcp` in the commands of this guide |
    | a container | build the image again, see [Python](#pmcp-needs-python-312-or-newer) |
 
    To stay on 7.x for now, use `uv tool install --force 'pmcp<8'`, `pip install 'pmcp<8'`,
@@ -113,7 +302,7 @@ pmcp that runs on it. The container image that you build from this repository al
 **What changed.** pmcp 7.x also runs on 3.10 and 3.11; 8.0.0 does not. Nothing tells you: on an older
 Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp`, `pmcp upgrade` and `uvx pmcp` report no
 error and stay on the last 7.x, which gets no more fixes. Only a command that names the version, such
-as `uvx pmcp@8.0.0` or `uvx pmcp@latest`, fails there.
+as `uvx pmcp@8.1.0` or `uvx pmcp@latest`, fails there.
 
 **What to do.** It depends on how you installed pmcp:
 
@@ -240,7 +429,8 @@ systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<prin
 systemctl --user restart pmcp
 ```
 
-For 8.0.0 it prints `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`.
+For 8.0.0 it prints `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`. 8.1.0 has
+[another one](#what-to-do-for-81).
 
 **How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
 `gateway-health` skill. An empty list usually means that the pin does not match the installed
@@ -278,123 +468,6 @@ means there is something to do before you restart on 7.1.0.
 | [First-party Skills need the 8.0.0 manifest pin](#first-party-skills-need-the-800-manifest-pin) | Reverse: 7.1.0 has its own pin, `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
 
 
-# Upgrading from 8.0 to 8.1
-
-**You are affected only if** one of these is true:
-
-- a project's `.env` or `.env.pmcp` has the address of a server, and that server signs in with a key
-  or password that you export:
-  [exported keys](#exported-keys-beside-an-address-from-a-projects-env-files),
-- a project has settings, packages or programs of npm that a server used, or a Node version of its
-  own: [npx](#npx-takes-nothing-from-the-directory-pmcp-runs-in), or
-- you run an agent, a terminal or a script as a server, and it signs in to this gateway:
-  [pmcp's own tokens](#pmcps-own-tokens-are-not-passed-on).
-
-Everyone else can upgrade without any step. All the steps work on 8.0.0 too, so you can do them
-before the upgrade. An approved `.mcp.json` must be approved again after a change. To go back to
-8.0.0, install it by its exact version. What you changed can stay.
-
-## Exported keys beside an address from a project's `.env` files
-
-**Am I affected?** You are if both are true for a local server:
-
-- pmcp takes its address from a project's `.env` or `.env.pmcp`. That is also where
-  `pmcp secrets set NAME --scope project` and `gateway.auth_connect` with `scope="project"` store it.
-- It signs in with a key or password that you export where pmcp starts, and that is neither in the
-  address nor named in the server's catalog entry.
-
-| Server | Address in the project's files | Exported, and no longer inherited beside it |
-|---|---|---|
-| `postgres` | `POSTGRES_URL` without a password | `PGPASSWORD` |
-| `mysql` | `MYSQL_HOST` | `MYSQL_PWD`, `MYSQL_PASSWORD` |
-| `redis` | `REDIS_URL` without a password | `REDIS_PASSWORD`, `REDIS_PWD` |
-| `grafana` | `GRAFANA_URL` | `GRAFANA_PASSWORD`, `GRAFANA_API_KEY` |
-| `mongodb` | `MDB_MCP_CONNECTION_STRING` with an AWS sign-in | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
-| `aws-kb-retrieval` | `AWS_REGION` | `AWS_SESSION_TOKEN` |
-| `dbt` | `DBT_HOST` | passwords that your dbt profiles read from the environment |
-| `sentry` | `SENTRY_HOST` | `OPENAI_API_KEY` and keys of other model providers |
-| `argocd`, `clickhouse`, `confluence`, `dynatrace`, `elasticsearch`, `home-assistant`, `jira`, `meilisearch`, `neo4j`, `qdrant`, `snowflake` | their address, site or account | every key that the entry does not name |
-| a server from your own or a project's `.pmcp/manifest.yaml` | the value of its `env_var`, if that is no key's name | every key, such as `GITHUB_TOKEN` |
-
-This is often so in CI, where the job exports the keys and the address is in a file of the
-repository. You are not affected if the address is exported, in your user store or in the server's
-entry, or if the project's files give the server only a key or an ID, such as
-`AZURE_SUBSCRIPTION_ID`, `BIGQUERY_PROJECT` or `XERO_CLIENT_ID`.
-
-**What changed.** Such a server starts without the exported variables that look like a key by their
-name, or that are a URL with a login in it. It may then fail to sign in. It still gets the variables
-that its catalog entry names, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings and
-those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes: it still inherits what you
-export, unless an agent registered it.
-
-**What to do.** Only if you trust the address, choose one:
-
-- For this project: write the address in the `env` of the server's entry in the project's
-  `.mcp.json`, and run `pmcp trust approve` for that file. Or put the password in the address in
-  `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can. A server with its address in
-  the project's entry gets the keys that you export, not those in your user store.
-- For every project: export the address where pmcp starts, or store it:
-
-  ```bash
-  pmcp secrets set POSTGRES_URL --scope user
-  ```
-
-  It is then used in all your projects, also where a project's `.env` has another one. If the
-  server's main key is from the project's files, as `SENTRY_AUTH_TOKEN` can be, only the export counts
-  for `SENTRY_HOST`.
-
-If your `~/.npmrc` takes the login for a registry from another exported variable, such as
-`${GITHUB_TOKEN}`, `npx` does not see it for such a server either. Write the token itself into
-`~/.npmrc`, or export it as `NPM_TOKEN` and name that one there.
-
-Then run `gateway.refresh`. After you exported something, restart pmcp instead.
-
-**How to verify.** In the project's directory, `pmcp doctor` has no line with
-`from the environment, because a project's .env files set` for the server. It looks at the variables
-of your shell, not at those of the gateway's service, whose log has the same line.
-
-## npx takes nothing from the directory pmcp runs in
-
-**What changed.** A server that `npx` or `npm exec` fetches takes nothing from the directory in
-which pmcp runs, or from those above it: no `.npmrc`, no `package.json`, no `node_modules`. This is
-so for the servers of the catalog, those an agent registered, and each entry without a `cwd` whose
-`command` is `npx` or `npm` and whose `args` have `-y` or name a version. The server itself still
-starts in that directory. npm 7 or newer is needed.
-
-**What to do.** Look at the directories in which you start pmcp, and at the entries with `npx` in the
-`.mcp.json` there and in your `~/.mcp.json`.
-
-| You have | What to do |
-|---|---|
-| a project `.npmrc` with the registry or the login for a server's package | Move those lines to your `~/.npmrc`, for example `@my-company:registry=https://npm.example.com/` and the login that belongs to it ([if it is in a variable](#exported-keys-beside-an-address-from-a-projects-env-files)). Or give the server's entry a `cwd`. |
-| an entry such as `npx -y my-server` that is meant to run the copy in the project's `node_modules` | Give the entry a `cwd`; in a project's `.mcp.json`, `"cwd": "."` is the project. Otherwise npm fetches the package from your registry, maybe in another version. |
-| a server that calls programs such as `eslint` or `tsc` from the project's `node_modules/.bin` | Give the entry a `cwd`. That folder is not on the server's `PATH` otherwise. |
-| a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
-| `NODE_OPTIONS` exported with a package that only the project has installed, such as `--import tsx` | Write the full path of its file there, or give the entry a `cwd`. pmcp does not start such a server otherwise, and says so. |
-
-An entry without `-y` and without a version, such as `npx my-server`, needs no change, also with
-`yes=true` in your `~/.npmrc`, nor does one that names a folder, such as `npx ./my-server`.
-
-npm keeps packages that it fetched earlier in `~/.npm/_npx`, and may use them again. To have all of
-them fetched again, delete that folder.
-
-**How to verify.** Call a tool of the server. If npm does not find a package, the message has `E404`
-and the address of the registry that it asked.
-
-## pmcp's own tokens are not passed on
-
-**Am I affected?** You are if you run an agent, a terminal or a script as a server, and it signs in
-to this gateway with the `PMCP_AUTH_TOKEN` it inherited. A client that `pmcp setup` configured reads
-the token from that variable, so one that runs inside such a server gets HTTP 401.
-
-**What changed.** No program that pmcp starts inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`.
-
-**What to do.** Write the token in the `env` of that server's entry, in your own `~/.mcp.json`. pmcp
-does not fill in `${PMCP_AUTH_TOKEN}` there.
-
-**How to verify.** The program inside that server connects to the gateway again.
-
-
 # Upgrading from 7.0 to 7.1
 
 pmcp 7.1.0 sets clearer limits between your own files and those of a project. **You are affected
@@ -409,8 +482,9 @@ Everyone else can upgrade without any of the steps below, unless you use a `regi
 recommended. The [CHANGELOG](CHANGELOG.md) has every change. If you run an older version, start with
 the table in [the guide for 7.0](#which-guides-you-need-for-70).
 
-**The commands in this guide now use 8.0.0 or later,** and 7.x gets no more fixes. So do steps 1 and 2
-here, then the [checklist for 8.0](#upgrade-checklist-for-80). You install once.
+**The commands in this guide now use 8.1.0 or later,** and 7.x gets no more fixes. So do steps 1 and 2
+here, then steps 1 and 2 of [the guide for 8.1](#what-to-do-for-81) and the
+[checklist for 8.0](#upgrade-checklist-for-80). You install once.
 
 ## What to do for 7.1
 
@@ -418,8 +492,8 @@ here, then the [checklist for 8.0](#upgrade-checklist-for-80). You install once.
    run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.0.0 secrets check
-   uvx --python 3.12 pmcp@8.0.0 trust approve --dry-run .pmcp/manifest.yaml
+   uvx --python 3.12 pmcp@8.1.0 secrets check
+   uvx --python 3.12 pmcp@8.1.0 trust approve --dry-run .pmcp/manifest.yaml
    ```
 
    If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before each command.
@@ -447,8 +521,8 @@ here, then the [checklist for 8.0](#upgrade-checklist-for-80). You install once.
 4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
    release: the packaged `gateway-health` skill explains `own_command_line`. Review the files, then
    [print the pin and export it](#first-party-skills-need-the-700-manifest-pin). For 7.1.0 it is
-   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. 8.0.0 has
-   [another one](#first-party-skills-need-the-800-manifest-pin).
+   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. 8.1.0 has
+   [another one](#what-to-do-for-81).
 
 Two more things, for few people:
 
@@ -491,11 +565,12 @@ a server that a project configures gets its key from that project, no longer fro
 Skills, you can upgrade without any other step. If you work with project files, the upgrade is
 recommended.
 
-**The install commands in this guide now install 8.0.0 or later.** So read the
-[guide for 7.1](#upgrading-from-70-to-71) and the [guide for 8.0](#upgrading-from-7x-to-80) too. They need Python 3.12 or newer. On an
+**The install commands in this guide now install 8.1.0 or later.** So read the
+[guide for 7.1](#upgrading-from-70-to-71), the [guide for 8.0](#upgrading-from-7x-to-80) and the
+[guide for 8.1](#upgrading-from-80-to-81) too. They need Python 3.12 or newer. On an
 older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
 
-This file has five guides: [the one for 8.0](#upgrading-from-7x-to-80),
+This file has six guides: [the one for 8.1](#upgrading-from-80-to-81), [the one for 8.0](#upgrading-from-7x-to-80),
 [the one for 7.1](#upgrading-from-70-to-71), this one, the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
 [4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
 CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four questions:
@@ -506,28 +581,29 @@ CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four 
 
 | You run now | Read and do, in this order |
 |---|---|
-| 7.0.0 or 7.1.0 | Not this guide: read [the table for 8.0](#which-guides-you-need-for-80) |
-| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70), then steps 1 and 2 of [the guide for 7.1](#what-to-do-for-71) and the [checklist for 8.0](#upgrade-checklist-for-80). You install once |
+| 7.0.0 or later | Not this guide: read [the table for 8.0](#which-guides-you-need-for-80) |
+| 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70), then the row for 7.0.0 in [the table for 8.0](#which-guides-you-need-for-80). You install once |
 | a build from `main` after 6.0.0 | The same. You may have done some of the steps already |
-| 5.0.0 | The guides for 6.0, 7.0, 7.1 and 8.0, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 5.0.0 | The guides for 6.0, 7.0, 7.1, 8.0 and 8.1, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 4.0.0 or 4.0.1 | All guides in this file, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
 
 ### From 4.x or 5.x to 7.0
 
-You can install the newest version, 8.0.0, in one step. Do the steps of each guide that applies:
+You can install the newest version, 8.1.0, in one step. Do the steps of each guide that applies:
 
 1. Before the install: from 4.x, the steps that the [4.x to 5.0 guide](#before-you-install) lists.
    Its commands that name 5.0.0 work as they stand, and later versions keep what they save. Then
    the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60) and
    [Before you upgrade to 7.0](#before-you-upgrade-to-70), steps 1 and 2 of
-   [the guide for 7.1](#what-to-do-for-71), and [Before you upgrade to 8.0](#before-you-upgrade-to-80).
+   [the guide for 7.1](#what-to-do-for-71), [Before you upgrade to 8.0](#before-you-upgrade-to-80), and
+   steps 1 and 2 of [the guide for 8.1](#what-to-do-for-81).
 2. Install and restart once, as [Install 8.0.0](#install-800) says, and store the
    [second variable](#install-600) that four servers need since 6.0.0.
 3. After it: the last steps of the [guide for 5.0](#after-the-upgrade), if you come from 4.x, and
    those [for 6.0](#after-the-upgrade-to-60). Take the Skills pin from
-   [the guide for 8.0](#first-party-skills-need-the-800-manifest-pin).
+   [the guide for 8.1](#what-to-do-for-81).
 
 To go back later, use the rollback section for the version you had:
 [5.0.0](#rolling-back-to-500) or [4.0.1](#rolling-back-to-401). For 4.0.1, first do what the
@@ -542,8 +618,8 @@ you did for 7.0 and later can stay. Only the Skills pin is another one for each 
    run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.0.0 secrets check
-   uvx --python 3.12 pmcp@8.0.0 trust approve --dry-run .mcp.json
+   uvx --python 3.12 pmcp@8.1.0 secrets check
+   uvx --python 3.12 pmcp@8.1.0 trust approve --dry-run .mcp.json
    ```
 
    The first lists, under `unavailable_servers`, each server that this version does not start, with
@@ -570,7 +646,7 @@ you did for 7.0 and later can stay. Only the Skills pin is another one for each 
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.1.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 6.x for now, use `uv tool install --force 'pmcp<7'`, `pip install 'pmcp<7'`,
    `uv pip install 'pmcp<7'` or `uvx pmcp@6.0.0`, and pin `pmcp<7` in any requirements file or
@@ -731,7 +807,7 @@ through a chat client, and use none of the servers in
 [this table](#catalog-servers-get-more-of-your-stored-values) and no first-party Skills, you can
 upgrade without any other step.
 
-**The install commands in this guide now install 8.0.0 or later.** So read the
+**The install commands in this guide now install 8.1.0 or later.** So read the
 [guide for 7.0](#upgrading-from-6x-to-70) too. It says how to
 [do all in one step](#from-4x-or-5x-to-70). They need Python 3.12 or newer. On an
 older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
@@ -790,7 +866,7 @@ You can install the newest version in one step, but every guide in between appli
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.1.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
    `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
@@ -1032,7 +1108,7 @@ allow each one, and a gateway over HTTP without a login serves only the computer
 it runs on. Some keys have a new name, and some settings that were ignored now
 stop the start.
 
-**The install commands in this guide now install 8.0.0 or later.** So read the
+**The install commands in this guide now install 8.1.0 or later.** So read the
 guides [for 6.0](#upgrading-from-5x-to-60) and [for 7.0](#upgrading-from-6x-to-70)
 too. The last one says how to [do all in one step](#from-4x-or-5x-to-70). They need Python 3.12 or newer. On an
 older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
@@ -1229,7 +1305,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.1.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not

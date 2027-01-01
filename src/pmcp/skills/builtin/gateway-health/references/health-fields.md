@@ -49,7 +49,10 @@
     approves it again.
   - `next_step`: the gateway's suggested fix, when it has one. A command that
     allows a server or stores a variable is for the user to run, and so is a
-    change of the user's or a project's files.
+    change of the user's or a project's files. For a server that runs, it can also
+    be a note: pmcp keeps exported variables from the server, because a project's
+    `.env` files set a value for it that may be an address. This matters only if
+    the server cannot sign in. The user finds the names in pmcp's log.
 - `last_refresh_ts`: when the gateway started, or last connected or disconnected
   a server on request, in seconds since the Unix epoch. A server that starts on
   first use does not change it.

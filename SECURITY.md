@@ -4,14 +4,15 @@
 
 | Version | Supported |
 |---------|-----------|
-| 8.0.x   | ✅ Active  |
-| 7.1.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 7.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 6.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 5.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 4.0.x   | ❌ No longer supported; upgrade to 8.0.x |
-| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.0.x |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.0.x |
+| 8.1.x   | ✅ Active  |
+| 8.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 7.1.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 7.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 6.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 5.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 4.0.x   | ❌ No longer supported; upgrade to 8.1.x |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.1.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.1.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -26,7 +27,15 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 7.x to 8.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+To upgrade from 8.0 to 8.1, follow [MIGRATING.md](MIGRATING.md): it covers who
+is affected and how to roll back to 8.0.0. From 8.1.0 on, a server whose address
+may come from a project's `.env` files does not inherit the user's exported keys,
+unless its catalog entry names them; a server that `npx` fetches takes no npm
+settings, packages or programs from the directory pmcp runs in; and no program
+inherits pmcp's own tokens.
+
+To upgrade from 7.x to 8.0, follow the
+[7.x → 8.0 guide](MIGRATING.md#upgrading-from-7x-to-80) in the same file: it covers each
 breaking change, how to verify the fix, and how to roll back to 7.1.0. 8.0.0
 needs Python 3.12 or newer; on an older Python, the upgrade commands stay on the
 last 7.x, which gets no more fixes. From 8.0.0 on, a project's `.env` files give

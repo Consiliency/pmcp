@@ -52,19 +52,31 @@ pip install pmcp
 
 ```
 
+### Upgrading from 8.0
+
+8.1.0 concerns you if a project's `.env` files have the address of a server and you
+export a key or password for that server, or one that your `~/.npmrc` uses; if a
+server got npm settings, packages or a Node version from the directory pmcp runs in;
+or if an agent or a shell that you run as a server signs in to this gateway.
+[MIGRATING.md](MIGRATING.md) shows how to find these servers, what to do, and how to
+roll back to 8.0.0.
+
 ### Upgrading from 7.x
+
+You can install the newest version in one step: do what this section and the
+one above say.
 
 8.0.0 needs Python 3.12 or newer. On an older one, the upgrade commands report no
 error and stay on the last 7.x, which gets no more fixes. If you have settings or
 an exported key of your own for a server, a project's `.env` files give that
 server only its key, and no address or ID.
-[MIGRATING.md](MIGRATING.md) shows which Python runs pmcp, how to find the servers
-that lose a value, and how to roll back to 7.1.0. To stay on 7.x for now, pin `pmcp<8`.
+The [7.x → 8.0 guide](MIGRATING.md#upgrading-from-7x-to-80) shows which Python runs
+pmcp, how to find the servers that lose a value, and how to roll back to 7.1.0. To stay on 7.x for now, pin `pmcp<8`.
 
 ### Upgrading from 7.0
 
 You can install the newest version in one step: do what this section and the
-one above say.
+two above say.
 
 7.1.0 concerns you if you approved a project's `.mcp.json` or
 `.pmcp/manifest.yaml`, and your own `~/.pmcp/manifest.yaml`, `~/.mcp.json` or
@@ -78,7 +90,7 @@ servers, and how to roll back to 7.0.0.
 ### Upgrading from 6.x
 
 You can install the newest version in one step: do what this section and the
-two above say.
+three above say.
 
 From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
 configures gets its key from that project or from the environment, no longer from
@@ -91,7 +103,7 @@ servers that need it, and how to roll back to 6.0.0. To stay on 6.x for now, pin
 ### Upgrading from 5.x
 
 You can install the newest version in one step: do what this section and the
-three above say.
+four above say.
 
 In 6.0.0 a call whose tool failed has `ok: false`, and the MCP result around it
 `isError: true`, so programs that read gateway answers may have to change. 27
@@ -104,7 +116,7 @@ section for each change and how to roll back to 5.0.0. To stay on 5.x for now, p
 ### Upgrading from 4.x
 
 You can install the newest version in one step: do what this section and the
-four above say.
+five above say.
 
 5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
 catalog, `github`, `playwright` and `postgres` among them, stay off until you
@@ -117,7 +129,7 @@ to roll back to 4.0.1. To stay on 4.x for now, pin `pmcp<5`.
 
 ### Upgrading from 3.x
 
-First read the archived guide below, then the five sections above: you can
+First read the archived guide below, then the six sections above: you can
 install the newest version in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
@@ -581,9 +593,10 @@ logs a warning at the start. `/health` and `/metrics` answer at every address.
   the *v13 trust boundary* section of
   [`SECURITY.md`](SECURITY.md) for the full model.
 - Secrets you export in the shell that starts PMCP are inherited by child MCP
-  server processes; protect them accordingly. There are two exceptions: a server does
-  not get them [beside an address from a project's `.env` files](#exported-keys-beside-a-projects-address),
-  and no server inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`, which are PMCP's own.
+  server processes; protect them accordingly. There are three exceptions: a server does
+  not get what looks like a key [beside an address from a project's `.env` files](#exported-keys-beside-a-projects-address),
+  nor does one that [an agent registered](#discovered-packages-need-an-operators-approval), and no
+  server inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`, which are PMCP's own.
   If you run an agent or a shell as a server and it has to sign in to this gateway, write
   the token in the `env` of its entry. Keys that PMCP itself loads from a
   project `.env` or `.env.pmcp` are **not** propagated to spawned servers — only

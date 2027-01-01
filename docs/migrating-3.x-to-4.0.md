@@ -2,7 +2,7 @@
 
 > **Archived guide.** This is the 3.x → 4.0 upgrade guide, with short notes where
 > 5.0.0 changed something. To upgrade from 4.x, read
-> [MIGRATING.md](../MIGRATING.md): it has the guides for 5.0, 6.0, 7.0, 7.1 and 8.0.
+> [MIGRATING.md](../MIGRATING.md): it has the guides for 5.0, 6.0, 7.0, 7.1, 8.0 and 8.1.
 
 pmcp 4.0.0 is a major release because it refuses some things 3.1.0 accepted.
 Most of them affect only a gateway that serves HTTP in resource-server mode
