@@ -2133,6 +2133,11 @@ def exported_lines(config: ResolvedServerConfig) -> dict[str, str]:
                 f"does not get {shown}: its env has {line}, and {shown} is not "
                 "exported where pmcp starts. Export it there"
             )
+            if name in operator_managed_secret_keys():
+                why += (
+                    " and remove it from your pmcp store, because a stored key goes "
+                    "only to the server it is for; or write the value in the env"
+                )
         elif name in operator_managed_secret_keys():
             why = (
                 f"does not get {shown}: its env has {line}, but {shown} is also in "

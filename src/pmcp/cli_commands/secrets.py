@@ -25,6 +25,8 @@ from pmcp.config.loader import (
     project_decides,
     var_hint,
     was_looked_up,
+    withheld_beside_project,
+    withheld_hint,
 )
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
@@ -922,6 +924,10 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         asked.update(required_by_server.get(config.name, ()))
         if asked:
             required_by_server[config.name] = sorted(asked)
+        # Nor does it pass on a key beside an address from a project's .env files.
+        for name in lines.keys() & set(withheld_beside_project(config, project_root)):
+            hint = withheld_hint(config, [name])
+            lines[name] = f"{lines[name]}; it also {hint}" if lines[name] else hint
         if said := {name: f"{why}." for name, why in lines.items() if why}:
             notes[config.name] = said
             further |= asked & said.keys()

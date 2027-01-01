@@ -2725,8 +2725,10 @@ Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that 
 entry sets in its own `env` is not listed, unless it is empty and you did not export the
 variable, a `${NAME}`, or an `op://` reference that the entry does not ask pmcp to resolve.
 A variable that an entry [passes on](#passing-on-an-exported-variable) is present only if
-it is exported in the shell in which you run the command. `env_notes` says which `${NAME}`
-gives a server nothing, and what to do. Do not store such a variable.
+it is exported in the shell in which you run the command and the server gets it: not if it is
+in your store too, or [beside a project's address](#exported-keys-beside-a-projects-address).
+`env_notes` says which `${NAME}` gives a server nothing, and what to do. Do not store such a
+variable; if you did, export it and remove it from your store.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 

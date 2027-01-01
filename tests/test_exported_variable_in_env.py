@@ -227,9 +227,15 @@ def test_what_is_not_exported_is_left_out_and_named_once(
     elif where != "nowhere":
         (box.project / where).write_text(f"NEW={VALUE}\n")
     assert "NEW" not in _started(box, "mine", RESTART)
+    steps = "Export it there"
+    if where == "store":  # exported only, it would still not get it
+        steps += (
+            " and remove it from your pmcp store, because a stored key goes only to "
+            "the server it is for; or write the value in the env"
+        )
     assert _said(caplog) == [
         'Server \'mine\' does not get NEW: its env has "NEW": "${NEW}", and NEW is not '
-        "exported where pmcp starts. Export it there."
+        f"exported where pmcp starts. {steps}."
     ]
 
 
@@ -457,9 +463,39 @@ def test_secrets_check_counts_only_what_the_line_passes_on(
     if gets:
         assert notes == {}
     else:
-        say = "Remove it there" if exported else "Export it there."
+        say = "Remove it there" if exported else "Export it there"
         assert say in notes[name]["NEW"]
+        both = "Export it there and remove it from your pmcp store"
+        assert (both in notes[name]["NEW"]) is (stored and not exported)
     assert VALUE not in str(report)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("where", ["config", "overlay"])
+def test_secrets_check_does_not_count_a_key_beside_a_projects_address(
+    box: Box, where: str, stored: bool
+) -> None:
+    (box.project / ".env").write_text(f"POSTGRES_URL={POSTGRES}\n")
+    if where == "config":
+        box.config({"postgres": {"env": LINE}})
+    else:
+        box.overlay(server_env={"postgres": LINE})
+        box.config({"postgres": {}})
+    if stored:
+        box.store(PGPASSWORD="stored")
+    report = _checked(box)
+    assert report["ok"] is False and report["missing_keys"] == ["PGPASSWORD"]
+    assert "PGPASSWORD" not in report["available_keys"]
+    note = report["env_notes"]["postgres"]["PGPASSWORD"]
+    assert "does not get PGPASSWORD from the environment, because a project's" in note
+    assert ("Remove it there" in note) is stored
+    assert VALUE not in str(report) and POSTGRES not in str(report)
+    assert "PGPASSWORD" not in _started(box, "postgres")
+    # With an address of the user's own, the line passes it on.
+    if not stored:
+        box.monkeypatch.setenv("POSTGRES_URL", "mine")
+        report = _checked(box)
+        assert report["ok"] is True and report["env_notes"] == {}
 
 
 def test_secrets_check_does_not_ask_for_a_variable_that_is_not_filled_in(
