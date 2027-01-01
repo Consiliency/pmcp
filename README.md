@@ -2902,17 +2902,20 @@ What counts as a key, and what every server gets all the same, is as
 of the package managers stay, and so does every variable that does not look like a key.
 
 A server is one of the catalog if it runs the package of a catalog entry, whatever your entry is called
-and whatever its version and arguments are: with `npx`, `npm exec`, `bunx`, `uvx` or `uv tool run`, also
-by a full path or after `cmd /c`. For a program that you installed and start by its own name, a
-container, a script or another package nothing will change, nor where PMCP cannot tell which package
-a command runs, for example because of an option such as `--registry`.
+and whatever its version, registry and arguments are: with `npx`, `npm exec`, `bunx`, `uvx` or
+`uv tool run`, also by a full path or after `cmd /c`. Nothing will change for a server that PMCP does not
+recognize in this way: one started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env … npx` or
+`sh -c`, a package from a git address, a program that you installed and start by its own name, a container
+or a script.
 
-`pmcp doctor` has one line, `coming in 9.0`, if a server that you use will lose a variable. It names up to
-ten variables and counts the rest: first those that begin like a variable of one of these servers, last
-those that the catalog lists for another one. The gateway logs how many there are when it starts. A variable that only `npx` needs, for
+`pmcp doctor` has one line, `coming in 9.0`, if a server that you use will lose a variable. It leaves out a
+variable that another server in use will still get because its catalog entry or its `env` names it: most
+likely that is the server that needs it. The line always names what `dbt`, `kubernetes`, `serena` and
+`browser-use` will lose, because they run other programs or code of yours, and PMCP cannot know which keys
+those need. First come the variables that begin like one of these servers' own, last those that the catalog
+lists for a server that you do not use. A variable that only `npx` needs, for
 [a login line of your `~/.npmrc`](#exported-keys-beside-a-projects-address), is marked: `npx` will still
-get it. PMCP cannot know whether a server needs one: for most
-people there is nothing to do.
+get it. The gateway logs how many variables there are when it starts. For most people there is nothing to do.
 
 #### Servers that need more than one variable
 

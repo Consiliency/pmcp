@@ -71,6 +71,11 @@ def test_every_way_to_start_an_npm_package(name: str) -> None:
         ["/usr/local/bin/npx", "-y", package],
         ["C:\\Program Files\\nodejs\\npx.cmd", "-y", package],
         ["npx", f"alias@npm:{package}@1.0.0"],
+        ["npx", "--registry", "https://x.example", "-y", package],
+        ["npx", "-y", "--registry=https://x.example", package, "--registry", "its"],
+        ["npx", "--registry=https://x.example", "-p", package, "a-command"],
+        ["npm", "exec", "--registry", "https://x.example", "--", package],
+        ["npm", "--registry=https://x.example", "exec", package],
     ]
     assert {" ".join(line): _run(line) for line in lines} == {
         " ".join(line): name for line in lines
@@ -122,7 +127,13 @@ def test_the_same_name_in_the_other_registry_is_another_package(name: str) -> No
         "npx @notionhq/notion-mcp-server@file:x",
         # Two packages, or an option that pmcp cannot place.
         "npx -p other -p @notionhq/notion-mcp-server a-command",
-        "npx --registry https://x.example @notionhq/notion-mcp-server",
+        "npx --registry",
+        "npx --registry= @notionhq/notion-mcp-server",
+        "npx --registry -y @notionhq/notion-mcp-server",
+        "npx -p --registry https://x.example @notionhq/notion-mcp-server",
+        "npx --registry https://x.example another-package",
+        "npx --registry @notionhq/notion-mcp-server",
+        "npx --registry https://x.example --unknown @notionhq/notion-mcp-server",
         "npx -c notion-mcp-server",
         # The package is there, and something else runs.
         "npx -p @notionhq/notion-mcp-server node server.js",
@@ -136,6 +147,11 @@ def test_the_same_name_in_the_other_registry_is_another_package(name: str) -> No
         "uvx ./mcp-server-git",
         "uvx --unknown mcp-server-git",
         "uv run mcp-server-git",
+        "uv run --with mcp-server-git mcp-server-git",
+        "env A=b npx -y @notionhq/notion-mcp-server",
+        "sh -c npx @notionhq/notion-mcp-server",
+        "yarn dlx @notionhq/notion-mcp-server",
+        "pipx run mcp-server-git",
         "npm install @notionhq/notion-mcp-server",
         "bun run @notionhq/notion-mcp-server",
         "pnpm dlx @notionhq/notion-mcp-server",

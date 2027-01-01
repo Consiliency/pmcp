@@ -49,6 +49,22 @@ def _as_npx(args: list[str]) -> list[str]:
     return [*options, *args[first:]]
 
 
+def _without_registry(args: list[str], npm_exec: bool) -> list[str]:
+    """The arguments of npx or npm without ``--registry URL``: another registry, such as
+    a company's mirror, has the package by the same name, as for an ``--index`` of uvx."""
+    while True:
+        stopped = _npx_options(args, npm_exec=npm_exec)[2]
+        name, joined, value = (stopped or "").partition("=")
+        if stopped is None or name != "--registry":
+            return args
+        at = args.index(stopped)  # the first one: no option takes it as its value
+        rest = args[at + 1 :] if joined else args[at + 2 :]
+        value = value if joined else "".join(args[at + 1 : at + 2])
+        if not value or value.startswith("-"):
+            return args
+        args = [*args[:at], *rest]
+
+
 def _package_run_by(command: str, args: list[str]) -> tuple[str, bool] | None:
     """The one package whose program a command line runs, and whether it is a Python
     package. ``None`` if that is not certain."""
@@ -56,6 +72,8 @@ def _package_run_by(command: str, args: list[str]) -> tuple[str, bool] | None:
     executable = normalized_executable_name(command)
     if executable == "bunx" or (executable == "bun" and args[:1] == ["x"]):
         command, args = "npx", _as_npx(args[executable == "bun" :])
+    elif executable in ("npx", "npm"):
+        args = _without_registry(args, executable == "npm")
     read = _npm_command_specs(command, args)
     if read is None:
         program = uv_tool_program(command, args)
@@ -82,8 +100,8 @@ def catalog_server_run_by(command: str, args: list[str]) -> ServerConfig | None:
 
     Every local entry of the catalog runs a package with ``npx`` or ``uvx``. What is
     not read here, and so is no server of the catalog: a program that is installed
-    and started by its own name, a container, a script, and ``pnpm dlx``, ``yarn dlx``
-    or ``pipx run``.
+    and started by its own name, a container, a script, and ``pnpm dlx``, ``yarn dlx``,
+    ``pipx run`` or ``uv run``.
     """
     from pmcp.manifest.loader import shipped_servers
 

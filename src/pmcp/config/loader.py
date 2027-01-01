@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -4062,6 +4063,46 @@ def manifest_servers_in_use(
             legacy_auto_start=legacy_auto_start and server.name not in disabled,
         )
     }
+
+
+def servers_in_use(
+    configs: Sequence[ResolvedServerConfig],
+    servers: Mapping[str, "ManifestServerConfig"],
+    project_root: Path | None,
+    custom_config_path: Path | None,
+) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
+    """``configs``, and those of the catalog's ``servers`` without an entry there that
+    the user turned on (in ``autoStart``, provisioned or allowed) or a project
+    configures, and that have their key. Then why the others of these start nothing:
+    held, or a value cannot be read."""
+    from pmcp.env_store import CredentialUnavailableError
+    from pmcp.server_approvals import server_approvals
+
+    used = load_enabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    ) - load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    used |= set(load_provisioned_registry())
+    with contextlib.suppress(Exception):  # an unreadable list allows nothing
+        used |= set(server_approvals(project_root=project_root))
+    found = list(configs)
+    failed: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        used |= {name for name, server in servers.items() if project_decides(server)}
+        for name in sorted(used & servers.keys() - {c.name for c in configs}):
+            try:
+                config = manifest_server_to_config(servers[name], project_root)
+            except CredentialUnavailableError as exc:
+                failed[name] = exc.reason
+                continue
+            key = servers[name].env_var
+            if key is None or key in (getattr(config.config, "env", None) or {}):
+                found.append(config)
+    failed |= {
+        c.name: c.credential_unavailable for c in found if c.credential_unavailable
+    }
+    return [config for config in found if config.name not in failed], failed
 
 
 def resolve_startup_configs(

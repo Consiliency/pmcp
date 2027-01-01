@@ -35,6 +35,12 @@ VALUE = "users-password"
 POSTGRES = {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-postgres"]}
 GIT = {"command": "uvx", "args": ["mcp-server-git", "--repository", "/work"]}
 OWN = {"command": "own-program", "args": []}
+DBT = {"command": LOCAL["dbt"].command, "args": LOCAL["dbt"].args}
+KUBERNETES = {"command": "npx", "args": LOCAL["kubernetes"].args}
+
+
+def _with(server: dict[str, Any], **env: str) -> dict[str, Any]:
+    return {**server, "env": env}
 
 
 @pytest.fixture(autouse=True)
@@ -138,28 +144,92 @@ def test_a_start_passes_what_the_preview_names(box: Box) -> None:
 # --- doctor -----------------------------------------------------------------------
 
 
+def _names(box: Box) -> list[str]:
+    """The variables that the line of doctor names."""
+    text = _doctor(box)
+    return text.split("these: ")[1].split(". ")[0].split(", ") if text else []
+
+
 def test_doctor_has_one_line_for_all_servers(box: Box) -> None:
-    _export(box, "B_KEY", "A_KEY", "PGPASSWORD")
+    _export(box, "B_KEY", "A_KEY")
     box.store(POSTGRES_URL="mine")
     box.config({"db": POSTGRES, "mine": GIT, "own": OWN})
+    start = (
+        "No action is needed for this version. From pmcp 9.0 on, servers of pmcp's "
+        "catalog get only the exported keys that the catalog lists for them. "
+    )
+    end = (
+        ' If a server needs one, add "NAME": "${NAME}" to the env of its entry; this '
+        "works now."
+    )
+    lost = "db and mine will then no longer get these: A_KEY, B_KEY. "
+    assert _doctor(box) == f"{start}{lost}Most likely there is nothing to do.{end}"
+    box.config({"db": POSTGRES, "k8s": KUBERNETES, "mine": GIT})
     assert _doctor(box) == (
-        "Nothing changes now, and most people need to do nothing. From pmcp 9.0 on, a "
-        "server of pmcp's catalog gets only the exported keys that the catalog lists "
-        "for it. Of your servers, db, mine will not get these exported variables: "
-        "A_KEY, B_KEY, PGPASSWORD (only db will). Only if a server needs one of them, "
-        'name it in the env of the server\'s entry: "NAME": "${NAME}". You can do that '
-        "now."
+        f"{start}db, k8s and mine will then no longer get these: A_KEY, B_KEY. "
+        "Check k8s: programs that it runs may need keys of your own. For the others "
+        f"there is most likely nothing to do.{end}"
+    )
+    box.config({"k8s": KUBERNETES, "models": DBT})
+    assert _doctor(box) == (
+        f"{start}k8s and models will then no longer get these: A_KEY, B_KEY. "
+        f"Check k8s and models: programs that they run may need keys of your own.{end}"
     )
 
 
-def test_doctor_names_ten_and_the_likely_ones_first(box: Box) -> None:
-    _export(box, *(f"B{i:02}_KEY" for i in range(8)), "POSTGRES_MY_KEY", "PGPASSWORD")
+def test_doctor_names_all_and_the_likely_ones_first(box: Box) -> None:
+    first = [f"B{i:02}_KEY" for i in range(18)]
     # Of other servers of the catalog.
-    _export(box, "APIFY_TOKEN", "ASANA_ACCESS_TOKEN", "STRIPE_SECRET_KEY")
+    last = ["APIFY_TOKEN", "ASANA_ACCESS_TOKEN", "STRIPE_SECRET_KEY"]
+    _export(box, *last, *first, "POSTGRES_MY_KEY", "PGPASSWORD")
     box.config({"db": POSTGRES, "mine": GIT})
+    assert _names(box) == ["POSTGRES_MY_KEY", *first, *last]
+
+
+def test_a_key_that_another_server_will_get_is_left_out(box: Box) -> None:
+    _export(box, "PGPASSWORD", "A_KEY", "B_KEY")
+    # The catalog lists it for one; the env of one names it, also of an own program.
+    box.config({"db": POSTGRES, "mine": _with(GIT, A_KEY="${A_KEY}")})
+    assert _names(box) == ["B_KEY"]
+    box.config({"mine": GIT, "own": _with(OWN, A_KEY="${A_KEY}", B_KEY="${B_KEY}")})
+    assert _names(box) == ["PGPASSWORD"]
+    # An own program without such a line gets every key, which says nothing.
+    box.config({"mine": GIT, "own": OWN})
+    assert _names(box) == ["A_KEY", "B_KEY", "PGPASSWORD"]
+
+
+@pytest.mark.parametrize("why", ["address", "withheld", "empty", "a value", "text"])
+def test_a_key_that_the_other_server_does_not_get_stays(box: Box, why: str) -> None:
+    name = "ACCESS_TOKEN" if why == "withheld" else "PGPASSWORD"
+    _export(box, name)
+    other: dict[str, Any] = {
+        "address": {},  # turned on without settings of the user's
+        "withheld": {"square": {"args": LOCAL["square"].args}},
+        "empty": {"db": _with(POSTGRES, PGPASSWORD="")},
+        "a value": {"db": _with(POSTGRES, PGPASSWORD="its-own")},
+        "text": {"db": _with(POSTGRES, PGPASSWORD="${OTHER}")},
+    }
+    if why == "address":
+        (box.project / ".env").write_text("POSTGRES_URL=postgresql://p.example/db\n")
+    box.config({"mine": GIT, **other[why]}, autoStart=["postgres"] * (why == "address"))
     text = _doctor(box) or ""
-    first = ", ".join(f"B{i:02}_KEY" for i in range(8))
-    assert f"variables: POSTGRES_MY_KEY, {first}, APIFY_TOKEN and 3 more. Only" in text
+    assert f" them. mine will then no longer get these: {name}. " in text
+
+
+def test_a_server_that_runs_other_programs_may_need_it_too(box: Box) -> None:
+    _export(box, "PGPASSWORD", "A_KEY")
+    box.config({"db": POSTGRES, "k8s": KUBERNETES, "mine": GIT})
+    text = _doctor(box) or ""
+    lost = "db, k8s and mine will then no longer get some of these: A_KEY, PGPASSWORD. "
+    assert lost in text and "Check k8s: " in text
+    # Not for the others, which most likely do not.
+    box.config({"db": _with(POSTGRES, A_KEY="${A_KEY}"), "k8s": KUBERNETES, "m": GIT})
+    assert " them. k8s will then no longer get these: A_KEY, PGPASSWORD. " in (
+        _doctor(box) or ""
+    )
+    lines = {"A_KEY": "${A_KEY}", "PGPASSWORD": "${PGPASSWORD}"}
+    box.config({"db": POSTGRES, "k8s": _with(KUBERNETES, **lines), "mine": GIT})
+    assert _doctor(box) is None
 
 
 @pytest.mark.parametrize("why", ["nothing exported", "own", "unused", "named", "gets"])
@@ -177,16 +247,22 @@ def test_doctor_says_nothing_without_a_change(box: Box, why: str) -> None:
     assert _doctor(box) is None
 
 
-@pytest.mark.parametrize("how", ["autoStart", "provisioned"])
-def test_a_server_without_an_entry_counts_if_it_is_used(box: Box, how: str) -> None:
+@pytest.mark.parametrize("how", ["autoStart", "provisioned", "allowed"])
+def test_a_server_without_an_entry_counts_if_it_is_used(
+    box: Box, caplog: pytest.LogCaptureFixture, how: str
+) -> None:
     _export(box, "A_KEY")
     if how == "autoStart":
         box.config({}, autoStart=["git"])
-    else:
+    elif how == "provisioned":
         path = box.home / ".config" / "pmcp" / "provisioned.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"git": null}')
-    assert "Of your servers, git will not get" in (_doctor(box) or "")
+    else:
+        allowed = "pmcp.server_approvals.server_approvals"
+        box.monkeypatch.setattr(allowed, lambda **_: {"git": None})
+    assert " them. git will then no longer get these: A_KEY. " in (_doctor(box) or "")
+    assert len(_gateway_log(box, caplog)) == 1
 
 
 def test_a_name_that_is_stored_too_is_not_named(box: Box) -> None:
@@ -194,7 +270,7 @@ def test_a_name_that_is_stored_too_is_not_named(box: Box) -> None:
     _export(box, "A_KEY", "B_KEY")
     box.store(A_KEY="stored")
     box.config({"mine": GIT})
-    assert "variables: B_KEY. Only" in (_doctor(box) or "")
+    assert _names(box) == ["B_KEY"]
     box.store(B_KEY="stored")
     assert _doctor(box) is None
 
@@ -205,13 +281,13 @@ def test_a_login_that_npx_itself_will_get_is_marked(box: Box, tmp_path: Path) ->
     _export(box, "CI_JOB_TOKEN")
     (box.home / ".npmrc").write_text("//r.example/:_authToken=${CI_JOB_TOKEN}\n")
     box.config({"db": POSTGRES, "mine": GIT})
-    marked = "variables: CI_JOB_TOKEN (npx itself will, for your npm login). Only"
+    marked = "these: CI_JOB_TOKEN (npx itself still will, for your npm login). "
     assert marked in (_doctor(box) or "")
     # Not if one npx of these servers will not get it: it needs the line.
     box.config({"db": POSTGRES, "other": {**POSTGRES, "cwd": str(box.project)}})
-    assert "variables: CI_JOB_TOKEN. Only" in (_doctor(box) or "")
+    assert _names(box) == ["CI_JOB_TOKEN"]
     box.config({"mine": GIT})
-    assert "variables: CI_JOB_TOKEN. Only" in (_doctor(box) or "")
+    assert _names(box) == ["CI_JOB_TOKEN"]
 
 
 def test_what_is_left_out_today_is_not_named(box: Box) -> None:
@@ -278,7 +354,27 @@ def test_the_log_has_one_line_at_the_start(
     assert "`pmcp doctor`" in text and "_KEY" not in text
 
 
-def test_the_log_has_none_without_a_change(
+@pytest.mark.parametrize(
+    ("servers", "said"),
+    [
+        ({}, False),  # 90 servers that an agent could start
+        ({"own": OWN}, False),
+        ({"db": POSTGRES}, False),
+        ({"mine": _with(GIT, PGPASSWORD="${PGPASSWORD}")}, False),
+        ({"mine": GIT}, True),
+    ],
+    ids=["none", "own", "gets", "named", "loses"],
+)
+def test_the_log_has_a_line_when_doctor_has(
+    box: Box, caplog: pytest.LogCaptureFixture, servers: dict[str, Any], said: bool
+) -> None:
+    _export(box, "PGPASSWORD")
+    box.config(servers)
+    assert len(_gateway_log(box, caplog)) == int(said)
+    assert bool(_doctor(box)) is said
+
+
+def test_the_log_has_none_without_exported_keys(
     box: Box, caplog: pytest.LogCaptureFixture
 ) -> None:
     box.config({"mine": GIT})

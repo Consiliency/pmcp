@@ -6,35 +6,48 @@ is the coming rule, and no start uses it yet. Names only, never a value.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from pmcp.catalog_program import catalog_server_of
 from pmcp.config.loader import (
+    exported_lines,
     keys_not_for_catalog_server,
     npx_itself_gets,
+    servers_in_use,
+    was_looked_up,
     withheld_beside_project,
 )
 from pmcp.display import display_safe
-from pmcp.env_store import operator_managed_secret_keys
-from pmcp.manifest.loader import ServerConfig, named_variables, shipped_servers
+from pmcp.env_store import exported_key_names, operator_managed_secret_keys
+from pmcp.manifest.loader import (
+    ServerConfig,
+    named_variables,
+    reads_exported,
+    shipped_servers,
+)
 from pmcp.types import ResolvedServerConfig
 
-#: How many names a line has. The rest are counted.
-_SHOWN = 10
+#: The entries whose programs run other programs, or code, of the user's. pmcp cannot
+#: know which keys those need.
+_RUNS_OTHERS = frozenset({"browser-use", "dbt", "kubernetes", "serena"})
 
 
 @dataclass(frozen=True)
 class KeyPreview:
-    #: The servers that will not get a variable which they get today.
-    servers: list[str]
-    #: Each such variable, and the servers in use that will still get it. First those
-    #: that begin like a variable of a server that loses them, last those that the
-    #: catalog lists for some other server, such as ``STRIPE_SECRET_KEY``.
-    keys: dict[str, list[str]]
+    #: Each server that will not get a variable which it gets today, and which ones.
+    #: Left out is one that another server in use will still get, as most likely that
+    #: one needs it, but not for the servers of ``check``.
+    lost: dict[str, set[str]]
+    #: All these variables. First those that begin like a variable of a server that
+    #: loses them, last those that the catalog lists for some other server, such as
+    #: ``STRIPE_SECRET_KEY``.
+    keys: list[str]
     #: Those that npx itself will get for its login, wherever it starts such a server.
     for_npx: set[str]
+    #: Those of the servers whose program runs others (``_RUNS_OTHERS``).
+    check: list[str]
 
 
 def _variables(server: ServerConfig) -> set[str]:
@@ -48,69 +61,109 @@ def _own_words(server: ServerConfig) -> set[str]:
     return {name.split("_")[0] for name in names}
 
 
+def _will_get(
+    config: ResolvedServerConfig, server: ServerConfig | None, gone: set[str]
+) -> set[str]:
+    """The exported keys that *config* gets in 9.0 and that are known to be meant for
+    it: its catalog entry *server* or its ``env`` names them. ``gone``: not today."""
+    env = getattr(config.config, "env", None) or {}
+    meant = {name for name, why in exported_lines(config).items() if not why}
+    meant |= {name for name in env if was_looked_up(config, name)}
+    exported = exported_key_names()
+    if server is not None:
+        meant |= {n for n in exported if n not in env and reads_exported(server, n)}
+    return (meant & exported) - gone
+
+
+def preview_in_use(
+    configs: Sequence[ResolvedServerConfig],
+    servers: Mapping[str, ServerConfig],
+    project_root: Path | None,
+    custom_config_path: Path | None,
+) -> KeyPreview:
+    """For the servers in use, from the loaded *configs* and the catalog's *servers*.
+    Doctor and the gateway both ask here, so they count the same ones."""
+    used, _failed = servers_in_use(configs, servers, project_root, custom_config_path)
+    return key_preview(used, project_root)
+
+
 def key_preview(
     configs: Iterable[ResolvedServerConfig], project_root: Path | None
 ) -> KeyPreview:
     """For the servers *configs*, which are in use."""
     # A stored key goes only to its own server already.
     stored = operator_managed_secret_keys()
+    losing: list[tuple[ResolvedServerConfig, ServerConfig, set[str]]] = []
+    kept: set[str] = set()
+    for config in configs:
+        if config.found:
+            continue
+        server = catalog_server_of(config)
+        gone = {*stored, *config.withheld_env}
+        gone.update(withheld_beside_project(config, project_root))
+        kept |= _will_get(config, server, gone)
+        if server is not None:
+            losing.append(
+                (config, server, {*keys_not_for_catalog_server(config)} - gone)
+            )
     lost: dict[str, set[str]] = {}
+    check: list[str] = []
     related: set[str] = set()
     npx: set[str] = set()
     not_npx: set[str] = set()
-    for config in configs:
-        server = catalog_server_of(config)
-        if server is None or config.found:
+    for config, server, names in sorted(losing, key=lambda one: one[0].name):
+        runs_others = server.name in _RUNS_OTHERS
+        if not runs_others:
+            names = names - kept
+        if not names:
             continue
-        gone = {*stored, *config.withheld_env}
-        gone.update(withheld_beside_project(config, project_root))
-        names = {n for n in keys_not_for_catalog_server(config) if n not in gone}
         lost[config.name] = names
+        if runs_others:
+            check.append(config.name)
         if server.command == "npx":
             login = {*npx_itself_gets(config, names)}
             npx |= login
             not_npx |= names - login
         words = _own_words(server)
         related |= {name for name in names if name.split("_")[0] in words}
-    keys = {
-        name: sorted(server for server, names in lost.items() if name not in names)
-        for name in sorted(set().union(*lost.values()))
-    }
     others = {name for s in shipped_servers().values() for name in _variables(s)}
-    order = sorted(keys, key=lambda name: (name not in related, name in others))
-    return KeyPreview(
-        sorted(server for server, names in lost.items() if names),
-        {name: keys[name] for name in order},
-        npx - not_npx,
+    keys = sorted(
+        set().union(*lost.values()),
+        key=lambda name: (name not in related, name in others, name),
     )
+    return KeyPreview(lost, keys, npx - not_npx, check)
 
 
-def _listed(items: Sequence[str]) -> str:
-    more = len(items) - _SHOWN
-    shown = ", ".join(items[:_SHOWN])
-    return f"{shown} and {more} more" if more > 0 else shown
+def _listed(names: Sequence[str]) -> str:
+    *first, last = map(display_safe, names)
+    return f"{', '.join(first)} and {last}" if first else last
 
 
 def doctor_line(preview: KeyPreview) -> str | None:
     """The one line of ``pmcp doctor``, or ``None`` if nothing will change."""
-    if not preview.keys:
+    lost, keys, check = preview.lost, preview.keys, preview.check
+    if not keys:
         return None
-    names = []
-    for name, still in preview.keys.items():
-        notes = []
-        if still:
-            notes.append(f"only {_listed(list(map(display_safe, still)))} will")
-        if name in preview.for_npx:
-            notes.append("npx itself will, for your npm login")
-        shown = display_safe(name)
-        names.append(f"{shown} ({'; '.join(notes)})" if notes else shown)
-    servers = _listed(list(map(display_safe, preview.servers)))
+    every = all(len(names) == len(keys) for names in lost.values())
+    shown = [
+        display_safe(name)
+        + (" (npx itself still will, for your npm login)" * (name in preview.for_npx))
+        for name in keys
+    ]
+    todo = "Most likely there is nothing to do."
+    if check:
+        they = "it runs" if len(check) == 1 else "they run"
+        todo = (
+            f"Check {_listed(check)}: programs that {they} may need keys of your own."
+        )
+        if len(check) < len(lost):
+            todo += " For the others there is most likely nothing to do."
     return (
-        "Nothing changes now, and most people need to do nothing. From pmcp 9.0 on, "
-        "a server of pmcp's catalog gets only the exported keys that the catalog lists "
-        f"for it. Of your servers, {servers} will not get these exported variables: "
-        f"{_listed(names)}. Only if a server needs one of them, name it in the env of "
-        'the server\'s entry: "NAME": "${NAME}". You can do that now.'
+        "No action is needed for this version. From pmcp 9.0 on, servers of pmcp's "
+        "catalog get only the exported keys that the catalog lists for them. "
+        f"{_listed([*lost])} will then no longer get {'' if every else 'some of '}these: "
+        f"{', '.join(shown)}. {todo} If a server needs one, add "
+        '"NAME": "${NAME}" to the env of its entry; this works now.'
     )
 
 

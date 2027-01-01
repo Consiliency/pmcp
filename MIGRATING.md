@@ -112,7 +112,9 @@ cannot know about. That is most likely where the server runs other programs with
 
 **How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. If a server
 that you use will lose one, there is a line `coming in 9.0` with the names of the servers and the
-variables. The gateway's log has their number at each start.
+variables, and it says which of these four servers to check. A variable that another server of yours will
+still get, because the catalog or its `env` names it, is listed only for these four. The gateway's log has
+the number of variables at each start.
 
 **What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`:
 
@@ -120,7 +122,8 @@ variables. The gateway's log has their number at each start.
 {"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
 ```
 
-This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`. You need none for a key
+This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`, unless another of the four
+servers above will lose it too: add it there as well, if that one needs it. You need no such line for a key
 that you stored with `pmcp secrets set`, which goes only to its own server already, nor for one that
 only a login line of your `~/.npmrc` needs: [`npx` itself gets it](#npx-gets-the-login-that-your-npmrc-names),
 and `pmcp doctor` says so. The

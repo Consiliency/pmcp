@@ -1155,16 +1155,16 @@ def collect_key_preview(
 ) -> list[tuple[str, str, str]]:
     """One line on what 9.0 will change for the servers in use. Advice only, so it is
     never a warning, and nothing that is wrong elsewhere is said here."""
-    from pmcp.cli_commands.secrets import servers_in_use
     from pmcp.config.loader import load_configs
     from pmcp.env_store import resolve_project_root
-    from pmcp.key_preview import doctor_line, key_preview
+    from pmcp.key_preview import doctor_line, preview_in_use
+    from pmcp.manifest.loader import load_manifest
 
     try:
         root = resolve_project_root(project_root)
         configs = load_configs(project_root=root, custom_config_path=custom_config_path)
-        used, _failed = servers_in_use(configs, root, custom_config_path)
-        line = doctor_line(key_preview(used, root))
+        servers = load_manifest(project_root=root).servers
+        line = doctor_line(preview_in_use(configs, servers, root, custom_config_path))
     except Exception:  # noqa: BLE001 - the other checks say what is wrong
         return []
     return [("coming in 9.0", "ok", line)] if line else []

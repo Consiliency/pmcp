@@ -125,8 +125,9 @@ my-server:
   # like a key's (pmcp.package_keys.looks_like_a_key), also settings such as
   # MAX_TOKENS. pmcp does not look them up, store or ask for them. From
   # pmcp 9.0 on, a server of the catalog inherits no other exported key; until
-  # then the list only keeps a name out of the preview in `pmcp doctor`. Look them up in the published source, and
-  # leave out what only HTTP mode or another program reads. A name may end in
+  # then only the preview in `pmcp doctor` uses the list. Look them up in the
+  # published source, and leave out what only HTTP mode or another program
+  # reads. A name may end in
   # "_*" after the service's own prefix, for example MY_SERVER_SECRET_*:
   # also_reads: [MY_SERVER_PASSWORD]
   env_instructions: "Get your API key from https://..."

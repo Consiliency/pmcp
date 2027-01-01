@@ -17,12 +17,10 @@ from pmcp.config.loader import (
     load_configs,
     load_disabled_auto_start,
     load_enabled_auto_start,
-    load_provisioned_registry,
-    manifest_server_to_config,
     manifest_servers_in_use,
     missing_vars,
     only_keys_from_project,
-    project_decides,
+    servers_in_use,
     var_hint,
     was_looked_up,
     withheld_beside_project,
@@ -66,7 +64,6 @@ from pmcp.package_keys import (
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.secret_refs import is_reference_shaped
-from pmcp.server_approvals import server_approvals
 from pmcp.trust_store import TrustStoreError
 from pmcp.types import (
     LocalMcpServerConfig,
@@ -133,41 +130,18 @@ def _empty_value_hint(name: str) -> str:
     return (
         f'gets {shown} empty: its env has "{shown}": "", and {shown} is not exported '
         "where you run this command. Write the value there, or leave the line out if "
-        f"the server does not need it. If the line is to keep a {shown} that is exported "
-        "where pmcp starts away from the server, nothing is missing"
+        f"the server does not need it. If the line is there to keep an exported {shown} "
+        "from the server, nothing is missing"
     )
 
 
-def servers_in_use(
+def _servers_in_use(
     configs: list[ResolvedServerConfig], root: Path, custom: Path | None
 ) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
-    """``configs``, and the catalog's servers without an entry there that the user
-    turned on (in ``autoStart``, provisioned or allowed) or a project configures, and
-    that have their key. Then why the others of these start nothing: held, or a value
-    cannot be read."""
-    used = load_enabled_auto_start(project_root=root, custom_config_path=custom)
-    used = used - load_disabled_auto_start(project_root=root, custom_config_path=custom)
-    used |= set(load_provisioned_registry())
-    with contextlib.suppress(Exception):  # an unreadable list allows nothing
-        used |= set(server_approvals(project_root=root))
-    found = list(configs)
-    failed: dict[str, str] = {}
+    servers: dict[str, Any] = {}
     with contextlib.suppress(Exception):
         servers = _manifest_for(root).servers
-        used |= {name for name, server in servers.items() if project_decides(server)}
-        for name in sorted(used & servers.keys() - {c.name for c in configs}):
-            try:
-                config = manifest_server_to_config(servers[name], root)
-            except CredentialUnavailableError as exc:
-                failed[name] = exc.reason
-                continue
-            key = servers[name].env_var
-            if key is None or key in (getattr(config.config, "env", None) or {}):
-                found.append(config)
-    failed |= {
-        c.name: c.credential_unavailable for c in found if c.credential_unavailable
-    }
-    return [config for config in found if config.name not in failed], failed
+    return servers_in_use(configs, servers, root, custom)
 
 
 def _extract_required_keys(
@@ -898,7 +872,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         auth_metadata_by_server,
         credential_fallbacks,
     ) = _extract_required_keys(project_root, configs, custom_config_path)
-    used, failed = servers_in_use(configs, project_root, custom_config_path)
+    used, failed = _servers_in_use(configs, project_root, custom_config_path)
     held = {name: (reason, next_step_for(reason)) for name, reason in failed.items()}
 
     def _satisfied(key: str) -> bool:
