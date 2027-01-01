@@ -2253,11 +2253,11 @@ count. The server itself still starts in that directory. Your `~/.npmrc`, npm's 
 settings, exported `npm_config_*` variables and what you installed with
 `npm install -g` count as always. So a registry or a login for a package belongs in
 your `~/.npmrc`. This is so for every server of the catalog, every server an agent
-registered, and each entry without a `cwd` whose `command` is `npx` or `npm` and whose
-`args` have `-y` or name a version, such as `npx -y my-server` or
-`npx my-server@1.2.3`. It does not matter which file the entry is in. Not among them
-are an `npx` inside `bash -c` or behind `env`, one with `--no-install`, and one with
-`yes=true` in your `~/.npmrc` instead of `-y`. npm 7 or newer is needed.
+registered, and each entry without a `cwd` whose `command` is `npx` or `npm`, also
+behind `cmd /c`, and whose `args` have `-y` or name a version, such as
+`npx -y my-server` or `npx my-server@1.2.3`. It does not matter which file the entry is in.
+Not among them are an `npx` inside `bash -c` or behind `env`, one with `--no-install`,
+and one with `yes=true` in your `~/.npmrc` instead of `-y`. npm 7 or newer is needed.
 
 To run a server that is installed in a project, or with the project's `.npmrc`, give
 its entry a `cwd`. So also for a server that calls programs such as `eslint` from the

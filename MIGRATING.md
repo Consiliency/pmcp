@@ -298,6 +298,7 @@ there and in your `~/.mcp.json`. All of this works on 8.0.0 too, so you can do i
 | an entry such as `npx -y my-server` that is meant to run the copy in the project's `node_modules` | Give the entry a `cwd`; in a project's `.mcp.json`, `"cwd": "."` is the project. Otherwise npm fetches the package from your registry, maybe in another version. |
 | a server that calls programs such as `eslint` or `tsc` from the project's `node_modules/.bin` | Give the entry a `cwd`. That folder is not on the server's `PATH` otherwise. |
 | a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
+| `NODE_OPTIONS` exported with a package that only the project has installed, such as `--import tsx` | Write the full path of its file there, or give the entry a `cwd`. pmcp does not start such a server otherwise, and says so. |
 
 An approved `.mcp.json` must be approved again after a change. An entry without `-y` and without a
 version, such as `npx my-server`, needs no change, also with `yes=true` in your `~/.npmrc`, nor does

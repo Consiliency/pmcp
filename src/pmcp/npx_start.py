@@ -35,16 +35,18 @@ _PRELOAD = Path(__file__).with_name("_npx_start.js")
 #: Also shortened, or in a group of letters (``-yq``), as npm takes it.
 _YES = re.compile(r"--y(?:es?)?|-[A-Za-z]*y[A-Za-z]*")
 #: The command runs only what is installed already.
-_NO = frozenset({"--no", "--no-install", "--no-yes", "--yes=false", "-n"})
+_NO = frozenset({"--no", "--no-install", "--no-yes", "--yes=false"})
 #: The command names a part of the project.
 _WORKSPACE = frozenset({"-w", "--workspace", "-ws", "--workspaces"})
-#: npm settings that are paths, as options. A relative one names something in
-#: the directory.
-_PATHS = frozenset({"--prefix", "-C", "--userconfig", "--globalconfig", "--cache"})
-#: The same as variables: counted from the start directory, as npm did there.
+#: The folder that npm takes for the project. A relative one is in the directory.
+_PREFIX = frozenset({"--prefix", "-C"})
+#: npm settings that are paths, as options and as variables. A relative one counts
+#: from the start directory, as npm did there.
+_PATHS = frozenset(
+    {"--cache", "--cafile", "--globalconfig", "--logs-dir", "--userconfig"}
+)
 _PATH_VARIABLES = frozenset(
-    f"npm_config_{name}"
-    for name in ("cache", "userconfig", "globalconfig", "prefix", "cafile")
+    f"npm_config_{option[2:].replace('-', '_')}" for option in _PATHS | {"--prefix"}
 ) | {"node_extra_ca_certs"}
 
 #: Options that ``NODE_OPTIONS`` may have and that take a module: as `require` reads
@@ -82,6 +84,8 @@ class NpxStartError(OSError):
 
 def _is_local(spec: str) -> bool:
     """Does a package spec name a folder or file relative to the directory?"""
+    if "://" in spec and not spec.startswith("file:"):
+        return False  # an address, also of a `.tgz`
     path = spec.removeprefix("file:")
     if os.path.isabs(path):
         return False
@@ -99,13 +103,21 @@ def _has_version(spec: str) -> bool:
 def asks_the_registry(argv: list[str]) -> bool:
     """Is this an ``npx`` or ``npm exec`` that fetches what it names, rather than
     one that may be meant to run what the start directory has?"""
+    return _path_arguments(argv) is not None
+
+
+def _path_arguments(argv: list[str]) -> list[int] | None:
+    """Where *argv* has the path of an npm setting. ``None`` if it is not a command
+    as :func:`asks_the_registry` means."""
     command, *args = unwrapped_argv(argv) or [""]
     if os.path.dirname(command) and not os.path.isabs(command):
-        return False  # `node_modules/.bin/npx`: a program of the directory
+        return None  # `node_modules/.bin/npx`: a program of the directory
     name = normalized_executable_name(command)
     if name not in ("npx", "npm"):
-        return False
+        return None
 
+    first = len(argv) - len(args)
+    paths: list[int] = []
     yes = False
     versioned = False
     specs: list[str] = []
@@ -123,8 +135,9 @@ def asks_the_registry(argv: list[str]) -> bool:
                 break  # the rest is the server's
             continue  # npm reads its options up to `--`
         option, joined, value = arg.partition("=")
-        if arg in _NO or option in _WORKSPACE:
-            return False
+        # To npx, `-n` is an old option with a value, which it drops.
+        if arg in _NO or option in _WORKSPACE or (arg == "-n" and name == "npm"):
+            return None
         if _YES.fullmatch(option):
             yes = True
         if arg in _NPX_SWITCHES:
@@ -137,25 +150,29 @@ def asks_the_registry(argv: list[str]) -> bool:
             index += 1
         if option in _NPX_PACKAGE_OPTIONS:
             specs.append(value)
-        elif option in _PATHS:
+        elif option in _PREFIX:
             if not os.path.isabs(value):
-                return False
+                return None
+        elif option in _PATHS:
+            paths.append(first + index - 1)
         elif not joined and value:
             # The value of this option, or the package after a switch: only npm
             # knows. One with a version is taken for the package.
             if _is_local(value):
-                return False
+                return None
             if _has_version(value):
                 versioned = True
                 if name == "npx":
                     break
     if name == "npm":
         if not words or words.pop(0) not in _NPM_EXEC:
-            return False
+            return None
     specs = specs or words[:1]
     if any(_is_local(spec) for spec in specs):
-        return False
-    return yes or versioned or any(_has_version(spec) for spec in specs)
+        return None
+    if yes or versioned or any(_has_version(spec) for spec in specs):
+        return paths
+    return None
 
 
 def _node_options(text: str) -> list[str] | None:
@@ -251,18 +268,26 @@ def npx_directory(
 
     That is *cwd*, unless there is none and :func:`asks_the_registry`. Then it is
     the root of the file system, and *env*, the environment of this one child, gets
-    what makes npx start the server in pmcp's own directory.
+    what makes npx start the server in pmcp's own directory. The paths of npm
+    settings that count from there are written in full, in *env* and in *argv*.
 
     Raises :class:`NpxStartError` if *env* has an option of Node that cannot be
     followed from there.
     """
-    if cwd is not None or not asks_the_registry(argv):
+    paths = None if cwd is not None else _path_arguments(argv)
+    if paths is None:
         return cwd
     try:
         start = Path.cwd()
     except OSError:  # it was removed; npx says so itself
         return None
     if env is not None:
+        for at in paths:
+            option, joined, value = "", "", argv[at]
+            if value.startswith("--"):
+                option, joined, value = value.partition("=")
+            if value and not value.startswith("~"):
+                argv[at] = f"{option}{joined}{start / value}"
         for name in [name for name in env if name.lower() in _PATH_VARIABLES]:
             if env[name] and not env[name].startswith("~"):
                 env[name] = str(start / env[name])

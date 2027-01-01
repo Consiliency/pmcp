@@ -69,6 +69,13 @@ ROOT = Path.cwd().anchor
         ["npx", "-d", "@scope/srv@1", "--no-install"],
         ["npm", "--verbose", "exec", "srv@1"],
         ["npm", "exec", "--verbose", "srv@1"],
+        ["npx", "-n", "--no-warnings", "srv@1"],
+        ["npx", "-y", "-n", "--no-warnings", "srv"],
+        ["npx", "-y", "--cafile", "./ca.pem", "srv"],
+        # An address is no file of the directory.
+        ["npx", "-y", "file:///packages/srv.tgz"],
+        ["npx", "-y", "https://packages.example/srv.tgz"],
+        ["npx", "-y", "-p", "https://packages.example/srv.tgz", "srv"],
     ],
 )
 def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
@@ -84,6 +91,7 @@ def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
         ["npx", "tsx", "./server@2.ts"],
         ["npm", "exec", "srv", "--", "--yes"],
         ["npx", "--no-install", "srv@1"],
+        ["npm", "exec", "-n", "srv@1"],
         # It names something in the directory.
         ["npx", "-y", "."],
         ["npx", "-y", "./srv"],
@@ -150,6 +158,48 @@ def test_the_users_own_settings_keep_their_meaning(
     assert env["PMCP_START_NODE_OPTIONS"] == "--use-system-ca"
     assert env["NODE_OPTIONS"].startswith("--require ")
     assert env["NODE_OPTIONS"].endswith(" --use-system-ca")
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["-y", "--cafile=certs/ca.pem", "srv"], ["-y", "--cafile={}/certs/ca.pem"]),
+        (["--cafile", "./ca.pem", "srv@1"], ["--cafile", "{}/ca.pem", "srv@1"]),
+        (["--userconfig", "rc", "--cache=c=d", "srv@1"], ["--userconfig", "{}/rc"]),
+        (["-y", "--cache=c=d", "srv"], ["-y", "--cache={}/c=d", "srv"]),
+        (["-y", "--cache=/abs", "--logs-dir=~/l", "srv"], ["-y", "--cache=/abs"]),
+        # The server's own, and an option without its value.
+        (["-y", "srv", "--cafile", "ca.pem"], ["-y", "srv", "--cafile", "ca.pem"]),
+        (["srv@1", "--cache=c"], ["srv@1", "--cache=c"]),
+        (["-y", "--cafile"], ["-y", "--cafile"]),
+    ],
+)
+@pytest.mark.parametrize("command", [["npx"], ["cmd", "/c", "npx"]])
+def test_path_options_of_npm_count_from_the_start_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    args: list[str],
+    expected: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    argv = [*command, *args]
+    assert npx_directory(argv, None, {}) == ROOT
+    assert len(argv) == len(command) + len(args)
+    wanted = [part.replace("{}", str(tmp_path)) for part in expected]
+    assert argv[len(command) :][: len(wanted)] == wanted
+    with_cwd = [*command, *args]
+    npx_directory(with_cwd, str(tmp_path), {})
+    assert with_cwd == [*command, *args]
+
+
+def test_the_catalogs_own_command_is_not_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    command = ["npx", "-y", "--cafile=ca.pem", "srv"]
+    npx_directory(installer.spawn_argv(command, None, {}), None, {})
+    assert command == ["npx", "-y", "--cafile=ca.pem", "srv"]
 
 
 @pytest.mark.parametrize(
@@ -417,6 +467,9 @@ async def test_real_npx_takes_nothing_from_the_project(
         ["npx", "-y", "-p", "srv", "srv", "--help"],
         ["npx", "-y", "-p", "srv", "-c", "srv --help"],
         ["npm", "exec", "--yes", "--", "srv", "--help"],
+        ["npx", "-n", "--no-warnings", "srv@1.0.0", "--help"],
+        ["npx", "-y", "--userconfig", "../home/.npmrc", "srv", "--help"],
+        ["npx", "-y", "--cafile=ca.pem", "srv", "--help"],
     ],
 )
 async def test_real_npx_in_its_other_forms(
@@ -424,7 +477,23 @@ async def test_real_npx_in_its_other_forms(
 ) -> None:
     _npmrc(npm)
     _installed(npm)
+    (npm.project / "ca.pem").write_text("")
     seen = await _run(argv)
+    assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
+    assert npm.projects.requests == []
+
+
+@real
+async def test_real_npx_with_the_address_of_a_package(npm: SimpleNamespace) -> None:
+    _npmrc(npm)
+    _node(npm)
+    env = {**os.environ, "npm_config_allow_remote": "all"}  # npm 12 asks for it
+    tools = GatewayTools.__new__(GatewayTools)
+    ok, output = await tools._run_update_probe_command(
+        ["npx", "-y", f"{npm.users.url}srv/-/srv.tgz", "--help"], env
+    )
+    assert ok, output
+    seen = json.loads(output.splitlines()[0])
     assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
     assert npm.projects.requests == []
 

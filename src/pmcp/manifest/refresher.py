@@ -434,8 +434,8 @@ async def refresh_server(
         argv = [server_config.command, *server_config.args]
         cwd = npx_directory(argv, None, env)
         server_params = StdioServerParameters(
-            command=server_config.command,
-            args=server_config.args,
+            command=argv[0],
+            args=argv[1:],
             env=env,
             cwd=cwd,
         )

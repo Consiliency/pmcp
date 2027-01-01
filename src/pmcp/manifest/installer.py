@@ -974,7 +974,7 @@ def spawn_argv(
     repeats it. The system's own process list shows it.
     """
     if variable is None:
-        return argv
+        return [*argv]  # the caller's own: `npx_directory` may change it
     value = env.get(variable, "")
     if not is_usable_credential_value(value, variable):
         path = resolve_scope_path("project", project_root)
