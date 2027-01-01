@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pmcp.catalog_program import catalog_server_of
-from pmcp.config.loader import keys_not_for_catalog_server, withheld_beside_project
+from pmcp.config.loader import (
+    keys_not_for_catalog_server,
+    npx_itself_gets,
+    withheld_beside_project,
+)
 from pmcp.display import display_safe
 from pmcp.env_store import operator_managed_secret_keys
 from pmcp.manifest.loader import ServerConfig, named_variables, shipped_servers
@@ -29,6 +33,8 @@ class KeyPreview:
     #: that begin like a variable of a server that loses them, last those that the
     #: catalog lists for some other server, such as ``STRIPE_SECRET_KEY``.
     keys: dict[str, list[str]]
+    #: Those that npx itself will get for its login, wherever it starts such a server.
+    for_npx: set[str]
 
 
 def _variables(server: ServerConfig) -> set[str]:
@@ -50,6 +56,8 @@ def key_preview(
     stored = operator_managed_secret_keys()
     lost: dict[str, set[str]] = {}
     related: set[str] = set()
+    npx: set[str] = set()
+    not_npx: set[str] = set()
     for config in configs:
         server = catalog_server_of(config)
         if server is None or config.found:
@@ -58,6 +66,10 @@ def key_preview(
         gone.update(withheld_beside_project(config, project_root))
         names = {n for n in keys_not_for_catalog_server(config) if n not in gone}
         lost[config.name] = names
+        if server.command == "npx":
+            login = {*npx_itself_gets(config, names)}
+            npx |= login
+            not_npx |= names - login
         words = _own_words(server)
         related |= {name for name in names if name.split("_")[0] in words}
     keys = {
@@ -69,6 +81,7 @@ def key_preview(
     return KeyPreview(
         sorted(server for server, names in lost.items() if names),
         {name: keys[name] for name in order},
+        npx - not_npx,
     )
 
 
@@ -82,12 +95,15 @@ def doctor_line(preview: KeyPreview) -> str | None:
     """The one line of ``pmcp doctor``, or ``None`` if nothing will change."""
     if not preview.keys:
         return None
-    names = [
-        f"{display_safe(name)} (only {_listed(list(map(display_safe, still)))} will)"
-        if still
-        else display_safe(name)
-        for name, still in preview.keys.items()
-    ]
+    names = []
+    for name, still in preview.keys.items():
+        notes = []
+        if still:
+            notes.append(f"only {_listed(list(map(display_safe, still)))} will")
+        if name in preview.for_npx:
+            notes.append("npx itself will, for your npm login")
+        shown = display_safe(name)
+        names.append(f"{shown} ({'; '.join(notes)})" if notes else shown)
     servers = _listed(list(map(display_safe, preview.servers)))
     return (
         "Nothing changes now, and most people need to do nothing. From pmcp 9.0 on, "

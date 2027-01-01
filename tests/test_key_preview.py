@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,6 +28,7 @@ from pmcp.server import GatewayServer
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from tests.test_further_vars import box  # noqa: F401
 from tests.test_generic_credential_names import Box
+from tests.test_npx_start import _npms_own, posix
 
 LOCAL = {n: s for n, s in load_manifest().servers.items() if not s.url}
 VALUE = "users-password"
@@ -195,6 +197,21 @@ def test_a_name_that_is_stored_too_is_not_named(box: Box) -> None:
     assert "variables: B_KEY. Only" in (_doctor(box) or "")
     box.store(B_KEY="stored")
     assert _doctor(box) is None
+
+
+@posix
+def test_a_login_that_npx_itself_will_get_is_marked(box: Box, tmp_path: Path) -> None:
+    _npms_own(tmp_path / "node", box.monkeypatch)
+    _export(box, "CI_JOB_TOKEN")
+    (box.home / ".npmrc").write_text("//r.example/:_authToken=${CI_JOB_TOKEN}\n")
+    box.config({"db": POSTGRES, "mine": GIT})
+    marked = "variables: CI_JOB_TOKEN (npx itself will, for your npm login). Only"
+    assert marked in (_doctor(box) or "")
+    # Not if one npx of these servers will not get it: it needs the line.
+    box.config({"db": POSTGRES, "other": {**POSTGRES, "cwd": str(box.project)}})
+    assert "variables: CI_JOB_TOKEN. Only" in (_doctor(box) or "")
+    box.config({"mine": GIT})
+    assert "variables: CI_JOB_TOKEN. Only" in (_doctor(box) or "")
 
 
 def test_what_is_left_out_today_is_not_named(box: Box) -> None:

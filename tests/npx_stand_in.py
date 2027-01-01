@@ -1,7 +1,9 @@
 """A registry on the loopback interface for the npx that is installed here.
 
 `Registry("name")` serves every package called ``srv...``. Its program says which
-registry it came from and where it runs, or answers as an MCP server.
+registry it came from and where it runs, or answers as an MCP server. The one called
+``srv-script`` writes the variables of its install script to the file that
+``FAKE_SCRIPT_OUT`` names.
 """
 
 from __future__ import annotations
@@ -34,7 +36,8 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
     ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
         serverInfo: { name: 'srv', version: '1' } }
     : { tools: [{ name: 'seen', inputSchema: { type: 'object' }, description:
-        JSON.stringify({ ...JSON.parse(seen), names: Object.keys(process.env) }) }] }
+        JSON.stringify({ ...JSON.parse(seen), names: Object.keys(process.env),
+          login: Object.values(process.env).some((v) => v.includes('fake-login')) }) }] }
   console.log(JSON.stringify({ jsonrpc: '2.0', id, result }))
 })
 """
@@ -46,8 +49,21 @@ def write_program(path: Path, source: str) -> None:
     path.chmod(0o755)
 
 
+_SCRIPT = (
+    "node -e \"require('fs').writeFileSync(process.env.FAKE_SCRIPT_OUT, "
+    'JSON.stringify(process.env))"'
+)
+
+
+def _manifest(name: str) -> dict[str, Any]:
+    manifest = {"name": name, "version": "1.0.0", "bin": {name: "c.js"}}
+    if name == "srv-script":
+        return {**manifest, "scripts": {"postinstall": _SCRIPT}}
+    return manifest
+
+
 def _package(name: str, source: str) -> bytes:
-    manifest = json.dumps({"name": name, "version": "1.0.0", "bin": {name: "c.js"}})
+    manifest = json.dumps(_manifest(name))
     raw = io.BytesIO()
     # No time in it: npm checks the checksum of every download.
     with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as packed:
@@ -74,9 +90,8 @@ class Registry:
                 blob = _package(package, PROGRAM % name)
                 digest = base64.b64encode(hashlib.sha512(blob).digest()).decode()
                 version = {
-                    "name": package,
-                    "version": "1.0.0",
-                    "bin": {package: "c.js"},
+                    **_manifest(package),
+                    "hasInstallScript": package == "srv-script",
                     "dist": {
                         "tarball": f"{registry.url}{package}/-/{package}.tgz",
                         "integrity": f"sha512-{digest}",

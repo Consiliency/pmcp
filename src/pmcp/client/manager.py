@@ -65,7 +65,7 @@ from pmcp.client.result_guard import (
     sanitize_files_metadata,
 )
 from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
-from pmcp.config.loader import make_tool_id, withheld_at_start
+from pmcp.config.loader import make_tool_id, only_for_npx, withheld_at_start
 from pmcp.credential_state import (
     CONFIG_CHANGED,
     OUTPUT_INVALID,
@@ -5380,10 +5380,11 @@ class ClientManager:
         # then apply this server's own resolved credentials.
         # A fresh dict per spawn: the resolved values go only into this
         # child's environment, never onto the config (plan 3.5).
+        withheld = withheld_at_start(config, self._project_root)
         env = sanitized_subprocess_env(
             _secret_refs.apply_overlay(local_config.env, overlay),
             self._project_root,
-            withheld=withheld_at_start(config, self._project_root),
+            withheld=withheld,
             found=config.found,
         )
         del overlay
@@ -5400,7 +5401,9 @@ class ClientManager:
                     env,
                     self._project_root,
                 )
-                cwd = npx_directory(argv, local_config.cwd, env)
+                cwd = npx_directory(
+                    argv, local_config.cwd, env, only_for_npx(config, withheld)
+                )
                 process = await spawn_owned(
                     lambda: asyncio.create_subprocess_exec(
                         *argv,

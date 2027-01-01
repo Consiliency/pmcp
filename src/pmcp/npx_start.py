@@ -14,15 +14,29 @@ finds what the user installed with ``npm install -g``.
 Only a command that asks for a package of the registry is started this way: with
 ``-y``, or with a version. ``npx my-server`` may mean the one that is installed in
 the directory, and ``npx ./my-server`` names it.
+
+npm signs in to a registry with what the user's ``~/.npmrc`` says, and that may name
+an exported variable: ``//host/:_authToken=${CI_JOB_TOKEN}``. Where the server does not
+inherit that variable, npx gets it from here all the same (:func:`npm_login`).
+``_npx_start.js`` lets npm look it up, and npm passes it to no process it starts:
+not to the server, nor to a package's install script. That is so for the settings of one
+registry, whose lines start with ``//``. npm passes most others on, filled in, such as
+the address in ``registry=https://user:${CI_JOB_TOKEN}@host``, so a variable that is
+also anywhere else in the settings is not passed.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
+import stat
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urljoin
 
+from pmcp.home_identity import optional_home_path
 from pmcp.provision_gate import _NPM_EXEC, _NPX_PACKAGE_OPTIONS, _NPX_SWITCHES
 from pmcp.validation import (
     NPM_FILE_TYPE_RE,
@@ -76,6 +90,14 @@ _NODE_PATHS = frozenset(
         "trace-event-file-pattern",
     )
 )
+
+
+#: ``${NAME}`` or ``${NAME?}``: what npm fills in, wherever it is in the file.
+_NAMED = re.compile(r"\$\{([^${}?]+)\??\}")
+#: They choose another settings file, which can be one of a project.
+_SETTINGS = _PREFIX | {"--globalconfig", "--userconfig"}
+#: A longer settings file counts as one that names nothing.
+_MAX_SETTINGS = 1024 * 1024
 
 
 class NpxStartError(OSError):
@@ -261,8 +283,103 @@ def _node_options_from(text: str, start: Path) -> str:
     return text if moved == parts else " ".join(map(_quoted, moved))
 
 
+def _only_in_logins(text: str) -> set[str]:
+    """The variables that npm settings take a login from, and nothing else.
+
+    npm keeps a setting to itself if its key starts with ``//``. Its parser ends a line
+    at CR or LF, and the key at the first ``=``. What is not surely such a line counts
+    as one that is passed on: a comment after a value, a key in quotes. A section makes
+    other settings of its lines, and a backslash can hide a name in any but these.
+    """
+    logins: set[str] = set()
+    others: set[str] = set()
+    for line in re.split(r"[\r\n]+", text):
+        line = line.strip(" \t")
+        if line.startswith(("#", ";")):
+            continue
+        key, _, value = line.partition("=")
+        if line.startswith("//"):
+            logins.update(_NAMED.findall(value))
+            others.update(_NAMED.findall(key))
+        elif line.startswith("[") or "\\" in line:
+            return set()
+        else:
+            others.update(_NAMED.findall(line))
+    return logins - others
+
+
+def _logins_in_users_settings(env: Mapping[str, str]) -> set[str]:
+    """The variables that only the logins of the user's own npm settings name: those of
+    ``~/.npmrc``, or of the file that ``npm_config_userconfig`` names. None if npm would
+    read a file with a relative path: that is one of the start directory. Nor if the home
+    directory is in a checkout."""
+    given = [(k.lower(), v) for k, v in env.items() if v]
+    files = {v for k, v in given if k == "npm_config_userconfig"}
+    others = [v for k, v in given if k == "npm_config_globalconfig"]
+    path = files.pop() if files else "~/.npmrc"
+    if path.startswith(("~/", "~\\")):
+        path = str(optional_home_path(path[2:]) or "")
+    if files or not all(map(os.path.isabs, [path, *others])):
+        return set()
+    try:
+        # Not blocking: it may be a pipe.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return set()
+            text = file.read(_MAX_SETTINGS + 1)
+    except (OSError, ValueError):
+        return set()
+    if len(text) > _MAX_SETTINGS:
+        return set()
+    return _only_in_logins(text.decode("utf-8", "replace"))
+
+
+def _is_npms_own(command: str, env: Mapping[str, str]) -> bool:
+    """Is *command* npm's own program, run by Node itself? Only then is it sure that
+    ``_npx_start.js`` runs in it. Not so for the ``npx`` of a version manager, which
+    starts another one, nor for ``npx.cmd``."""
+
+    def program(name: str) -> str:
+        found = shutil.which(name, path=env.get("PATH")) or ""
+        if not os.path.isabs(found) or Path(found).parent.name == ".bin":
+            return ""  # one of a project
+        return os.path.basename(os.path.realpath(found))
+
+    return program(command) in ("npx-cli.js", "npm-cli.js") and program("node") in (
+        "node",
+        "nodejs",
+    )
+
+
+def npm_login(
+    argv: list[str],
+    cwd: str | None,
+    env: Mapping[str, str],
+    withheld: Mapping[str, str],
+) -> dict[str, str]:
+    """Which of the variables *withheld* from a server, which are not in *env*, its
+    npx gets all the same: those that a login in the user's own npm settings names."""
+    if not withheld or cwd is not None or not asks_the_registry(argv):
+        return {}
+    if any(argument.partition("=")[0] in _SETTINGS for argument in argv):
+        return {}
+    # npm passes its options on to the server, filled in, and its variables are options.
+    options = [
+        f"{k}={v}" for k, v in env.items() if k.lower().startswith("npm_config_")
+    ]
+    said = {name for text in (*argv, *options) for name in _NAMED.findall(text)}
+    names = (_logins_in_users_settings(env) & withheld.keys()) - said
+    if not names or not _is_npms_own(argv[0], env):
+        return {}
+    return {name: withheld[name] for name in sorted(names)}
+
+
 def npx_directory(
-    argv: list[str], cwd: str | None, env: dict[str, str] | None = None
+    argv: list[str],
+    cwd: str | None,
+    env: dict[str, str] | None = None,
+    withheld: Mapping[str, str] | None = None,
 ) -> str | None:
     """The ``cwd`` to start *argv* with, for a server whose entry says *cwd*.
 
@@ -273,6 +390,9 @@ def npx_directory(
 
     Raises :class:`NpxStartError` if *env* has an option of Node that cannot be
     followed from there.
+
+    *withheld*: the variables that *env* lacks and that npx may have
+    (``config.loader.only_for_npx``). It gets those of :func:`npm_login`.
     """
     paths = None if cwd is not None else _path_arguments(argv)
     if paths is None:
@@ -282,6 +402,7 @@ def npx_directory(
     except OSError:  # it was removed; npx says so itself
         return None
     if env is not None:
+        login = npm_login(argv, cwd, env, withheld or {})
         for at in paths:
             option, joined, value = "", "", argv[at]
             if value.startswith("--"):
@@ -297,4 +418,6 @@ def npx_directory(
             env["PMCP_START_NODE_OPTIONS"] = own
             options = f"{options} {_node_options_from(own, start)}"
         env["NODE_OPTIONS"] = options
+        if login:
+            env["PMCP_START_NPM_LOGIN"] = json.dumps(login)
     return start.anchor
