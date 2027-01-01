@@ -83,6 +83,7 @@ from pmcp.client.manager import (
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
+    WITHHELD_NOTE,
     begin_config_report_cycle,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
@@ -114,10 +115,12 @@ from pmcp.config.loader import (
     missing_vars,
     mixes_command_lines,
     has_users_key,
+    keys_beside_address,
     only_keys_from_project,
     summarize_startup_resolution,
     var_hint,
     was_looked_up,
+    withheld_beside_project,
     with_current_credential,
 )
 from pmcp.credential_state import (
@@ -146,6 +149,7 @@ from pmcp.home_identity import (
     home_is_unknown,
 )
 from pmcp.env_store import (
+    PMCPS_OWN_TOKENS,
     environment_holds,
     CredentialUnavailableError,
     TenantStoreNames,
@@ -748,12 +752,17 @@ def _refresh_config_unchanged(
                 key: value
                 for key, value in (env or {}).items()
                 if env_origin(key) == "user_store"
-                or key in withheld  # never inherited, whatever is exported
+                # Never inherited, whatever is exported.
+                or key in withheld
+                or key.upper() in PMCPS_OWN_TOKENS
                 or os.environ.get(key) != value
             }
 
         return (
-            old_cfg.command == new_cfg.command
+            # An entry can set what is exported too, and the same address can now be
+            # the user's: then only what the process inherits changes.
+            keys_beside_address(old) == keys_beside_address(new)
+            and old_cfg.command == new_cfg.command
             and old_cfg.args == new_cfg.args
             and old_cfg.cwd == new_cfg.cwd
             and _effective_env(old_cfg.env) == _effective_env(new_cfg.env)
@@ -1751,6 +1760,16 @@ class GatewayTools:
             "To see them all, raise limits.max_tools_per_server in the user's policy "
             "file, and in the project's if that sets it, and restart pmcp."
         )
+
+    def _withheld_note(self, server_name: str) -> str | None:
+        """What an agent reads if the running server does not get every exported
+        variable because of a project's address, else ``None``."""
+        connected = getattr(self._client_manager, "get_connected_configs", None)
+        running = connected().get(server_name) if callable(connected) else None
+        if not isinstance(running, ResolvedServerConfig):
+            return None
+        withheld = withheld_beside_project(running, self._project_root)
+        return WITHHELD_NOTE if withheld else None
 
     def _failed_start(self, server_name: str) -> tuple[str, str] | None:
         """``(error, next_step)`` when the last start of a local server failed,
@@ -4365,6 +4384,7 @@ class GatewayTools:
                 highest_auth_state(observed, info.auth_state) == observed
             ):
                 info.auth_state, info.next_step = observed, observed_step
+            info.next_step = info.next_step or self._withheld_note(status.name)
             servers.append(info)
 
         known_names = {s.name for s in servers}
@@ -4638,6 +4658,8 @@ class GatewayTools:
                 diagnostics.append(lacks[1])
             if credential_reason in (*HELD_NAME_REASONS, PROJECT_CONFIGURED):
                 diagnostics.append(next_step_for(credential_reason) or "")
+            if health and health.next_step == WITHHELD_NOTE:
+                diagnostics.append(WITHHELD_NOTE)
             refused = refused_auth_checks.get(name)
             if refused:
                 diagnostics.append(refused)
@@ -4789,6 +4811,7 @@ class GatewayTools:
             prior_status=prior_status,
             message=f"Server '{server_name}' connected."
             + self._left_out_note(server_name)
+            + (f" {withheld}" if (withheld := self._withheld_note(server_name)) else "")
             if not errors
             else f"Server '{server_name}' could not be connected.",
             errors=errors or None,

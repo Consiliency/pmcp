@@ -65,7 +65,7 @@ from pmcp.client.result_guard import (
     sanitize_files_metadata,
 )
 from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
-from pmcp.config.loader import make_tool_id
+from pmcp.config.loader import make_tool_id, withheld_at_start
 from pmcp.credential_state import (
     CONFIG_CHANGED,
     OUTPUT_INVALID,
@@ -5383,7 +5383,7 @@ class ClientManager:
         env = sanitized_subprocess_env(
             _secret_refs.apply_overlay(local_config.env, overlay),
             self._project_root,
-            withheld=config.withheld_env,
+            withheld=withheld_at_start(config, self._project_root),
             found=config.found,
         )
         del overlay

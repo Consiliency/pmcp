@@ -20,6 +20,7 @@ import pytest
 
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import _connection
+from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import installer, refresher
 from pmcp.manifest.environment import detect_platform
 from pmcp.manifest.loader import ServerConfig, load_manifest
@@ -612,6 +613,34 @@ async def test_real_npx_in_the_gateway(npm: SimpleNamespace) -> None:
     here = str(npm.project)
     assert found == {None: ("user", here, False), here: ("project", here, True)}
     assert ("/srv", "Bearer fake-login") in npm.projects.requests
+
+
+@real
+async def test_real_npx_beside_a_projects_address(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started elsewhere and without exported keys, in one start: see also
+    `tests/test_exported_keys_and_project_addresses.py`."""
+    _npmrc(npm)
+    (npm.project / ".env").write_text("POSTGRES_URL=postgresql://project.example/db\n")
+    keys = {"PGPASSWORD", "PMCP_AUTH_TOKEN"}
+    for name in keys:
+        monkeypatch.setenv(name, "fake-password")
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    server = load_manifest(project_root=npm.project).servers["postgres"]
+    config = manifest_server_to_config(server, npm.project)
+    assert isinstance(config.config, LocalMcpServerConfig)
+    assert (config.config.command, config.config.args[0]) == ("npx", "-y")
+    config.config.args = ["-y", "srv"]
+    manager = ClientManager(project_root=npm.project)
+    try:
+        await manager._connect_stdio(config)
+        seen = json.loads(manager.get_all_tools()[0].description)
+    finally:
+        await manager.disconnect_all()
+    assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
+    assert "POSTGRES_URL" in seen["names"] and not keys & {*seen["names"]}
+    assert seen["ours"] == [] and npm.projects.requests == []
 
 
 def test_the_preload_is_shipped_beside_the_module() -> None:

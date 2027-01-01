@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -997,6 +998,8 @@ def collect_credential_sources(
         project_decides,
         var_hint,
         was_looked_up,
+        withheld_beside_project,
+        withheld_hint,
     )
     from pmcp.env_store import (
         CredentialUnavailableError,
@@ -1058,7 +1061,7 @@ def collect_credential_sources(
             failed = config and config.credential_unavailable
         except CredentialUnavailableError as exc:
             failed = exc.reason
-        answered = False
+        answered = from_project = False
         keys = credential_lookup_keys(server)
         find = main_key_lookup(keys, config or server, project_root)
         only_keys = only_keys_from_project(config or server, project_root)
@@ -1097,6 +1100,7 @@ def collect_credential_sources(
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level, what = described(value, key)
+                from_project = value.source == "project_files"
             checks.append(
                 (
                     "credential-source",
@@ -1111,8 +1115,14 @@ def collect_credential_sources(
             text = f"{_manifest_name(name)}: {failed.variable}"
             why = with_next_step(f"credential_unavailable ({failed})", failed)
             checks.append(("credential-source", "fail", f"{text}: {why}"))
+        if config is None and from_project:
+            with contextlib.suppress(CredentialUnavailableError):
+                config = manifest_server_to_config(server, project_root)
         if config is None:
             continue
+        if not failed and (left := withheld_beside_project(config, project_root)):
+            text = f"{_manifest_name(name)} {withheld_hint(config, left)}."
+            checks.append(("credential-source", "warn", text))
         missing = missing_vars(config) if answered and not failed else []
         for key in config.further_vars:
             level, text = "ok", f"{_manifest_name(name)}: {key}"

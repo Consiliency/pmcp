@@ -41,6 +41,7 @@ from pmcp.config.loader import (
     manifest_auth_check,
     missing_vars,
     var_hint,
+    withheld_at_start,
 )
 from pmcp.credential_state import (
     OWN_COMMAND_LINE,
@@ -1034,7 +1035,10 @@ def build_install_child_env(
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
     env = sanitized_subprocess_env(
-        own_env, project_root, withheld=spawn.withheld_env, found=spawn.found
+        own_env,
+        project_root,
+        withheld=withheld_at_start(spawn, project_root),
+        found=spawn.found,
     )
     if captured is not None:
         # ``captured`` (an out-parameter) receives what exactly this

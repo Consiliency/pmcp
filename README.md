@@ -581,7 +581,11 @@ logs a warning at the start. `/health` and `/metrics` answer at every address.
   the *v13 trust boundary* section of
   [`SECURITY.md`](SECURITY.md) for the full model.
 - Secrets you export in the shell that starts PMCP are inherited by child MCP
-  server processes; protect them accordingly. Keys that PMCP itself loads from a
+  server processes; protect them accordingly. There are two exceptions: a server does
+  not get them [beside an address from a project's `.env` files](#exported-keys-beside-a-projects-address),
+  and no server inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`, which are PMCP's own.
+  If you run an agent or a shell as a server and it has to sign in to this gateway, write
+  the token in the `env` of its entry. Keys that PMCP itself loads from a
   project `.env` or `.env.pmcp` are **not** propagated to spawned servers — only
   a server's own declared credential is — so a repository's `.env` cannot bleed
   into every downstream server.
@@ -2793,6 +2797,31 @@ server's entry in the project's `.mcp.json`, and approve it. That entry takes th
 other values only if they are [exported](#a-server-that-a-project-configures). Do not write an address with a password in that
 file. A server without such settings or keys gets everything from the project's files as before.
 `gateway.auth_connect` does not take an address in the project scope that the server would not use.
+
+#### Exported keys beside a project's address
+
+If PMCP takes a value that may be an address from a project's `.env` or `.env.pmcp` for a local
+server, the server does not inherit the keys and passwords you exported where PMCP starts. For
+every other server nothing changes.
+
+- A value counts if its name is not that of a key, such as `POSTGRES_URL`, `SENTRY_HOST` or a name
+  from a manifest overlay. IDs and limits that the catalog knows, such as `AZURE_SUBSCRIPTION_ID` or
+  `BIGQUERY_PROJECT`, do not count. Nor does anything if the project is your home directory.
+- Left out is what looks like a key by its name, such as `PGPASSWORD`, `MYSQL_PWD` or `GITHUB_TOKEN`,
+  and a URL with a login in it. The server still gets the variables that its catalog entry names, in
+  its list or its instructions, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings,
+  those of the package managers, such as `NPM_TOKEN`, and what the `env` of its entry sets. If your
+  `~/.npmrc` names another exported variable, such as `${GITHUB_TOKEN}`, `npx` does not see it either.
+- The server starts, and may then fail to sign in. The log names the variables once per server, and
+  `pmcp doctor` does too. An agent reads in `gateway.connect_server`, `gateway.health` and
+  `gateway.config_status` only that there are some.
+
+If you trust the address and the server needs the key, there are two ways for this project: write the
+address in the `env` of the server's entry in the project's `.mcp.json` and approve it, or put the
+password in the address in `.env`, if it can hold one. For every project, export the address where
+PMCP starts, or store it with `pmcp secrets set NAME --scope user`; that one is then used in all your
+projects. For a [further variable](#servers-that-need-more-than-one-variable) such as `SENTRY_HOST`,
+your store does not count while the server's main key is from the project.
 
 #### Servers that need more than one variable
 

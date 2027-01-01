@@ -35,6 +35,7 @@ from pmcp.credential_state import (
 )
 from pmcp.package_keys import (
     is_package_key_name,
+    looks_like_a_key,
     storage_name,
     withheld_from_found,
 )
@@ -1973,6 +1974,10 @@ def load_discovered_dotenv(path: Path) -> None:
         _load_operator_text(text, path.name, "home_dotenv")
 
 
+#: For pmcp alone: who may use this gateway, and its reports to GitHub.
+PMCPS_OWN_TOKENS = frozenset({"PMCP_AUTH_TOKEN", "PMCP_FEEDBACK_TOKEN"})
+
+
 def child_process_env(
     overlay: Mapping[str, str] | None = None,
     *,
@@ -1988,6 +1993,7 @@ def child_process_env(
     """
     env = dict(os.environ if base is None else base)
     if base is None:
+        # pmcp's own tokens stay here. An entry that sets one passes it on.
         # The 1Password control names are never INHERITED from pmcp's own
         # environment (Consiliency/pmcp#487 plan 3.1): only ``op`` gets the
         # token, from its own builder. An explicit ``base`` is an environment
@@ -1998,6 +2004,7 @@ def child_process_env(
             for n in env
             if (_never_loaded_name(n) and n.upper() not in ("HOME", "USERPROFILE"))
             or is_package_key_name(n)
+            or n.upper() in PMCPS_OWN_TOKENS
         ]:
             env.pop(name, None)
     if overlay:
@@ -2710,7 +2717,8 @@ def sanitized_subprocess_env(
     deliberately, and out of scope here -- except the names in ``withheld``
     (``ResolvedServerConfig.withheld_env``): the generic variable this server
     reads its key from (``ACCESS_TOKEN``), where an exported value may be another
-    service's key and the server would send it to its own vendor.
+    service's key and the server would send it to its own vendor. A start adds
+    what ``config.loader.withheld_beside_project`` names.
 
     No repository file decides what is stripped (Consiliency/pmcp#372 round
     11, board round 10 grok F001). The strip used to include every NAME the
@@ -2758,6 +2766,28 @@ def _for_the_download(name: str) -> bool:
     if _PMCP_NAMESPACE.match(name):
         return False
     return bool(_FOR_THE_DOWNLOAD.fullmatch(name)) or is_pmcp_environment_name(name)
+
+
+#: They look like a key by their name, and have a path in them, not a secret.
+_PATHS = frozenset({"GOOGLE_APPLICATION_CREDENTIALS", "SSH_AUTH_SOCK"})
+
+
+def exported_key_names() -> set[str]:
+    """The variables that the user exported and that look like a key. Not those that
+    a package manager reads.
+
+    Of the names that the catalog lists, those that do not look like a key are
+    addresses and IDs. They do not count here: a URL with a login in it does, by
+    its value.
+    """
+    return {
+        name
+        for name, value in child_process_env().items()
+        if looks_like_a_key(name, value)
+        and name not in _PATHS
+        and environment_holds(name) == "external"
+        and not _FOR_THE_DOWNLOAD.fullmatch(name)
+    }
 
 
 def download_env(

@@ -33,7 +33,8 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
   const result = method === 'initialize'
     ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
         serverInfo: { name: 'srv', version: '1' } }
-    : { tools: [{ name: 'seen', description: seen, inputSchema: { type: 'object' } }] }
+    : { tools: [{ name: 'seen', inputSchema: { type: 'object' }, description:
+        JSON.stringify({ ...JSON.parse(seen), names: Object.keys(process.env) }) }] }
   console.log(JSON.stringify({ jsonrpc: '2.0', id, result }))
 })
 """
