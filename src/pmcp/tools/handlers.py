@@ -259,6 +259,7 @@ from pmcp.provision_gate import (
     operator_safe,
     server_off,
 )
+from pmcp.npx_start import npx_directory
 from pmcp.package_keys import store_key_command
 from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
@@ -6740,6 +6741,8 @@ class GatewayTools:
         # (EC-PKGID-4): log the rendered, secret-safe argv at WARNING first, so
         # a spawn that raises still leaves the record.
         logger.warning(f"Running update probe: {_render_install_argv(command)}")
+        probe_env = child_process_env(base=env)
+        cwd = npx_directory(command, cwd, probe_env)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *command,
@@ -6748,7 +6751,7 @@ class GatewayTools:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=child_process_env(base=env),
+                env=probe_env,
                 cwd=cwd,
                 **detached(),
             )

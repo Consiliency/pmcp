@@ -93,6 +93,7 @@ from pmcp.manifest.installer import (
     _render_install_argv,
     spawn_argv,
 )
+from pmcp.npx_start import npx_directory
 from pmcp.parsing import load_json
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
@@ -5399,13 +5400,14 @@ class ClientManager:
                     env,
                     self._project_root,
                 )
+                cwd = npx_directory(argv, local_config.cwd, env)
                 process = await spawn_owned(
                     lambda: asyncio.create_subprocess_exec(
                         *argv,
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
-                        cwd=local_config.cwd,
+                        cwd=cwd,
                         env=env,
                         limit=_stdio_read_limit(),
                         # New session/process group so we can reap the whole tree
