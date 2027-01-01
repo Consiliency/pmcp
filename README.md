@@ -2722,9 +2722,11 @@ Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
 Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
-entry sets in its own `env` is not listed, unless it is empty, a `${NAME}` other than
-[its own name](#passing-on-an-exported-variable), or an `op://` reference that the
-entry does not ask pmcp to resolve.
+entry sets in its own `env` is not listed, unless it is empty and you did not export the
+variable, a `${NAME}`, or an `op://` reference that the entry does not ask pmcp to resolve.
+A variable that an entry [passes on](#passing-on-an-exported-variable) is present only if
+it is exported in the shell in which you run the command. `env_notes` says which `${NAME}`
+gives a server nothing, and what to do. Do not store such a variable.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
@@ -2861,10 +2863,8 @@ starts the server and writes it nowhere. After you change an export, restart PMC
 - The line opens nothing that is closed without it. A key is not passed on
   [beside a project's address](#exported-keys-beside-a-projects-address), nor to a server that an
   agent registered.
-- PMCP never fills in its own `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, the variables that
-  configure 1Password, such as `OP_SERVICE_ACCOUNT_TOKEN`, or one that decides which code a program
-  loads, such as `PATH`, `NODE_OPTIONS`, `LD_*` and `PYTHON*`. Every server gets your `PATH` without
-  a line.
+- PMCP never fills in its own `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, or the variables that
+  configure 1Password, such as `OP_SERVICE_ACCOUNT_TOKEN`.
 - For the key and the [further variables](#servers-that-need-more-than-one-variable) of a catalog
   server, a `${NAME}` counts as not set, whatever the name: PMCP looks the variable up as if the line
   were not there, also in your store.

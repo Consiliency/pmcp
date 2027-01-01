@@ -2100,29 +2100,23 @@ def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
 _VARIABLE_IN_TEXT = re.compile(r"\$\{[A-Za-z_][^{}]*\}")
 
 
-def _report_exported_lines(config: ResolvedServerConfig) -> None:
-    """Say in the log, once per server and variable, which ``${...}`` in the ``env``
-    of ``config`` does not give its process an exported variable. Names, no value.
-    What pmcp looked up is not meant, nor what :func:`withheld_hint` says."""
+def exported_lines(config: ResolvedServerConfig) -> dict[str, str]:
+    """The variables that the ``env`` of ``config`` sets with a ``${...}``, and why its
+    process gets no exported variable for it: names, no value. ``""``: it does. What
+    pmcp looked up is not meant, nor what :func:`withheld_hint` says."""
     from pmcp.env_store import (
         environment_holds,
         operator_managed_secret_keys,
         passes_exported,
     )
-    from pmcp.validation import is_dangerous_env_var
 
+    lines: dict[str, str] = {}
     for name, value in (_local_env(config) or {}).items():
         if was_looked_up(config, name) or not _VARIABLE_IN_TEXT.search(value):
             continue
         shown = display_safe(name)
         line = f'"{shown}": "${{{shown}}}"'
-        if value == f"${{{name}}}" and is_dangerous_env_var(name):
-            why = (
-                f"gets {line} as it is written: pmcp does not fill in a variable that "
-                "decides which code a program loads. Without the line, the server gets "
-                f"{shown} as you exported it"
-            )
-        elif value == f"${{{name}}}" and not passes_exported(name, value):
+        if value == f"${{{name}}}" and not passes_exported(name, value):
             why = (
                 f"gets {line} as it is written: {shown} is for pmcp alone. If the "
                 "server needs it, write the value itself"
@@ -2137,7 +2131,7 @@ def _report_exported_lines(config: ResolvedServerConfig) -> None:
         elif environment_holds(name) != "external":
             why = (
                 f"does not get {shown}: its env has {line}, and {shown} is not "
-                "exported where pmcp starts"
+                "exported where pmcp starts. Export it there"
             )
         elif name in operator_managed_secret_keys():
             why = (
@@ -2146,10 +2140,9 @@ def _report_exported_lines(config: ResolvedServerConfig) -> None:
                 "Remove it there, or write the value in the env"
             )
         else:
-            continue
-        _report_unusable(
-            f"Server '{display_safe(config.name)}' {why}.", config.name, name, "env"
-        )
+            why = ""
+        lines[name] = why
+    return lines
 
 
 def withheld_at_start(
@@ -2158,7 +2151,10 @@ def withheld_at_start(
     """What a start of ``config`` leaves out of the inherited environment. Says in the
     log, once per server, what is left out because of a project's address, and which
     variables its ``env`` asks for in vain."""
-    _report_exported_lines(config)
+    for name, why in exported_lines(config).items():
+        if why:
+            text = f"Server '{display_safe(config.name)}' {why}."
+            _report_unusable(text, config.name, name, "env")
     beside = withheld_beside_project(config, project_root)
     if beside:
         _report_unusable(

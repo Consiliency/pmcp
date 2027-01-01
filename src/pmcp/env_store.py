@@ -1993,16 +1993,11 @@ def passes_exported(name: str, value: object) -> bool:
     exported variable of that name?
 
     The process then gets ``name`` as it inherits an exported variable, instead of
-    this text, so the line gives it nothing that it would not get without it. Any
-    other ``${...}`` is text. So is this one for what no process inherits, and for a
-    variable that decides which code a program loads (``PATH``, ``NODE_OPTIONS``):
-    each process has the user's without a line, and no file is to speak about them.
+    this text, so the line gives it nothing that it would not get without it: also
+    for ``PATH`` or ``NODE_OPTIONS``, which each process has from the user. Any other
+    ``${...}`` is text, and so is this one for what no process inherits.
     """
-    from pmcp.validation import is_dangerous_env_var
-
-    return value == f"${{{name}}}" and not (
-        _never_inherited(name) or is_dangerous_env_var(name)
-    )
+    return value == f"${{{name}}}" and not _never_inherited(name)
 
 
 def child_process_env(

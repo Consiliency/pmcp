@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
-import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from urllib.parse import SplitResult, urlsplit
 
 from pmcp.config.loader import (
     configured_requires_credential,
+    exported_lines,
     is_held_back,
     load_configs,
     load_disabled_auto_start,
@@ -33,6 +33,7 @@ from pmcp.env_store import (
     copyable_from_repository,
     resolve_project_root,
     credential_lookup,
+    environment_holds,
     passes_exported,
     read_store,
     read_store_for_update,
@@ -72,10 +73,6 @@ from pmcp.validation import (
     discovered_env_var_allowed,
     discovered_env_var_refusal_reason,
     is_valid_package_name,
-)
-
-ENV_REF_PATTERN = re.compile(
-    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 )
 
 
@@ -261,14 +258,13 @@ def _extract_required_keys(
         # missing here they'd flip `secrets check`'s ok to false for a value
         # that is already present via the manifest, not the secret store.
         # Skipped only when the configured env_map still carries the exact
-        # manifest literal; a `.mcp.json` override to a different value (or a
-        # genuine ${VAR} indirection, handled by the ENV_REF_PATTERN branch
-        # below) is not skipped.
+        # manifest literal; a `.mcp.json` override to a different value is not
+        # skipped. A `${VAR}` names nothing to store: pmcp fills in only an exported
+        # variable (`run_secrets_check` lists those).
         manifest_extra_env = getattr(manifest_server, "extra_env", None) or {}
 
         for env_key, env_value in env_map.items():
             # Credential values are opaque, even when optional or relaxed.
-            # Never interpret a secret's $NAME substring as an env reference.
             # Required credentials are listed via the storage-key mapping above.
             if env_key in credential_names:
                 continue
@@ -277,22 +273,14 @@ def _extract_required_keys(
                 and manifest_extra_env[env_key] == env_value
             ):
                 continue
-            # An exported variable: a store does not count for it.
-            if env_key not in cfg.further_vars and passes_exported(env_key, env_value):
+            # It keeps an exported variable away from the server.
+            if not env_value and environment_holds(env_key) == "external":
                 continue
             # What the entry sets itself is there; no store has to hold it.
             usable = is_usable_credential_value(env_value, env_key)
             if not usable or is_unresolved_reference(cfg, env_value):
                 server_keys.add(env_key)
                 all_keys.add(env_key)
-            if usable and ENV_REF_PATTERN.fullmatch(env_value.strip()):
-                continue  # `$ecretToken1` may be the key itself, and names nothing
-
-            for pattern_match in ENV_REF_PATTERN.finditer(env_value):
-                var_name = pattern_match.group(1) or pattern_match.group(2)
-                if var_name and var_name != credential_var:
-                    server_keys.add(var_name)
-                    all_keys.add(var_name)
 
         if server_keys:
             per_server[cfg.name] = server_keys
@@ -923,6 +911,21 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             further.update(missing)
             keys = {*required_by_server.get(config.name, ()), *missing}
             required_by_server[config.name] = sorted(keys)
+    # A line `"A": "${A}"` passes on what is exported, whatever a store has.
+    notes: dict[str, dict[str, str]] = {}
+    for config in {c.name: c for c in (*configs, *used)}.values():
+        if config.credential_unavailable in HELD_NAME_REASONS:
+            continue
+        env = getattr(config.config, "env", None) or {}
+        lines = exported_lines(config)
+        asked = {name for name in lines if passes_exported(name, env[name])}
+        asked.update(required_by_server.get(config.name, ()))
+        if asked:
+            required_by_server[config.name] = sorted(asked)
+        if said := {name: f"{why}." for name, why in lines.items() if why}:
+            notes[config.name] = said
+            further |= asked & said.keys()
+        required_keys = sorted({*required_keys, *asked})
     required_keys = sorted({*required_keys, *further})
     # The key that such a server got may be one that the lookup above does not find.
     got = {
@@ -972,6 +975,8 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "missing_keys": missing_keys,
         # The stored keys of packages that an agent found.
         "package_keys": _package_keys(user_values),
+        # Which `${...}` in an `env` gives the server nothing, and what to do.
+        "env_notes": dict(sorted(notes.items())),
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).
         "unavailable_keys": dict(sorted(unavailable_required.items())),
         # Why, and what to write.

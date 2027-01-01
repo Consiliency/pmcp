@@ -9,7 +9,7 @@ starts, and nothing if you did not export it. This command finds such lines in y
 a project's `.mcp.json` and `.pmcp/manifest.yaml` too:
 
 ```bash
-grep -n '\([A-Za-z_][A-Za-z0-9_]*\)"*: *"*[$]{\1}' ~/.mcp.json ~/.pmcp/manifest.yaml
+grep -n '\([A-Za-z_][A-Za-z0-9_]*\)"* *: *"*[$]{\1}' ~/.mcp.json ~/.pmcp/manifest.yaml
 ```
 
 Lines under `headers`, and for the key of a catalog server, work as before.

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import re
 from typing import Any
 
@@ -30,7 +31,6 @@ from pmcp.manifest import installer
 from pmcp.manifest.loader import load_manifest
 from pmcp.project_file_listing import list_project_file
 from pmcp.secret_refs import OP_CONTROL_NAMES
-from pmcp.validation import _DANGEROUS_ENV_VARS
 from tests.test_further_vars import _overlay, _project_entry, box  # noqa: F401
 from tests.test_generic_credential_names import Box
 
@@ -180,29 +180,34 @@ def test_a_written_value_is_no_reason_for_a_line_in_the_log(
     assert not _said(caplog)
 
 
-NEVER = [*PMCPS_OWN_TOKENS, *OP_CONTROL_NAMES, "OP_SESSION_x", *_DANGEROUS_ENV_VARS]
-
-
-@pytest.mark.parametrize("name", sorted([*NEVER, "LD_X", "PYTHONUTF8", "Path"]))
-def test_what_is_never_filled(box: Box, name: str) -> None:
-    text = f"${{{name}}}"
-    box.monkeypatch.setenv(name, VALUE)
-    assert not passes_exported(name, text)
-    assert sanitized_subprocess_env({name: text}, box.project)[name] == text
-
-
-def test_the_log_says_what_to_do_about_a_name_that_is_never_filled(
-    box: Box, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "name", sorted([*PMCPS_OWN_TOKENS, *OP_CONTROL_NAMES, "OP_SESSION_x"])
+)
+def test_what_is_never_filled(
+    box: Box, name: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    box.monkeypatch.setenv("PMCP_AUTH_TOKEN", "gateways")
-    names = ("NODE_OPTIONS", "PMCP_AUTH_TOKEN")
-    box.config({"mine": _own(**{name: f"${{{name}}}" for name in names})})
-    env = _started(box)
-    assert {n: env[n] for n in names} == {n: f"${{{n}}}" for n in names}
-    options, token = _said(caplog)
-    assert "Without the line, the server gets NODE_OPTIONS as you" in options
-    assert "PMCP_AUTH_TOKEN is for pmcp alone" in token
-    assert "gateways" not in caplog.text
+    text = f"${{{name}}}"
+    box.monkeypatch.setenv(name, "gateways")
+    assert not passes_exported(name, text)
+    box.config({"mine": _own(**{name: text})})
+    assert _started(box)[name] == text
+    [said] = _said(caplog)
+    assert f"{name} is for pmcp alone" in said and "gateways" not in caplog.text
+
+
+@pytest.mark.parametrize("name", ["PATH", "HOME", "NODE_OPTIONS", "PYTHONPATH"])
+def test_what_every_process_has_stays_as_it_is(
+    box: Box, name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Also where it decides which code a program loads: each process has it from the
+    user, and the line changes nothing."""
+    if name not in os.environ:
+        box.monkeypatch.setenv(name, "")
+    box.config({"mine": _own(**{name: f"${{{name}}}"})})
+    with_it = _started(box)
+    box.config({"mine": _own()})
+    assert with_it[name] == _started(box)[name] == os.environ[name]
+    assert not _said(caplog)
 
 
 # --- only what is exported ------------------------------------------------------
@@ -224,7 +229,7 @@ def test_what_is_not_exported_is_left_out_and_named_once(
     assert "NEW" not in _started(box, "mine", RESTART)
     assert _said(caplog) == [
         'Server \'mine\' does not get NEW: its env has "NEW": "${NEW}", and NEW is not '
-        "exported where pmcp starts."
+        "exported where pmcp starts. Export it there."
     ]
 
 
@@ -419,12 +424,64 @@ def test_a_refresh_sees_the_line_that_replaces_a_copy_of_the_value(
 # --- pmcp secrets check ---------------------------------------------------------
 
 
-def test_secrets_check_does_not_ask_to_store_it(box: Box) -> None:
-    """Stored, the variable would reach no other server any more."""
-    box.config({"mine": _own(NEW="${NEW}", TOKEN="${OTHER}")})
+def _checked(box: Box) -> dict[str, Any]:
     arguments = argparse.Namespace(project=box.project, config=None)
-    report = str(asyncio.run(run_secrets_check(arguments)))
-    assert "OTHER" in report and "NEW" not in report
+    return dict(asyncio.run(run_secrets_check(arguments)))
+
+
+@pytest.mark.parametrize("exported", [True, False])
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("where", ["config", "overlay"])
+def test_secrets_check_counts_only_what_the_line_passes_on(
+    box: Box, exported: bool, stored: bool, where: str
+) -> None:
+    name = "mine"
+    if where == "config":
+        box.config({name: _own(NEW="${NEW}")})
+    else:
+        name = "postgres"
+        box.overlay(server_env={name: {"NEW": "${NEW}"}})
+        box.store(POSTGRES_URL="mine")
+    if exported:
+        box.monkeypatch.setenv("NEW", VALUE)
+    if stored:
+        box.store(NEW="stored")
+    report = _checked(box)
+    gets = exported and not stored
+    assert "NEW" in report["required_by_server"][name]
+    assert "NEW" in report["required_keys"]
+    assert report["ok"] is gets
+    assert report["missing_keys"] == ([] if gets else ["NEW"])
+    assert ("NEW" in report["available_keys"]) is gets
+    notes = report["env_notes"]
+    if gets:
+        assert notes == {}
+    else:
+        say = "Remove it there" if exported else "Export it there."
+        assert say in notes[name]["NEW"]
+    assert VALUE not in str(report)
+
+
+def test_secrets_check_does_not_ask_for_a_variable_that_is_not_filled_in(
+    box: Box,
+) -> None:
+    """Stored, ``OTHER`` would reach no other server any more, nor this one."""
+    box.store(TOKEN="stored")
+    box.config({"mine": _own(TOKEN="${OTHER}", ADDRESS="https://${OTHER}/x")})
+    report = _checked(box)
+    assert report["required_keys"] == report["missing_keys"] == ["TOKEN"]
+    assert {*report["env_notes"]["mine"]} == {"TOKEN", "ADDRESS"}
+    assert "pmcp fills in only" in report["env_notes"]["mine"]["TOKEN"]
+
+
+@pytest.mark.parametrize("name, listed", [("PGPASSWORD", []), ("NEW", ["NEW"])])
+def test_an_empty_value_that_keeps_an_exported_variable_away_is_not_missing(
+    box: Box, name: str, listed: list[str]
+) -> None:
+    """What MIGRATING.md advises."""
+    box.config({"mine": _own(**{name: ""})})
+    assert _checked(box)["missing_keys"] == listed
+    assert _started(box)[name] == ""
 
 
 def test_a_config_from_the_catalog_keeps_the_text(box: Box) -> None:
