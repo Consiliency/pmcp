@@ -4,13 +4,14 @@
 
 | Version | Supported |
 |---------|-----------|
-| 7.1.x   | ✅ Active  |
-| 7.0.x   | ❌ No longer supported; upgrade to 7.1.x |
-| 6.0.x   | ❌ No longer supported; upgrade to 7.1.x |
-| 5.0.x   | ❌ No longer supported; upgrade to 7.1.x |
-| 4.0.x   | ❌ No longer supported; upgrade to 7.1.x |
-| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 7.1.x |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 7.1.x |
+| 8.0.x   | ✅ Active  |
+| 7.1.x   | ❌ No longer supported; upgrade to 8.0.x |
+| 7.0.x   | ❌ No longer supported; upgrade to 8.0.x |
+| 6.0.x   | ❌ No longer supported; upgrade to 8.0.x |
+| 5.0.x   | ❌ No longer supported; upgrade to 8.0.x |
+| 4.0.x   | ❌ No longer supported; upgrade to 8.0.x |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.0.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.0.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -25,7 +26,15 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 7.0 to 7.1, follow [MIGRATING.md](MIGRATING.md): it covers who
+To upgrade from 7.x to 8.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+breaking change, how to verify the fix, and how to roll back to 7.1.0. 8.0.0
+needs Python 3.12 or newer; on an older Python, the upgrade commands stay on the
+last 7.x, which gets no more fixes. From 8.0.0 on, a project's `.env` files give
+a server for which the user has settings or an exported key of their own its key
+and nothing else.
+
+To upgrade from 7.0 to 7.1, follow the
+[7.0 → 7.1 guide](MIGRATING.md#upgrading-from-70-to-71) in the same file: it covers who
 is affected and how to roll back to 7.0.0. From 7.1.0 on, a server that a
 project configures gets no variable that only the user's own manifest overlay
 sets, and a project's overlay changes nothing about a server in the user's own

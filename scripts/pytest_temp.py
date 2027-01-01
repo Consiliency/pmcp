@@ -323,8 +323,7 @@ def _remove_owned(root: Path) -> None:
             )
         os.chmod(target, stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
 
-    def retry(func: Callable[..., Any], path: str, error: Any) -> None:
-        exc = error[1] if isinstance(error, tuple) else error
+    def retry(func: Callable[..., Any], path: str, exc: BaseException) -> None:
         if isinstance(exc, FileNotFoundError):
             return  # already removed, e.g. by a recursive retry below
         if not isinstance(exc, PermissionError):
@@ -358,16 +357,9 @@ def _remove_owned(root: Path) -> None:
         else:
             # The directory itself could not be listed or opened.
             grant(path)
-            _rmtree(path, retry)
+            shutil.rmtree(path, onexc=retry)
 
-    _rmtree(str(root), retry)
-
-
-def _rmtree(path: str, handler: Callable[..., None]) -> None:
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=handler)
-    else:
-        shutil.rmtree(path, onerror=handler)
+    shutil.rmtree(str(root), onexc=retry)
 
 
 def _handled_signals() -> dict[int, Any]:
