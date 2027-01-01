@@ -4,10 +4,13 @@
 
 - the `env` of a local server, or `server_env` or `extra_env` in a manifest overlay, has a line such as
   `"PGPASSWORD": "${PGPASSWORD}"`, with the same name on both sides:
-  [the line passes on an exported variable](#name-in-env-passes-on-an-exported-variable), or
+  [the line passes on an exported variable](#name-in-env-passes-on-an-exported-variable),
 - you export a variable whose name ends in `_HEADERS`, `_PW` or `_CREDS`, and a server that needs it is
   limited already, because pmcp takes its address from a project's `.env` or `.env.pmcp`, or an agent
-  registered it: [more variables count as a key](#more-exported-variables-count-as-a-key).
+  registered it: [more variables count as a key](#more-exported-variables-count-as-a-key), or
+- a server that `npx` starts is limited in that way by an address from a project's files, and a login
+  line of your `~/.npmrc` names an exported variable, such as `_authToken=${CI_JOB_TOKEN}`:
+  [`npx` can sign in again](#npx-gets-the-login-that-your-npmrc-names), and you need not do anything.
 
 Everyone else can upgrade without any step.
 
@@ -70,6 +73,27 @@ Beside a project's address, a line such as `"GRAFANA_EXTRA_HEADERS": "${GRAFANA_
 **How to verify.** In the project's directory, `pmcp doctor` has no line with
 `from the environment, because a project's .env files set` for the server. Nothing lists the variables
 for a server that an agent registered: check that it does its work.
+
+## `npx` gets the login that your `.npmrc` names
+
+**Am I affected?** You are if your `~/.npmrc` takes the login for a registry from an exported
+variable other than `NPM_TOKEN` or `NODE_AUTH_TOKEN`, in a line that starts with `//`, such as
+`//registry.example.com/:_authToken=${CI_JOB_TOKEN}`, and a server that `npx` starts has its address
+from a project's `.env` or `.env.pmcp`. In 8.1, `npx` did not see that variable, and could not get a
+package that needs the login. Now `npx` gets it. The server does not, nor does an install script of
+its package.
+
+**What to do.** Nothing. If you exported the token as `NPM_TOKEN` for 8.1, or wrote it into `~/.npmrc`,
+that still works. Keep it so if you use Windows or an `npx` of a version manager that starts another
+one, such as that of asdf or volta, or if a project's `.mcp.json` or `.pmcp/manifest.yaml` configures
+the server: `npx` does not get the variable there. Nor does it get one that another line of `~/.npmrc`
+or an exported `npm_config_*` variable also names, such as in the address of `registry` or
+`https-proxy`: npm would give that setting to the server. Name the variable only in the login line.
+
+**How to verify.** In the project's directory, the line of `pmcp doctor` for the server ends with
+`npx itself gets CI_JOB_TOKEN`. pmcp's log has the same line.
+
+**If you go back to 8.1,** use one of these two ways again.
 
 # Upgrading from 8.0 to 8.1
 

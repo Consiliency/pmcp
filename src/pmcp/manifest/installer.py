@@ -41,7 +41,9 @@ from pmcp.config.loader import (
     manifest_auth_check,
     missing_vars,
     var_hint,
+    only_for_npx,
     withheld_at_start,
+    withheld_beside_project,
 )
 from pmcp.credential_state import (
     OWN_COMMAND_LINE,
@@ -402,7 +404,9 @@ class JobManager:
                 child_env,
                 project_root,
             )
-            cwd = npx_directory(argv, None, child_env)
+            cwd = npx_directory(
+                argv, None, child_env, _only_for_npx(server_config, project_root)
+            )
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
                     *argv,
@@ -1053,6 +1057,13 @@ def build_install_child_env(
     return env
 
 
+def _only_for_npx(
+    server_config: ServerConfig, project_root: Path | None
+) -> dict[str, str]:
+    spawn = _install_spawn_config(server_config, project_root)
+    return only_for_npx(spawn, withheld_beside_project(spawn, project_root))
+
+
 def _install_spawn_config(
     server_config: ServerConfig, project_root: Path | None
 ) -> ResolvedServerConfig:
@@ -1242,7 +1253,7 @@ async def install_server(
         argv = spawn_argv(
             install_cmd, key_argument(server_config, install_cmd), env, project_root
         )
-        cwd = npx_directory(argv, None, env)
+        cwd = npx_directory(argv, None, env, _only_for_npx(server_config, project_root))
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *argv,
