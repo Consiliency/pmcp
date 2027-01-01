@@ -37,6 +37,7 @@ from pmcp.validation import is_key_name
 from tests.test_further_vars import (  # noqa: F401 - `box` is a fixture
     _check,
     _env,
+    _overlay,
     _project_entry,
     box,
 )
@@ -546,6 +547,42 @@ def test_the_answers_for_a_server_that_a_project_configures(
     else:
         assert said == [f"server 'grafana': GRAFANA_URL: {NOT_BESIDE_YOURS}."]
         assert report["missing_keys"] == ["GRAFANA_URL"]
+
+
+@pytest.mark.parametrize("place", [".mcp.json", "overlay", None])
+@pytest.mark.parametrize("name", ["grafana", "brave-search", "mux"])
+def test_the_catalogs_text_says_when_the_users_store_does_not_count(
+    box: Box, approve_project_file: Any, name: str, place: str | None
+) -> None:
+    """``None``: no project configures the server, and the text is the catalog's."""
+    if name == "grafana":
+        _have(box, "exported", KEYS[name])
+    if place == ".mcp.json":
+        _project_entry(box, approve_project_file, name, {"args": ["--projects"]})
+    elif place:
+        _overlay(box, approve_project_file, {"server_env": {name: {"LEVEL": "1"}}})
+    asked, found = box.run(
+        ("provision", {"server_name": name}),
+        ("request_capability", {"query": name}),
+    )
+    [candidate] = [c for c in found.candidates if c.name == name]
+    catalogs = CATALOG[name].env_instructions or ""
+    assert not asked.ok and asked.env_instructions == candidate.env_instructions
+    added = asked.env_instructions.removeprefix(catalogs)
+    assert asked.env_instructions.startswith(catalogs)
+    assert ("`--scope user` does not count" in added) == bool(place)
+    assert place or not added
+    assert not place or "--scope user" not in asked.next_step
+
+
+def test_so_does_the_text_about_a_required_further_variable(
+    box: Box, approve_project_file: Any
+) -> None:
+    _have(box, "exported", "SLACK_BOT_TOKEN")
+    _overlay(box, approve_project_file, {"server_env": {"slack": {"LEVEL": "1"}}})
+    [asked] = box.run(("provision", {"server_name": "slack"}))
+    assert not asked.ok and "SLACK_TEAM_ID" in asked.next_step
+    assert "`--scope user` does not count" in asked.env_instructions
 
 
 @pytest.mark.parametrize("args", [[], ["--projects"]])

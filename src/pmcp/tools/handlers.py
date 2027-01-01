@@ -5074,6 +5074,18 @@ class GatewayTools:
             return store_hint(name, "project")
         return f"gateway.auth_connect(server_name='{server_name}', scope='project')"
 
+    @staticmethod
+    def _key_instructions(text: str | None, decides: bool) -> str | None:
+        """The catalog's ``env_instructions``, which may say to store the key for the
+        user. A server that a project configures gets nothing from there."""
+        if not text or not decides:
+            return text
+        return (
+            f"{text.rstrip().rstrip('.')}. A project configures this server, so what is "
+            "stored with `--scope user` does not count: do what the next_step of "
+            "gateway.provision says."
+        )
+
     def _check_any_api_key_available(
         self,
         env_vars: list[str],
@@ -6685,7 +6697,10 @@ class GatewayTools:
             return (
                 requires_api_key,
                 credential_name(manifest_server),
-                manifest_server.env_instructions,
+                self._key_instructions(
+                    manifest_server.env_instructions,
+                    self._project_decides(manifest_server, configured),
+                ),
             )
 
         # No explicit API key metadata for plain .mcp.json entries.
@@ -7512,7 +7527,9 @@ class GatewayTools:
                     ),
                     needs_api_key=True,
                     env_var=credential_name(manifest_server),
-                    env_instructions=manifest_server.env_instructions,
+                    env_instructions=self._key_instructions(
+                        manifest_server.env_instructions, configured.project_decides
+                    ),
                     auth_required=True,
                     auth_mode="api_key",
                     auth_methods=self._auth_methods_for_server(server_name),
@@ -7703,7 +7720,9 @@ class GatewayTools:
                     ),
                     needs_api_key=True,
                     env_var=credential_name(server_config),
-                    env_instructions=server_config.env_instructions,
+                    env_instructions=self._key_instructions(
+                        server_config.env_instructions, project_decides(server_config)
+                    ),
                     auth_required=True,
                     auth_mode="api_key",
                     auth_methods=self._auth_methods_for_server(server_name),
@@ -7921,7 +7940,9 @@ class GatewayTools:
                 needs_api_key=True,
                 env_var=e.env_var,
                 missing_env_vars=[e.env_var],
-                env_instructions=e.env_instructions,
+                env_instructions=self._key_instructions(
+                    e.env_instructions, project_decides(server_config)
+                ),
                 auth_required=True,
                 auth_mode="api_key",
                 auth_methods=self._auth_methods_for_server(server_name),
