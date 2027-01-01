@@ -56,6 +56,7 @@ from pmcp.client.modern_adapter import (
     ModernAdapter,
     ModernDescriptor,
 )
+from pmcp.config.loader import withheld_beside_project
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
 from pmcp.manifest.installer import (
     _operator_safe,
@@ -394,7 +395,10 @@ async def _connection(
         env = sanitized_subprocess_env(
             effective.env,
             bind_project_root(project_root),
-            withheld=config.withheld_env,
+            withheld=(
+                *config.withheld_env,
+                *withheld_beside_project(config, project_root),
+            ),
         )
         argv = spawn_argv(
             [effective.command, *effective.args],

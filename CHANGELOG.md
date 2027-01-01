@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+This concerns you if a project's `.env` or `.env.pmcp` has the address of a server and that server
+signs in with a key or password that you export, or if you run an agent or a shell as a server.
+[MIGRATING.md](MIGRATING.md#unreleased-after-800) lists who is affected and what to do.
+
+### Changed
+
+- **A local server does not inherit your exported keys beside an address from a project's `.env` files.** You are affected if a project's `.env` or `.env.pmcp` has an address for a server, such as `POSTGRES_URL` without a password, `MYSQL_HOST`, `REDIS_URL`, `GRAFANA_URL` or `SENTRY_HOST`, and the server reads a key or password that you export and that its catalog entry does not name, such as `PGPASSWORD`, `MYSQL_PWD`, `GRAFANA_PASSWORD` or `OPENAI_API_KEY`. The server starts without it and may fail to sign in. The log and `pmcp doctor` name the variables and say what to do: for this project, write the address in the `env` of the server's entry in the project's `.mcp.json` and approve it, or put the password in the address; for every project, export the address or store it with `--scope user`. An ID such as `AZURE_SUBSCRIPTION_ID`, a key of the project's, and an address that you export, store or write in an entry change nothing, and for every other server nothing changes: it still inherits what you export, unless an agent registered it. [README](README.md#exported-keys-beside-a-projects-address)
+- **No server inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`,** nor does another program that pmcp starts. You are affected if a server that is itself an agent or a shell signs in to this gateway with the inherited token. Write the token in the `env` of its entry.
+- `pmcp trust approve` says that programs also get exported keys and passwords.
+
 ## [8.0.0] - 2027-01-01
 
 ### Upgrade notes

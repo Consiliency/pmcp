@@ -229,6 +229,38 @@ def is_address_name(name: str) -> bool:
     return name.endswith(("_URL", "_HOST", "_ADDR"))
 
 
+#: Names of IDs, accounts and limits in the catalog, which do not say where a
+#: server connects. Every entry was read for it. A name that is missing here only
+#: withholds too much (``config.loader.withheld_beside_project``). ``AWS_REGION`` is
+#: not one of them: it is part of the address.
+_NO_ADDRESSES = frozenset(
+    {
+        "ATLASSIAN_USER_EMAIL",
+        "AWS_ACCESS_KEY_ID",
+        "AZURE_SUBSCRIPTION_ID",
+        "BIGQUERY_PROJECT",
+        "BROWSERBASE_PROJECT_ID",
+        "BROWSER_ZONE",
+        "CLICKUP_TEAM_ID",
+        "MUX_TOKEN_ID",
+        "PLANE_WORKSPACE_SLUG",
+        "RATE_LIMIT",
+        "SERP_ZONE",
+        "SF_ORG_USERNAME",
+        "SLACK_TEAM_ID",
+        "TAILSCALE_TAILNET",
+        "TELNYX_CLIENT_ID",
+        "XERO_CLIENT_ID",
+    }
+)
+
+
+def may_be_address(name: str) -> bool:
+    """Could *name* say where a server connects? Yes, unless it is a key's or known
+    to be something else: an overlay can use any name."""
+    return not is_key_name(name) and name not in _NO_ADDRESSES
+
+
 def is_dangerous_env_var(name: str) -> bool:
     """Return True if storing *name* could influence subprocess code loading."""
     upper = name.upper()

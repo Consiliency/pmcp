@@ -356,5 +356,6 @@ def list_project_file(content: bytes, path: Path) -> list[str]:
     return [
         f"Servers of this file ({CUT} stands for text that is not shown):",
         *lines,
-        "Programs also get other variables that are exported where pmcp starts.",
+        "Programs also get other variables that are exported where pmcp starts, also keys",
+        "and passwords.",
     ]

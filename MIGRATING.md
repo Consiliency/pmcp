@@ -277,6 +277,79 @@ means there is something to do before you restart on 7.1.0.
 | [First-party Skills need the 8.0.0 manifest pin](#first-party-skills-need-the-800-manifest-pin) | Reverse: 7.1.0 has its own pin, `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
 
 
+<a id="unreleased-after-800"></a>
+
+## Unreleased (after 8.0.0)
+
+This is on `main` and in no release yet.
+
+### Exported keys beside an address from a project's `.env` files
+
+**Am I affected?** You are if both are true for a local server:
+
+- pmcp takes its address from a project's `.env` or `.env.pmcp`. That is also where
+  `pmcp secrets set NAME --scope project` and `gateway.auth_connect` with `scope="project"` store it.
+- It signs in with a key or password that you export where pmcp starts, and that is neither in the
+  address nor named in the server's catalog entry.
+
+| Server | Address in the project's files | Exported, and no longer inherited beside it |
+|---|---|---|
+| `postgres` | `POSTGRES_URL` without a password | `PGPASSWORD` |
+| `mysql` | `MYSQL_HOST` | `MYSQL_PWD`, `MYSQL_PASSWORD` |
+| `redis` | `REDIS_URL` without a password | `REDIS_PASSWORD`, `REDIS_PWD` |
+| `grafana` | `GRAFANA_URL` | `GRAFANA_PASSWORD`, `GRAFANA_API_KEY` |
+| `mongodb` | `MDB_MCP_CONNECTION_STRING` with an AWS sign-in | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
+| `aws-kb-retrieval` | `AWS_REGION` | `AWS_SESSION_TOKEN` |
+| `dbt` | `DBT_HOST` | passwords that your dbt profiles read from the environment |
+| `sentry` | `SENTRY_HOST` | `OPENAI_API_KEY` and keys of other model providers |
+| `argocd`, `clickhouse`, `confluence`, `dynatrace`, `elasticsearch`, `home-assistant`, `jira`, `meilisearch`, `neo4j`, `qdrant`, `snowflake` | their address, site or account | every key that the entry does not name |
+| a server from your own or a project's `.pmcp/manifest.yaml` | the value of its `env_var`, if that is no key's name | every key, such as `GITHUB_TOKEN` |
+
+This is often so in CI, where the job exports the keys and the address is in a file of the
+repository. You are not affected if the address is exported, in your user store or in the server's
+entry, or if the project's files give the server only a key or an ID, such as
+`AZURE_SUBSCRIPTION_ID`, `BIGQUERY_PROJECT` or `XERO_CLIENT_ID`.
+
+**What changed.** Such a server starts without the exported variables that look like a key by their
+name, or that are a URL with a login in it. It may then fail to sign in. It still gets the variables
+that its catalog entry names, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings and
+those of the package managers. For every other server nothing changes: it still inherits what you
+export, unless an agent registered it.
+
+**What to do.** Only if you trust the address, choose one:
+
+- For this project: write the address in the `env` of the server's entry in the project's
+  `.mcp.json`, and run `pmcp trust approve` for that file. Or put the password in the address in
+  `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can.
+- For every project: export the address where pmcp starts, or store it:
+
+  ```bash
+  pmcp secrets set POSTGRES_URL --scope user
+  ```
+
+  It is then used in all your projects, also where a project's `.env` has another one. If the
+  server's main key is from the project's files, as `SENTRY_AUTH_TOKEN` can be, only the export counts
+  for `SENTRY_HOST`.
+
+Then run `gateway.refresh`. After you exported something, restart pmcp instead.
+
+**How to verify.** In the project's directory, `pmcp doctor` has no line with
+`from the environment, because a project's .env files set` for the server. It looks at the variables
+of your shell, not at those of the gateway's service, whose log has the same line.
+
+### pmcp's own tokens are not passed on
+
+**Am I affected?** You are if you run an agent, a terminal or a script as a server, and it signs in
+to this gateway with the `PMCP_AUTH_TOKEN` it inherited. A client that `pmcp setup` configured reads
+the token from that variable, so one that runs inside such a server gets HTTP 401.
+
+**What changed.** No program that pmcp starts inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`.
+
+**What to do.** Write the token in the `env` of that server's entry, in your own `~/.mcp.json`. pmcp
+does not fill in `${PMCP_AUTH_TOKEN}` there.
+
+**How to verify.** The program inside that server connects to the gateway again.
+
 # Upgrading from 7.0 to 7.1
 
 pmcp 7.1.0 sets clearer limits between your own files and those of a project. **You are affected

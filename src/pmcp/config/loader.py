@@ -2018,6 +2018,85 @@ def _projects_files_count(
     )
 
 
+#: For an agent, which need not learn what the user exported.
+WITHHELD_NOTE = (
+    "pmcp keeps exported variables from this server, because a project's .env files "
+    "set an address for it. If it cannot sign in, ask the user to read pmcp's log."
+)
+
+
+def projects_addresses(config: ResolvedServerConfig) -> list[str]:
+    """The variables of ``config`` with a value from a project's ``.env`` files that
+    could say where it connects."""
+    from pmcp.validation import may_be_address
+
+    given = config.credential_sources.items()
+    return sorted(
+        n for n, kind in given if kind in _PROJECT_KINDS and may_be_address(n)
+    )
+
+
+def withheld_beside_project(
+    config: ResolvedServerConfig, project_root: Path | None
+) -> list[str]:
+    """What the process of ``config`` does not inherit because a project's ``.env``
+    files may say where it connects: the exported variables that look like a key and
+    that pmcp's catalog does not name for the server, also not in its instructions for
+    the user. What its entry or an overlay sets is passed all the same. Nothing if the
+    project is the user's home.
+    """
+    from pmcp.env_store import exported_key_names, resolve_project_root
+    from pmcp.home_identity import is_home
+    from pmcp.manifest.loader import named_variables, shipped_servers
+
+    if not projects_addresses(config) or is_home(resolve_project_root(project_root)):
+        return []
+    shipped = shipped_servers().get(config.name)
+    passed = {
+        *(named_variables(shipped) if shipped else ()),
+        *(_local_env(config) or ()),
+    }
+    return sorted(exported_key_names() - passed)
+
+
+def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
+    """What the user reads about :func:`withheld_beside_project`: names, no value."""
+    addresses = projects_addresses(config)
+    several = len(addresses) > 1
+    names = ", ".join(map(display_safe, addresses))
+    everywhere = f"export {names} where pmcp starts"
+    # The user's store counts for the main variable, which the others then follow.
+    main = any(name not in config.further_vars for name in addresses)
+    if main and not config.project_decides:
+        commands = (
+            f"pmcp secrets set {display_safe(n)} --scope user" for n in addresses
+        )
+        everywhere += f", or run {' and '.join(commands)}"
+    return (
+        f"does not get {', '.join(map(display_safe, withheld))} from the environment, "
+        f"because a project's .env files set {names}. Only if you trust "
+        f"{'these addresses' if several else 'this address'} and the server needs more: "
+        f"for this project, write {names} in the env of the server's entry in the "
+        "project's .mcp.json and approve that file, or put the password in the address "
+        f"itself, if it can hold one; for every project, {everywhere}"
+    )
+
+
+def withheld_at_start(
+    config: ResolvedServerConfig, project_root: Path | None
+) -> tuple[str, ...]:
+    """What a start of ``config`` leaves out of the inherited environment. Says in the
+    log, once per server, what is left out because of a project's address."""
+    beside = withheld_beside_project(config, project_root)
+    if beside:
+        _report_unusable(
+            f"Server '{display_safe(config.name)}' {withheld_hint(config, beside)}.",
+            config.name,
+            "withheld beside a project's address",
+        )
+    return (*config.withheld_env, *beside)
+
+
 def has_further_vars(name: str) -> bool:
     """Does pmcp's catalog list further variables for the server ``name``?"""
     from pmcp.manifest.loader import shipped_servers

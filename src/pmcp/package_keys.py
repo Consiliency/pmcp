@@ -71,15 +71,24 @@ _PROXY = re.compile(r"\w*_PROXY", re.IGNORECASE)
 _URL_WITH_LOGIN = re.compile(r"://[^/?#\s@]+@")
 
 
+def looks_like_a_key(name: str, value: str) -> bool:
+    """Does a variable look like a key: by its name, or as a URL with a login?
+    A proxy setting does not."""
+    return bool(
+        _KEY_LIKE.search(name)
+        or (_URL_WITH_LOGIN.search(value) and not _PROXY.fullmatch(name))
+    )
+
+
 def withheld_from_found(
     env: Mapping[str, str],
     known: Collection[str],
     in_files: Collection[tuple[str, str]],
 ) -> list[str]:
     """The variables of pmcp's own environment ``env`` that a found server does
-    not get: what looks like a key, holds a URL with a login, is pmcp's own, is
-    ``known`` as the name of a catalog server's key, or has the value that a
-    ``.env`` file sets for it (``in_files``). A proxy setting stays."""
+    not get: what :func:`looks_like_a_key`, is pmcp's own, is ``known`` as the
+    name of a catalog server's key, or has the value that a ``.env`` file sets for
+    it (``in_files``)."""
     names = {name.upper() for name in known}
     copies = {(name.upper(), value) for name, value in in_files}
     return [
@@ -88,6 +97,5 @@ def withheld_from_found(
         if name.upper() in names
         or (name.upper(), value) in copies
         or name.upper().startswith("PMCP_")
-        or _KEY_LIKE.search(name)
-        or (_URL_WITH_LOGIN.search(value) and not _PROXY.fullmatch(name))
+        or looks_like_a_key(name, value)
     ]
