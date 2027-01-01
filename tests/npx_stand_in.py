@@ -20,6 +20,7 @@ from typing import Any
 PROGRAM = """#!/usr/bin/env node
 const seen = JSON.stringify({
   from: '%s', cwd: process.cwd(), init: process.env.INIT_CWD,
+  package: process.env.npm_package_json,
   nodeOptions: process.env.NODE_OPTIONS, args: process.argv.slice(2),
   ours: Object.keys(process.env).filter((k) => k.startsWith('PMCP_START')),
   bins: process.env.PATH.split(require('path').delimiter)

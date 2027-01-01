@@ -2253,14 +2253,19 @@ count. The server itself still starts in that directory. Your `~/.npmrc`, npm's 
 settings, exported `npm_config_*` variables and what you installed with
 `npm install -g` count as always. So a registry or a login for a package belongs in
 your `~/.npmrc`. This is so for every server of the catalog, every server an agent
-registered, and each entry without a `cwd` whose command has `-y` or names a version,
-such as `npx -y my-server` or `npx my-server@1.2.3`. It does not matter which file the
-entry is in.
+registered, and each entry without a `cwd` whose `command` is `npx` or `npm` and whose
+`args` have `-y` or name a version, such as `npx -y my-server` or
+`npx my-server@1.2.3`. It does not matter which file the entry is in. Not among them
+are an `npx` inside `bash -c` or behind `env`, one with `--no-install`, and one with
+`yes=true` in your `~/.npmrc` instead of `-y`. npm 7 or newer is needed.
 
 To run a server that is installed in a project, or with the project's `.npmrc`, give
-its entry a `cwd`. An entry without `-y` and without a version, such as
+its entry a `cwd`. So also for a server that calls programs such as `eslint` from the
+project's `node_modules/.bin`, which is not on its `PATH` otherwise, and for a Node
+version that is set only for the project (asdf, mise, volta, nodenv), unless you set a
+default version. An entry without `-y` and without a version, such as
 `npx my-server`, runs what the gateway's working directory has installed and reads its
-settings, as does one that names a folder, such as `npx ./my-server`.
+settings, as does one that names a folder, such as `npx ./my-server`, or a workspace.
 
 #### `index-it-mcp` code-index pilot
 

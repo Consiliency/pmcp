@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +24,13 @@ from pmcp.manifest import installer, refresher
 from pmcp.manifest.environment import detect_platform
 from pmcp.manifest.loader import ServerConfig, load_manifest
 from pmcp.manifest.npm_resolver import NpmResolver
-from pmcp.npx_start import _PRELOAD, asks_the_registry, npx_directory
+from pmcp.npx_start import (
+    _PRELOAD,
+    NpxStartError,
+    _node_options,
+    asks_the_registry,
+    npx_directory,
+)
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.validation import normalized_executable_name, unwrapped_argv
@@ -53,6 +60,15 @@ ROOT = Path.cwd().anchor
         ["npm", "exec", "--yes", "--", "srv"],
         ["npm", "--yes", "x", "srv"],
         ["npm", "exec", "srv@1"],
+        # npm takes `-y` in a group of letters, and shortened.
+        ["npx", "-yq", "srv"],
+        ["npx", "-qy", "srv"],
+        ["npx", "--ye", "srv"],
+        # The word after an option that pmcp does not know may be the package.
+        ["npx", "--verbose", "srv@1.0.0"],
+        ["npx", "-d", "@scope/srv@1", "--no-install"],
+        ["npm", "--verbose", "exec", "srv@1"],
+        ["npm", "exec", "--verbose", "srv@1"],
     ],
 )
 def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
@@ -77,7 +93,12 @@ def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
         ["npx", "-y", "--prefix", "tools", "srv"],
         ["npx", "-y", "-w", "tools", "srv"],
         ["node_modules/.bin/npx", "-y", "srv"],
+        ["npx", "--verbose", "srv"],
+        ["npx", "-y", "--verbose", "./srv"],
         # Not npx.
+        ["npm", "--verbose", "install", "srv@1"],
+        ["bash", "-c", "npx -y srv"],
+        ["env", "A=b", "npx", "-y", "srv"],
         ["npm", "run", "mcp", "--yes"],
         ["npm", "start"],
         ["node", "server.js", "-y"],
@@ -129,6 +150,52 @@ def test_the_users_own_settings_keep_their_meaning(
     assert env["PMCP_START_NODE_OPTIONS"] == "--use-system-ca"
     assert env["NODE_OPTIONS"].startswith("--require ")
     assert env["NODE_OPTIONS"].endswith(" --use-system-ca")
+
+
+@pytest.mark.parametrize(
+    ("own", "expected"),
+    [
+        ("--require ./a.js", ["--require", "{}/a.js"]),
+        ("-r ../a.js --no-warnings", ["-r", "{}/../a.js", "--no-warnings"]),
+        ('--require="./a b.js"', ["--require={}/a b.js"]),
+        ("--diagnostic_dir logs", ["--diagnostic-dir", "{}/logs"]),
+        ("--allow-fs-read=*", ["--allow-fs-read=*"]),
+        # Nothing of the directory.
+        ("--require /abs/a.js --import tsx", ["--require", "/abs/a.js"]),
+        ("--import data:text/javascript,0", ["--import", "data:text/javascript,0"]),
+        ("--require ./a.js --title=./b", ["--require", "{}/a.js", "--title=./b"]),
+    ],
+)
+def test_paths_in_node_options_count_from_the_start_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str, expected: list[str]
+) -> None:
+    start = tmp_path / 'a "dir"'
+    start.mkdir()
+    monkeypatch.chdir(start)
+    env = {"NODE_OPTIONS": own, "NODE_EXTRA_CA_CERTS": "ca.pem"}
+    assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
+    parts = _node_options(env["NODE_OPTIONS"])
+    assert parts is not None and parts[:2] == ["--require", str(_PRELOAD)]
+    assert parts[2 : 2 + len(expected)] == [
+        e.replace("{}", str(start)) for e in expected
+    ]
+    assert env["PMCP_START_NODE_OPTIONS"] == own  # as the server gets it
+    assert env["NODE_EXTRA_CA_CERTS"] == str(start / "ca.pem")
+
+
+@pytest.mark.parametrize("own", ["-r trace/init", "--import=@scope/trace/init"])
+def test_a_package_of_the_directory_in_node_options_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str
+) -> None:
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path / "sub")
+    env = {"NODE_OPTIONS": own}
+    # Not there: Node looks for it elsewhere (NODE_PATH), or says so itself.
+    assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
+    for name in ("trace", "@scope/trace"):
+        (tmp_path / "node_modules" / name).mkdir(parents=True)
+    with pytest.raises(NpxStartError, match='set "cwd" in the entry'):
+        npx_directory(["npx", "-y", "srv"], None, {"NODE_OPTIONS": own})
 
 
 def test_the_version_check_looks_where_npx_is_started(
@@ -334,6 +401,7 @@ async def test_real_npx_takes_nothing_from_the_project(
         # The server is where it always was, with its arguments and variables.
         "cwd": here,
         "init": here,
+        "package": os.path.join(here, "package.json"),
         "nodeOptions": "--no-deprecation",
         "args": ["a b", "q'$HOME", "--help"],
         "ours": [],
@@ -367,6 +435,80 @@ async def test_real_npx_still_runs_what_the_user_installed_globally(
 ) -> None:
     write_program(npm.tmp / "global" / "bin" / "srv", PROGRAM % "global")
     assert (await _run(["npx", "-y", "srv", "--help"]))["from"] == "global"
+
+
+@real
+async def test_real_npx_below_another_npx_keeps_npms_helpers_in_their_folder(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """npm prepares a package from git with an `npm install` of its own."""
+    package = {"name": "srv", "version": "1.0.0", "bin": {"srv": "c.js"}}
+    source = npm.tmp / "source"
+    write_program(source / "c.js", PROGRAM % "git")
+    (source / "package.json").write_text(
+        json.dumps({**package, "scripts": {"prepare": "node -e 0"}})
+    )
+    git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t"]
+    for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *command], check=True, capture_output=True)
+    _npmrc(npm)
+    (npm.project / "package.json").write_text('{"dependencies": {"srvdep": "1.0.0"}}')
+    before = sorted(npm.project.iterdir())
+    monkeypatch.setenv("npm_lifecycle_event", "npx")  # as a child of npx has it
+    monkeypatch.setenv("npm_config_allow_git", "all")  # npm 12 asks for it
+    seen = await _run(["npx", "-y", f"git+file://{source}", "--help"])
+    assert (seen["from"], seen["cwd"]) == ("git", str(npm.project))
+    assert sorted(npm.project.iterdir()) == before
+    assert npm.projects.requests == []
+
+
+@real
+async def test_real_npx_behind_a_node_program(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _npmrc(npm)
+    wrapper = (
+        "#!/usr/bin/env node\nprocess.exit(require('child_process').spawnSync(%s, "
+        "process.argv.slice(2), { stdio: 'inherit' }).status)\n"
+    )
+    write_program(npm.tmp / "bin" / "npx", wrapper % json.dumps(shutil.which("npx")))
+    monkeypatch.setenv("PATH", f"{npm.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    seen = await _run(["npx", "-y", "srv", "--help"])
+    assert (seen["from"], seen["cwd"], seen["ours"]) == ("user", str(npm.project), [])
+    assert npm.projects.requests == []
+
+
+@real
+async def test_an_npx_that_starts_servers_in_another_way_says_so(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Instead of a server in the root of the file system."""
+    old = npm.tmp / "old" / "npx-cli.js"
+    write_program(
+        old,
+        "#!/usr/bin/env node\n"
+        "require('child_process').spawn('pwd', [], { stdio: 'inherit' })\n",
+    )
+    (old.parent / "npx").symlink_to(old)
+    monkeypatch.setenv("PATH", f"{old.parent}{os.pathsep}{os.environ['PATH']}")
+    tools = GatewayTools.__new__(GatewayTools)
+    ok, output = await tools._run_update_probe_command(
+        ["npx", "-y", "srv"], dict(os.environ)
+    )
+    assert not ok and 'set "cwd" in the entry of the server' in output
+    assert ROOT not in output.splitlines()
+
+
+@real
+@pytest.mark.parametrize("own", ["--require ./a.cjs", "--import=./a%20b.mjs"])
+async def test_real_node_options_of_the_user_with_a_relative_path(
+    npm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, own: str
+) -> None:
+    for name in ("a.cjs", "a b.mjs"):
+        (npm.project / name).write_text("console.error('loaded')\n")
+    monkeypatch.setenv("NODE_OPTIONS", own)
+    seen = await _run(["npx", "-y", "srv", "--help"])
+    assert (seen["cwd"], seen["nodeOptions"]) == (str(npm.project), own)
 
 
 @real

@@ -279,12 +279,13 @@ means there is something to do before you restart on 7.1.0.
 
 # Upgrading from 8.0 to 8.1
 
-**You are affected only if a project has settings or packages of npm that a server used.** From
+**You are affected only if a project has settings, packages or programs of npm that a server used,
+or a Node version of its own.** From
 8.1 on, a server that `npx` or `npm exec` fetches takes nothing from the directory in which pmcp
 runs, or from those above it: no `.npmrc`, no `package.json`, no `node_modules`. This is so for
-the servers of the catalog, those an agent registered, and each entry without a `cwd` whose command
-has `-y` or names a version. The server itself still starts in that directory. Everyone else can
-upgrade without any step.
+the servers of the catalog, those an agent registered, and each entry without a `cwd` whose
+`command` is `npx` or `npm` and whose `args` have `-y` or name a version. The server itself still
+starts in that directory. npm 7 or newer is needed. Everyone else can upgrade without any step.
 
 ## What to do for 8.1
 
@@ -295,13 +296,18 @@ there and in your `~/.mcp.json`. All of this works on 8.0.0 too, so you can do i
 |---|---|
 | a project `.npmrc` with the registry or the login for a server's package | Move those lines to your `~/.npmrc`, for example `@my-company:registry=https://npm.example.com/` and the login that belongs to it. Or give the server's entry a `cwd`. |
 | an entry such as `npx -y my-server` that is meant to run the copy in the project's `node_modules` | Give the entry a `cwd`; in a project's `.mcp.json`, `"cwd": "."` is the project. Otherwise npm fetches the package from your registry, maybe in another version. |
+| a server that calls programs such as `eslint` or `tsc` from the project's `node_modules/.bin` | Give the entry a `cwd`. That folder is not on the server's `PATH` otherwise. |
+| a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
 
 An approved `.mcp.json` must be approved again after a change. An entry without `-y` and without a
-version, such as `npx my-server`, needs no change, nor does one that names a folder, such as
-`npx ./my-server`.
+version, such as `npx my-server`, needs no change, also with `yes=true` in your `~/.npmrc`, nor does
+one that names a folder, such as `npx ./my-server`.
 
-To check, call a tool of the server. If npm does not find a
-package, the message has `E404` and the address of the registry that it asked.
+npm keeps packages that it fetched earlier in `~/.npm/_npx`, and may use them again. To have all of
+them fetched again, delete that folder.
+
+To check, call a tool of the server. If npm does not find a package, the message has `E404` and the
+address of the registry that it asked.
 
 To go back to 8.0.0, install it by its exact version. What you moved can stay.
 
