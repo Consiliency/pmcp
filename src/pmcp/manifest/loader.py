@@ -346,6 +346,14 @@ class ServerConfig:
     # whether it cannot start without them. Set by the manifest build from
     # pmcp's SHIPPED file only, as ``risk`` is.
     further_vars: dict[str, bool] = field(default_factory=dict)
+    # Further variables that the program reads if the user exported them, and that
+    # look like a key (``package_keys.looks_like_a_key``). pmcp does not look them
+    # up or ask for them. They are no :func:`named_variables`, so beside an address
+    # from a project's ``.env`` files they are withheld as others are. A ``*`` at
+    # the end stands for any rest. Nothing uses the list yet: it is for a coming
+    # limit on the exported keys that a server of the catalog inherits. Set by the
+    # manifest build from pmcp's SHIPPED file only, as ``risk`` is.
+    also_reads: list[str] = field(default_factory=list)
     # The exact client version this entry runs (Consiliency/pmcp#294). Set by
     # `version:` on an entry or by an overlay's `server_version:` patch, and
     # materialised by `load_manifest` into the npx package slot of `args` and
@@ -2456,7 +2464,7 @@ def _parse_overlay_document(
                     f"{AUTH_CHECK_NOT_ALLOWED_HERE}"
                 )
                 server = replace(server, auth_check_refused=AUTH_CHECK_NOT_ALLOWED_HERE)
-            for only_shipped in ("risk", "further_vars"):
+            for only_shipped in ("risk", "further_vars", "also_reads"):
                 if only_shipped in server_data:
                     _warn_ignored(only_shipped, name, f"an overlay entry in {path}")
             servers[name] = server
@@ -2823,12 +2831,13 @@ def _with_auth_check(entry: ServerConfig, data: Any) -> ServerConfig:
 
 
 def _warn_ignored(
-    field_name: Literal["risk", "further_vars"], name: object, where: str
+    field_name: Literal["risk", "further_vars", "also_reads"], name: object, where: str
 ) -> None:
     """The declaration is not shown: an overlay's values are free text."""
     says = {
         "risk": "what a server can do",
         "further_vars": "which further variables a server gets",
+        "also_reads": "which exported variables a server reads",
     }
     logger.warning(
         f"Ignored the '{field_name}' of {_server_label(name)} in {where}: only "
@@ -2894,6 +2903,34 @@ def _with_further_vars(entry: ServerConfig, data: dict[str, Any]) -> ServerConfi
     return replace(entry, further_vars=needs)
 
 
+#: A name, or the start of some: at least two words, such as ``DBT_ENV_SECRET_*``.
+_READ_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+_\*")
+
+
+def _with_also_reads(entry: ServerConfig, data: dict[str, Any]) -> ServerConfig:
+    """``entry`` with the ``also_reads`` its base-manifest ``data`` declares.
+
+    Honoured for pmcp's own shipped file only, where a mistake is an error.
+    """
+    if "also_reads" not in data:
+        return entry
+    if entry.entry_origin != "shipped_manifest":
+        _warn_ignored("also_reads", entry.name, "a manifest that is not pmcp's own")
+        return entry
+    raw = data["also_reads"]
+    if (
+        entry.url
+        or not isinstance(raw, list)
+        or not all(isinstance(n, str) and _READ_NAME_RE.fullmatch(n) for n in raw)
+    ):
+        raise ValueError(
+            f"The 'also_reads' of {_server_label(entry.name)} in pmcp's own catalog "
+            "must be a list of variable names of a local server; a '*' may stand only "
+            "at the end, after two words"
+        )
+    return replace(entry, also_reads=list(raw))
+
+
 def _warn_patch_without_effect(overlay: _OverlaySource, name: str) -> None:
     """The variables are not named: an overlay's keys are free text."""
     logger.warning(
@@ -2932,7 +2969,8 @@ def _build_manifest(
     for name, server_data in data.get("servers", {}).items():
         entry = _with_origin(_parse_server_config(name, server_data), base_origin)
         entry = _with_risk(_with_auth_check(entry, server_data), server_data)
-        servers[name] = _with_further_vars(entry, server_data)
+        entry = _with_further_vars(entry, server_data)
+        servers[name] = _with_also_reads(entry, server_data)
 
     # Weights come from the base alone, before any overlay
     # (Consiliency/pmcp#342): an overlay may add or replace servers, but it

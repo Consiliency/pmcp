@@ -284,6 +284,29 @@ def test_no_exported_key_beside_a_projects_address(
     assert _started(box, "postgres")["PGPASSWORD"] == VALUE
 
 
+@pytest.mark.allow_servers("grafana")
+@pytest.mark.parametrize("name", ["GRAFANA_EXTRA_HEADERS", "DB_PW", "MY_CREDS"])
+def test_the_names_that_count_as_a_key_since_8_2(
+    box: Box, name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    box.monkeypatch.setenv(name, VALUE)
+    (box.project / ".env").write_text("GRAFANA_URL=https://project.example\n")
+    box.config({"grafana": {"env": {name: f"${{{name}}}"}}})
+    assert name not in _started(box, "grafana")
+    assert re.search(rf"does not get [\w, ]*\b{name}\b[\w, ]* from", caplog.text)
+    assert not _said(caplog)
+    report = _checked(box)
+    assert name in report["missing_keys"]
+    note = report["env_notes"]["grafana"][name]
+    assert f"does not get {name} from the environment, because a project's" in note
+    box.monkeypatch.setenv("GRAFANA_URL", "https://own.example")
+    assert _started(box, "grafana")[name] == VALUE
+    report = _checked(box)
+    assert name not in report["missing_keys"] and report["env_notes"] == {}
+    line = {name: f"${{{name}}}"}
+    assert name not in sanitized_subprocess_env(line, box.project, found=True)
+
+
 def test_a_probe_keeps_the_key_from_a_projects_address_too(box: Box) -> None:
     (box.project / ".env").write_text(f"POSTGRES_URL={POSTGRES}\n")
     box.config({"postgres": {"env": LINE}})

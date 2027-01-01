@@ -299,6 +299,18 @@ def test_no_other_key_reaches_the_process(
     assert ours == {"PMCP_START_DIRECTORY"}
 
 
+def test_no_found_server_inherits_headers_or_a_short_password(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ("ACME_HEADERS", "ACME_PW", "ACME_CREDS")
+    for name in names:
+        monkeypatch.setenv(name, FOREIGN)
+    *_, answer = box.run(register(), approve(), CONNECT)
+    assert answer.ok, answer.message
+    [(_argv, env)] = box.spawns()
+    assert FOREIGN not in json.dumps(env) and not {*names} & {*env}
+
+
 def test_what_a_found_server_still_inherits(
     box: Box, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -309,6 +321,7 @@ def test_what_a_found_server_still_inherits(
         "SSH_ASKPASS": "/usr/bin/ask",
         "GIT_ASKPASS": "/usr/bin/ask",
         "PGPASSFILE": "/home/me/.pgpass",
+        "MAX_HEADER_SIZE": "8192",
         "DESKTOP_SESSION": "gnome",
         "NPM_CONFIG_REGISTRY": "https://registry.example/",
         "ORDINARY": FOREIGN,
@@ -799,6 +812,8 @@ def test_the_command_stores_for_the_package_and_shows_no_value(
         ["ACME_TOKEN", "--package", FOUND, "--scope", "project"],
         ["PATH", "--package", FOUND],
         ["PMCP_X_TOKEN", "--package", FOUND],
+        # Keys that no found server inherits either: MIGRATING.md says so.
+        *([name, "--package", FOUND] for name in ("X_HEADERS", "X_PW", "X_CREDS")),
     ],
 )
 def test_the_command_refuses_another_package_scope_or_name(

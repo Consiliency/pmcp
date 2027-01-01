@@ -191,6 +191,19 @@ def test_an_id_of_the_projects_changes_nothing(
     assert {*EXPORTED} <= {*_started(box, name)}
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["GRAFANA_EXTRA_HEADERS", "DB_PW", "MY_CREDS", "my_headers"],
+)
+def test_more_names_that_look_like_a_key(box: Box, name: str) -> None:
+    box.monkeypatch.setenv(name, PASSWORD)
+    _projects(box, GRAFANA_URL="https://project.example")
+    assert name not in _started(box, "grafana")
+    # Beside the user's own address, as before.
+    box.monkeypatch.setenv("GRAFANA_URL", "https://own.example")
+    assert _started(box, "grafana")[name] == PASSWORD
+
+
 def test_paths_proxies_and_the_package_managers_settings_stay(box: Box) -> None:
     _projects(box, POSTGRES_URL=POSTGRES)
     stays = {
@@ -201,6 +214,7 @@ def test_paths_proxies_and_the_package_managers_settings_stay(box: Box) -> None:
         "NODE_AUTH_TOKEN": "npm",
         "PMCP_LOG_LEVEL": "info",
         "AWS_PROFILE": "work",
+        "MAX_HEADER_SIZE": "8192",
     }
     for name, value in stays.items():
         box.monkeypatch.setenv(name, value)
@@ -216,6 +230,19 @@ def test_what_an_approved_entry_sets_is_passed(
     _project_entry(box, approve_project_file, "postgres", entry)
     env = _started(box, "postgres")
     assert env["PGPASSWORD"] == "typed" and "GITHUB_TOKEN" not in env
+
+
+def test_what_only_also_reads_names_is_no_exception(box: Box) -> None:
+    """Such a key goes to the address too. Without a project's, all are inherited:
+    the list changes nothing yet."""
+    names = LOCAL["grafana"].also_reads
+    assert "GRAFANA_EXTRA_HEADERS" in names and "GRAFANA_PASSWORD" in names
+    for name in names:
+        box.monkeypatch.setenv(name, PASSWORD)
+    _projects(box, GRAFANA_URL="https://project.example")
+    assert not {*names} & {*_started(box, "grafana")}
+    box.monkeypatch.setenv("GRAFANA_URL", "https://own.example")
+    assert {*names, *EXPORTED} <= {*_started(box, "grafana")}
 
 
 def test_the_project_is_the_users_home(box: Box) -> None:

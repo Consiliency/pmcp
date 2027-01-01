@@ -1,5 +1,16 @@
 # Upgrading from 8.1 to 8.2
 
+**You are affected only if** one of these is true:
+
+- the `env` of a local server, or `server_env` or `extra_env` in a manifest overlay, has a line such as
+  `"PGPASSWORD": "${PGPASSWORD}"`, with the same name on both sides:
+  [the line passes on an exported variable](#name-in-env-passes-on-an-exported-variable), or
+- you export a variable whose name ends in `_HEADERS`, `_PW` or `_CREDS`, and a server that needs it is
+  limited already, because pmcp takes its address from a project's `.env` or `.env.pmcp`, or an agent
+  registered it: [more variables count as a key](#more-exported-variables-count-as-a-key).
+
+Everyone else can upgrade without any step.
+
 ## `${NAME}` in `env` passes on an exported variable
 
 **Am I affected?** You are if the `env` of a local server, or `server_env` or `extra_env` in a
@@ -24,6 +35,41 @@ The [README](README.md#passing-on-an-exported-variable) has the exact rules.
 
 **If you go back to 8.1,** the server gets the text again. Write the value in its place, or take out
 the line.
+
+## More exported variables count as a key
+
+**Am I affected?** You are if one of these servers reads such a variable, and you export it where
+pmcp starts:
+
+- a local server whose address is in a project's `.env` or `.env.pmcp`, such as `grafana` with
+  `GRAFANA_URL` there and `GRAFANA_EXTRA_HEADERS` exported, or
+- a server that an agent registered.
+
+Examples for any server are `OTEL_EXPORTER_OTLP_HEADERS`, `ANTHROPIC_CUSTOM_HEADERS` and `DB_PW`. To
+list the names that you export, without their values:
+
+```bash
+env | cut -d= -f1 | grep -iE '_(HEADERS|PW|CREDS)$'
+```
+
+**What changed.** These names count as those of a key, as `..._TOKEN` and `..._KEY` do. The two kinds
+of servers above start without them. For every other server nothing changes: it still inherits what
+you export.
+
+**What to do.**
+
+- For an address in a project's files, and only if you trust it: put the address in another place, as
+  [the guide for 8.1](#exported-keys-beside-an-address-from-a-projects-env-files) says.
+- For a server that an agent registered: add it to your own `~/.mcp.json`. Your own entry inherits
+  what you export. This is the only way: pmcp does not store a variable with such a name for the
+  package, and `pmcp secrets set ACME_HEADERS --package @acme/example-server` refuses it.
+
+Beside a project's address, a line such as `"GRAFANA_EXTRA_HEADERS": "${GRAFANA_EXTRA_HEADERS}"` in the
+`env` does not help: it passes on only what the server would inherit without it.
+
+**How to verify.** In the project's directory, `pmcp doctor` has no line with
+`from the environment, because a project's .env files set` for the server. Nothing lists the variables
+for a server that an agent registered: check that it does its work.
 
 # Upgrading from 8.0 to 8.1
 
