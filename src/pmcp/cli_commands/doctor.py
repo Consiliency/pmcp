@@ -1154,19 +1154,27 @@ def collect_key_preview(
     project_root: Path | None = None, custom_config_path: Path | None = None
 ) -> list[tuple[str, str, str]]:
     """One line on what 9.0 will change for the servers in use. Advice only, so it is
-    never a warning, and nothing that is wrong elsewhere is said here."""
-    from pmcp.config.loader import load_configs
+    never a warning. It reads again what the checks before it read, so it logs nothing."""
+    import logging
+
+    from pmcp.config.loader import load_configs, turned_on
     from pmcp.env_store import resolve_project_root
     from pmcp.key_preview import doctor_line, preview_in_use
     from pmcp.manifest.loader import load_manifest
 
+    log = logging.getLogger("pmcp")
+    level = log.level
+    log.setLevel(logging.CRITICAL + 1)
     try:
         root = resolve_project_root(project_root)
         configs = load_configs(project_root=root, custom_config_path=custom_config_path)
         servers = load_manifest(project_root=root).servers
-        line = doctor_line(preview_in_use(configs, servers, root, custom_config_path))
+        on = turned_on(root, custom_config_path)
+        line = doctor_line(preview_in_use(configs, servers, on, root))
     except Exception:  # noqa: BLE001 - the other checks say what is wrong
         return []
+    finally:
+        log.setLevel(level)
     return [("coming in 9.0", "ok", line)] if line else []
 
 

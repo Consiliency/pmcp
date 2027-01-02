@@ -4065,25 +4065,31 @@ def manifest_servers_in_use(
     }
 
 
+def turned_on(project_root: Path | None, custom_config_path: Path | None) -> set[str]:
+    """The names in ``autoStart``, without ``disableAutoStart``, and the provisioned."""
+    enabled = load_enabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    disabled = load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    return (enabled - disabled) | set(load_provisioned_registry())
+
+
 def servers_in_use(
     configs: Sequence[ResolvedServerConfig],
     servers: Mapping[str, "ManifestServerConfig"],
+    on: Collection[str],
     project_root: Path | None,
-    custom_config_path: Path | None,
 ) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
     """``configs``, and those of the catalog's ``servers`` without an entry there that
-    the user turned on (in ``autoStart``, provisioned or allowed) or a project
+    the user allowed or turned on (``on``: :func:`turned_on`) or a project
     configures, and that have their key. Then why the others of these start nothing:
     held, or a value cannot be read."""
     from pmcp.env_store import CredentialUnavailableError
     from pmcp.server_approvals import server_approvals
 
-    used = load_enabled_auto_start(
-        project_root=project_root, custom_config_path=custom_config_path
-    ) - load_disabled_auto_start(
-        project_root=project_root, custom_config_path=custom_config_path
-    )
-    used |= set(load_provisioned_registry())
+    used = set(on)
     with contextlib.suppress(Exception):  # an unreadable list allows nothing
         used |= set(server_approvals(project_root=project_root))
     found = list(configs)

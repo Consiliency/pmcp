@@ -2102,9 +2102,9 @@ class GatewayServer:
         log_startup_skips(logger, "startup", resolution.skipped, servers_off.in_use)
 
         try:
-            preview = preview_in_use(
-                configs, manifest_servers, self._project_root, self._custom_config_path
-            )
+            on = enabled_auto_start - disabled_auto_start
+            on |= self._gateway_tools._provisioned_registry.keys()
+            preview = preview_in_use(configs, manifest_servers, on, self._project_root)
             if line := log_line(preview):
                 logger.info(line)
         except Exception as exc:  # only advice: it must not stop the start

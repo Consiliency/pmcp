@@ -21,6 +21,7 @@ from pmcp.config.loader import (
     missing_vars,
     only_keys_from_project,
     servers_in_use,
+    turned_on,
     var_hint,
     was_looked_up,
     withheld_beside_project,
@@ -141,7 +142,7 @@ def _servers_in_use(
     servers: dict[str, Any] = {}
     with contextlib.suppress(Exception):
         servers = _manifest_for(root).servers
-    return servers_in_use(configs, servers, root, custom)
+    return servers_in_use(configs, servers, turned_on(root, custom), root)
 
 
 def _extract_required_keys(

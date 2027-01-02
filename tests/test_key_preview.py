@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -17,14 +19,17 @@ import pytest
 from pmcp import cli, env_store
 from pmcp.cli_commands.doctor import collect_key_preview
 from pmcp.config.loader import (
+    begin_config_report_cycle,
     keys_not_for_catalog_server,
     load_configs,
     manifest_server_to_config,
     withheld_at_start,
 )
 from pmcp.env_store import exported_key_names, sanitized_subprocess_env
+from pmcp.key_preview import KeyPreview
 from pmcp.manifest.loader import load_manifest, named_variables, reads_exported
 from pmcp.server import GatewayServer
+from pmcp.server_approvals import server_approvals_path
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from tests.test_further_vars import box  # noqa: F401
 from tests.test_generic_credential_names import Box
@@ -32,6 +37,11 @@ from tests.test_npx_start import _npms_own, posix
 
 LOCAL = {n: s for n, s in load_manifest().servers.items() if not s.url}
 VALUE = "users-password"
+NOTHING = KeyPreview({}, [], set(), [])
+REGISTRY = (
+    "Could not load provisioned registry: could not parse JSON provisioned registry at "
+    "line 1, column 2 (JSONDecodeError)"
+)
 POSTGRES = {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-postgres"]}
 GIT = {"command": "uvx", "args": ["mcp-server-git", "--repository", "/work"]}
 OWN = {"command": "own-program", "args": []}
@@ -380,3 +390,79 @@ def test_the_log_has_none_without_exported_keys(
     box.config({"mine": GIT})
     assert _gateway_log(box, caplog) == []
     assert env_store.exported_key_names() == set()
+
+
+def _broken_files(box: Box) -> None:
+    """Every file that says which servers are in use, each with something wrong."""
+    _export(box, "A_KEY")
+    box.config({"mine": GIT}, autoStart=5)
+    folder = box.home / ".config" / "pmcp"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "provisioned.json").write_text("[broken")
+    approvals = server_approvals_path(project_root=box.project)
+    approvals.parent.mkdir(parents=True, exist_ok=True)
+    approvals.write_text("[broken")
+    (box.home / ".pmcp").mkdir(exist_ok=True)
+    (box.home / ".pmcp" / "manifest.yaml").write_text("servers: [broken")
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> Counter[str]:
+    said = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    caplog.clear()
+    return Counter(said)
+
+
+@pytest.mark.parametrize("files", ["broken", "used"])
+def test_the_preview_repeats_no_line_of_the_start(
+    box: Box, caplog: pytest.LogCaptureFixture, files: str
+) -> None:
+    async def start() -> None:
+        gateway = GatewayServer(project_root=box.project, cache_dir=box.home / "cache")
+        try:
+            await gateway.initialize()
+        finally:
+            await gateway.shutdown()
+
+    def lines() -> Counter[str]:
+        begin_config_report_cycle()
+        caplog.clear()
+        asyncio.run(asyncio.wait_for(start(), 60))
+        said = [r for r in caplog.records if r.levelno >= logging.INFO]
+        return Counter(r.getMessage() for r in said if r.name.startswith("pmcp.config"))
+
+    if files == "broken":
+        _broken_files(box)
+    else:
+        _export(box, "A_KEY")
+        box.config({"mine": GIT}, autoStart=["postgres", "no-such"])
+        (box.project / ".env").write_text("POSTGRES_URL=postgresql://p.example/db\n")
+    caplog.set_level(logging.INFO)
+    with_it = lines()
+    assert files == "used" or with_it[REGISTRY] == 1
+    box.monkeypatch.setattr("pmcp.server.preview_in_use", lambda *_: NOTHING)
+    assert with_it == lines()
+
+
+def test_doctor_repeats_no_warning_for_the_preview(
+    box: Box, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _broken_files(box)
+    box.monkeypatch.setenv("PMCP_GATEWAY_URL", "http://127.0.0.1:9/mcp")
+    args = argparse.Namespace(
+        log_level="info", project=box.project, timeout=0.1, config=None, policy=None
+    )
+
+    def warnings() -> Counter[str]:
+        begin_config_report_cycle()
+        caplog.clear()
+        with contextlib.suppress(SystemExit):
+            asyncio.run(cli.run_doctor(args))
+        return _warnings(caplog)
+
+    with_it = warnings()
+    assert with_it[REGISTRY] == 1
+    box.monkeypatch.setattr(cli, "collect_key_preview", lambda *_: [])
+    assert with_it == warnings()
+    level = logging.getLogger("pmcp").level
+    collect_key_preview(box.project)
+    assert not _warnings(caplog) and logging.getLogger("pmcp").level == level

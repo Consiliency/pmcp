@@ -6,7 +6,7 @@ is the coming rule, and no start uses it yet. Names only, never a value.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,12 +78,13 @@ def _will_get(
 def preview_in_use(
     configs: Sequence[ResolvedServerConfig],
     servers: Mapping[str, ServerConfig],
+    on: Collection[str],
     project_root: Path | None,
-    custom_config_path: Path | None,
 ) -> KeyPreview:
-    """For the servers in use, from the loaded *configs* and the catalog's *servers*.
-    Doctor and the gateway both ask here, so they count the same ones."""
-    used, _failed = servers_in_use(configs, servers, project_root, custom_config_path)
+    """For the servers in use, from the loaded *configs*, the catalog's *servers* and the
+    names that are ``turned_on``. Doctor and the gateway both ask here, so they count
+    the same ones."""
+    used, _failed = servers_in_use(configs, servers, on, project_root)
     return key_preview(used, project_root)
 
 

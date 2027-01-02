@@ -3129,9 +3129,6 @@ async def run_doctor(args: argparse.Namespace) -> None:
     # reference resolves (plan 3.10). Without --resolve no `op` is started.
     doctor_project = args.project if hasattr(args, "project") else None
     checks.extend(collect_credential_sources(doctor_project))
-    given = argparse.Namespace(**vars(args))  # the gateway's file, also by variable
-    resolve_env_config_and_policy(given)
-    checks.extend(collect_key_preview(doctor_project, getattr(given, "config", None)))
     checks.extend(
         collect_gateway_secret_refs(
             await fetch_gateway_health(args.timeout)
@@ -3168,6 +3165,11 @@ async def run_doctor(args: argparse.Namespace) -> None:
         checks.append(
             ("install", "ok", f"pmcp install method: {method} (no drift detected).")
         )
+
+    # Last: it logs nothing, and the checks above say what is wrong with a file.
+    given = argparse.Namespace(**vars(args))  # the gateway's file, also by variable
+    resolve_env_config_and_policy(given)
+    checks.extend(collect_key_preview(doctor_project, getattr(given, "config", None)))
 
     status_icon = {"ok": "OK", "warn": "WARN", "fail": "FAIL"}
     print("PMCP Doctor")

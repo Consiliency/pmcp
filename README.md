@@ -2913,7 +2913,7 @@ variable that another server in use will still get because its catalog entry or 
 likely that is the server that needs it. The line always names what `dbt`, `kubernetes`, `serena` and
 `browser-use` will lose, because they run other programs or code of yours, and PMCP cannot know which keys
 those need. First come the variables that begin like one of these servers' own, last those that the catalog
-lists for a server that you do not use. A variable that only `npx` needs, for
+lists for another server. A variable that only `npx` needs, for
 [a login line of your `~/.npmrc`](#exported-keys-beside-a-projects-address), is marked: `npx` will still
 get it. The gateway logs how many variables there are when it starts. For most people there is nothing to do.
 
