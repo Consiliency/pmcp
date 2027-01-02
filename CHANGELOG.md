@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `pmcp secrets check` no longer lists a setting such as `NODE_OPTIONS` as missing if an entry passes it on with `"NODE_OPTIONS": "${NODE_OPTIONS}"` and it is exported empty: the server gets it. An empty key is still missing. For an empty value of a variable that is not exported, the new `env_notes` says what to do.
 
+### Fixed
+
+- **`gateway.config_status` works again if `autoStart` names a server that pmcp does not know.** One such name, for example a misspelled one, made the whole status fail with a validation error. Now all entries come back. The one for this name has the source `auto_start`, and its `diagnostics` say that no server definition was found, as do those of the whole status. `gateway.health` and `gateway.get_startup_policy` did not have this problem.
+
 ## [8.1.0] - 2027-01-01
 
 ### Upgrade notes

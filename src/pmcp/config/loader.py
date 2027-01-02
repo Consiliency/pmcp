@@ -63,6 +63,7 @@ from pmcp.types import (
     StartupPolicyOutput,
     StartupPolicyPreview,
     StartupPolicySource,
+    StartupSource,
 )
 from pmcp.home_identity import (
     home_is_unknown,
@@ -183,7 +184,7 @@ class StartupObservation:
 
     name: str
     startup_policy: Literal["eager", "lazy", "skipped", "unknown"]
-    startup_source: str | None = None
+    startup_source: StartupSource | None = None
     startup_skip_reason: str | None = None
     startup_env_var: str | None = None
     missing_env_vars: list[str] | None = None

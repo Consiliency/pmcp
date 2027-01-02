@@ -479,6 +479,10 @@ class McpConfigFile(BaseModel):
 
 
 ConfigSourceName = Literal["project", "user", "custom"]
+#: Where a start takes a server from. ``auto_start``: only the list names it.
+StartupSource = (
+    ConfigSourceName | Literal["configured", "manifest", "auto_start", "provisioned"]
+)
 
 
 @dataclass(frozen=True)
@@ -521,9 +525,7 @@ class EffectiveConfigEntry(BaseModel):
     status: str
     startup_policy: Literal["eager", "lazy", "skipped", "unknown"]
     startup_source: str | None = None
-    source: (
-        ConfigSourceName | Literal["manifest", "provisioned", "discovered"] | None
-    ) = None
+    source: StartupSource | Literal["discovered"] | None = None
     source_path: str | None = None
     startup_skip_reason: str | None = None
     startup_env_var: str | None = None
