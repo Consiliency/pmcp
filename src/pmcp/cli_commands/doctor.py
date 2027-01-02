@@ -1150,16 +1150,16 @@ def collect_credential_sources(
     return checks
 
 
-def collect_key_preview(
+def collect_exported_keys(
     project_root: Path | None = None, custom_config_path: Path | None = None
 ) -> list[tuple[str, str, str]]:
-    """One line on what 9.0 will change for the servers in use. Advice only, so it is
-    never a warning. It reads again what the checks before it read, so it logs nothing."""
+    """Which exported keys the servers in use do not get. That is as it should be, so it
+    is never a warning. It reads again what the checks before it read, so it logs nothing."""
     import logging
 
     from pmcp.config.loader import load_configs, turned_on
     from pmcp.env_store import resolve_project_root
-    from pmcp.key_preview import doctor_line, preview_in_use
+    from pmcp.exported_keys import doctor_lines
     from pmcp.manifest.loader import load_manifest
 
     log = logging.getLogger("pmcp")
@@ -1170,12 +1170,12 @@ def collect_key_preview(
         configs = load_configs(project_root=root, custom_config_path=custom_config_path)
         servers = load_manifest(project_root=root).servers
         on = turned_on(root, custom_config_path)
-        line = doctor_line(preview_in_use(configs, servers, on, root))
+        lines = doctor_lines(configs, servers, on, root)
     except Exception:  # noqa: BLE001 - the other checks say what is wrong
         return []
     finally:
         log.setLevel(level)
-    return [("coming in 9.0", "ok", line)] if line else []
+    return [("exported-keys", "ok", line) for line in lines]
 
 
 _TOKEN_STATES = frozenset(

@@ -56,7 +56,7 @@ from pmcp.client.modern_adapter import (
     ModernAdapter,
     ModernDescriptor,
 )
-from pmcp.config.loader import only_for_npx, withheld_beside_project
+from pmcp.config.loader import only_for_npx, withheld_keys
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
 from pmcp.manifest.installer import (
     _operator_safe,
@@ -393,11 +393,11 @@ async def _connection(
                 f"Spawning {_operator_safe(config.name)}: "
                 f"{_render_install_argv([effective.command, *effective.args])}"
             )
-        beside = withheld_beside_project(config, project_root)
+        keys = withheld_keys(config, project_root)
         env = sanitized_subprocess_env(
             effective.env,
             bind_project_root(project_root),
-            withheld=(*config.withheld_env, *beside),
+            withheld=(*config.withheld_env, *keys),
         )
         argv = spawn_argv(
             [effective.command, *effective.args],
@@ -405,7 +405,7 @@ async def _connection(
             env,
             project_root,
         )
-        cwd = npx_directory(argv, effective.cwd, env, only_for_npx(config, beside))
+        cwd = npx_directory(argv, effective.cwd, env, only_for_npx(config, keys))
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *argv,

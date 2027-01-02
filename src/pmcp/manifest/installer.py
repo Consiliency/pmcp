@@ -43,7 +43,7 @@ from pmcp.config.loader import (
     var_hint,
     only_for_npx,
     withheld_at_start,
-    withheld_beside_project,
+    withheld_keys,
 )
 from pmcp.credential_state import (
     OWN_COMMAND_LINE,
@@ -1061,7 +1061,7 @@ def _only_for_npx(
     server_config: ServerConfig, project_root: Path | None
 ) -> dict[str, str]:
     spawn = _install_spawn_config(server_config, project_root)
-    return only_for_npx(spawn, withheld_beside_project(spawn, project_root))
+    return only_for_npx(spawn, withheld_keys(spawn, project_root))
 
 
 def _install_spawn_config(

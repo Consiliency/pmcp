@@ -464,10 +464,10 @@ def begin_config_report_cycle() -> None:
     _reported_unusable.clear()
 
 
-def _report_unusable(text: str, *about: str) -> None:
+def _report_unusable(text: str, *about: str, level: int = logging.WARNING) -> None:
     if about not in _reported_unusable:
         _reported_unusable.add(about)
-        logger.warning(text)
+        logger.log(level, text)
 
 
 def find_project_root(start_dir: Path) -> Path | None:
@@ -2027,6 +2027,13 @@ WITHHELD_NOTE = (
 )
 
 
+#: The same for what the catalog does not list. Only said about a failure.
+LEFT_OUT_NOTE = (
+    "pmcp does not pass this server the exported keys that its catalog does not list "
+    "for it. If it cannot sign in, ask the user to run `pmcp doctor`, which names them."
+)
+
+
 def projects_addresses(config: ResolvedServerConfig) -> list[str]:
     """The variables of ``config`` with a value from a project's ``.env`` files that
     could say where it connects."""
@@ -2077,13 +2084,12 @@ def keys_beside_address(config: ResolvedServerConfig) -> list[str]:
 
 
 def keys_not_for_catalog_server(config: ResolvedServerConfig) -> list[str]:
-    """What a server of pmcp's catalog will not inherit from 9.0 on, whoever set its
-    address: the exported variables that look like a key and that neither the catalog
-    nor the ``env`` of its entry or of an overlay names. A line ``"A": "${A}"`` names
-    ``A``. Empty for a server that runs no package of the catalog.
+    """What a server of pmcp's catalog does not inherit, whoever set its address: the
+    exported variables that look like a key and that neither the catalog nor the
+    ``env`` of its entry or of an overlay names. A line ``"A": "${A}"`` names ``A``.
+    Empty for a server that runs no package of the catalog.
 
-    No start uses it yet, only ``key_preview``. 9.0 withholds these beside what
-    :func:`withheld_beside_project` withholds, which stays as it is.
+    Beside a project's address :func:`withheld_beside_project` has the stricter rule.
     """
     from pmcp.catalog_program import catalog_server_of
     from pmcp.env_store import exported_key_names
@@ -2099,6 +2105,53 @@ def keys_not_for_catalog_server(config: ResolvedServerConfig) -> list[str]:
         for name in exported_key_names()
         if name not in named and not reads_exported(catalogs, name)
     )
+
+
+def withheld_keys(config: ResolvedServerConfig, project_root: Path | None) -> list[str]:
+    """The exported keys that no process for ``config`` inherits: no start, install,
+    check or update. Every place that makes the environment of one asks here."""
+    beside = withheld_beside_project(config, project_root)
+    return sorted({*beside, *keys_not_for_catalog_server(config)})
+
+
+def inherited_keys_left_out(
+    config: ResolvedServerConfig, project_root: Path | None
+) -> list[str]:
+    """Of :func:`keys_not_for_catalog_server`, what the user reads about: not what the
+    server would not inherit anyway, as it is stored for another one, for example."""
+    from pmcp.env_store import operator_managed_secret_keys
+
+    names = set(keys_not_for_catalog_server(config))
+    names -= {*operator_managed_secret_keys(), *config.withheld_env}
+    return sorted(names.difference(withheld_beside_project(config, project_root)))
+
+
+#: How a user gives a server of the catalog one of the keys that it does not get.
+PASS_ONE_ON = (
+    'If a server needs one, add "NAME": "${NAME}" to the env of its entry, in '
+    "~/.mcp.json for example."
+)
+
+
+def _left_out_hint(config: ResolvedServerConfig, names: Sequence[str]) -> str:
+    shown = ", ".join(map(display_safe, names))
+    return (
+        f"does not get these exported keys, which pmcp's catalog does not list for it: "
+        f"{shown}{npx_hint(config, names)}"
+    )
+
+
+def report_failed_start(
+    config: ResolvedServerConfig, project_root: Path | None
+) -> None:
+    """Says in the log, beside the error, which exported keys the server did not get."""
+    if names := inherited_keys_left_out(config, project_root):
+        _report_unusable(
+            f"Server '{display_safe(config.name)}' did not start. It "
+            f"{_left_out_hint(config, names)}. {PASS_ONE_ON}",
+            config.name,
+            "did not start",
+        )
 
 
 def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
@@ -2120,11 +2173,12 @@ def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
         f"{'these values' if several else 'this value'} and the server needs more: "
         f"for this project, write {names} in the env of the server's entry in the "
         "project's .mcp.json and approve that file, or put the password in the address, "
-        f"if it can hold one; for every project, {everywhere}{_npx_hint(config, withheld)}"
+        f"if it can hold one; for every project, {everywhere}{npx_hint(config, withheld)}"
     )
 
 
-def _npx_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
+def npx_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
+    """Said after the names ``withheld``, for those that npx gets all the same."""
     names = ", ".join(map(display_safe, npx_itself_gets(config, withheld)))
     if not names:
         return ""
@@ -2151,14 +2205,35 @@ def only_for_npx(
     """The variables ``withheld`` from the process of ``config`` that its npx may have
     for its login (``npx_start.npm_login``), with their values. None if an entry or an
     overlay of a project configures the server: its command line and its variables say
-    which npm runs, and with which settings."""
+    which npm runs, and with which settings. But see :func:`_plain_npx`."""
     from pmcp.env_store import child_process_env, operator_managed_secret_keys
 
-    if config.source == "project" or config.project_decides or config.found:
+    projects = config.source == "project" or config.project_decides
+    if config.found or (projects and not _plain_npx(config)):
         return {}
     left_out = {*operator_managed_secret_keys(), *config.withheld_env}
     env = child_process_env()
     return {n: env[n] for n in withheld if n in env and n not in left_out}
+
+
+def _plain_npx(config: ResolvedServerConfig) -> bool:
+    """Is ``config`` an entry of a project's ``.mcp.json`` that decides nothing about
+    npm? It is ``npx -y`` with a package of pmcp's catalog and perhaps a version, and
+    sets only variables that the catalog lists for that package."""
+    from pmcp.catalog_program import catalog_server_of
+    from pmcp.manifest.loader import reads_exported
+
+    run = config.config
+    if config.source != "project" or not isinstance(run, LocalMcpServerConfig):
+        return False
+    if run.command != "npx" or run.cwd or run.args[:1] not in (["-y"], ["--yes"]):
+        return False
+    if "".join(run.args[1:2]).startswith("-"):
+        return False
+    server = catalog_server_of(config)
+    return server is not None and all(
+        reads_exported(server, name) for name in run.env or {}
+    )
 
 
 _VARIABLE_IN_TEXT = re.compile(r"\$\{[A-Za-z_][^{}]*\}")
@@ -2218,8 +2293,8 @@ def withheld_at_start(
     config: ResolvedServerConfig, project_root: Path | None
 ) -> tuple[str, ...]:
     """What a start of ``config`` leaves out of the inherited environment. Says in the
-    log, once per server, what is left out because of a project's address, and which
-    variables its ``env`` asks for in vain."""
+    log, once per server, what is left out because of a project's address or because
+    the catalog does not list it, and which variables its ``env`` asks for in vain."""
     for name, why in exported_lines(config).items():
         if why:
             text = f"Server '{display_safe(config.name)}' {why}."
@@ -2231,7 +2306,15 @@ def withheld_at_start(
             config.name,
             "withheld beside a project's address",
         )
-    return (*config.withheld_env, *beside)
+    if names := inherited_keys_left_out(config, project_root):
+        _report_unusable(
+            f"Server '{display_safe(config.name)}' {_left_out_hint(config, names)}. "
+            f"Most servers need none of them. {PASS_ONE_ON}",
+            config.name,
+            "not listed",
+            level=logging.INFO,
+        )
+    return (*config.withheld_env, *withheld_keys(config, project_root))
 
 
 def has_further_vars(name: str) -> bool:

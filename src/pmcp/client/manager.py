@@ -65,7 +65,13 @@ from pmcp.client.result_guard import (
     sanitize_files_metadata,
 )
 from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
-from pmcp.config.loader import make_tool_id, only_for_npx, withheld_at_start
+from pmcp.config.loader import (
+    inherited_keys_left_out,
+    make_tool_id,
+    only_for_npx,
+    report_failed_start,
+    withheld_at_start,
+)
 from pmcp.credential_state import (
     CONFIG_CHANGED,
     OUTPUT_INVALID,
@@ -5381,6 +5387,7 @@ class ClientManager:
         # A fresh dict per spawn: the resolved values go only into this
         # child's environment, never onto the config (plan 3.5).
         withheld = withheld_at_start(config, self._project_root)
+        status.keys_left_out = bool(inherited_keys_left_out(config, self._project_root))
         env = sanitized_subprocess_env(
             _secret_refs.apply_overlay(local_config.env, overlay),
             self._project_root,
@@ -5498,6 +5505,7 @@ class ClientManager:
             status.status = ServerStatusEnum.ERROR
             status.startup_phase = phase
             status.last_error = describe_exception(e)
+            report_failed_start(config, self._project_root)
             failure = e
             try:
                 if isinstance(e, (ConnectionError, TimeoutError)):

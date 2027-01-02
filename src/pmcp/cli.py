@@ -31,7 +31,7 @@ from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
     collect_credential_sources,
     collect_gateway_secret_refs,
-    collect_key_preview,
+    collect_exported_keys,
     collect_policy_diagnostics,
     collect_project_consent_diagnostics,
     collect_token_diagnostics,
@@ -3169,7 +3169,7 @@ async def run_doctor(args: argparse.Namespace) -> None:
     # Last: it logs nothing, and the checks above say what is wrong with a file.
     given = argparse.Namespace(**vars(args))  # the gateway's file, also by variable
     resolve_env_config_and_policy(given)
-    checks.extend(collect_key_preview(doctor_project, getattr(given, "config", None)))
+    checks.extend(collect_exported_keys(doctor_project, getattr(given, "config", None)))
 
     status_icon = {"ok": "OK", "warn": "WARN", "fail": "FAIL"}
     print("PMCP Doctor")
