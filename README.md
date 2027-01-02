@@ -2300,16 +2300,26 @@ your `~/.npmrc`. This is so for every server of the catalog, every server an age
 registered, and each entry without a `cwd` whose `command` is `npx` or `npm`, also
 behind `cmd /c`, and whose `args` have `-y` or name a version, such as
 `npx -y my-server` or `npx my-server@1.2.3`. It does not matter which file the entry is in.
-Not among them are an `npx` inside `bash -c` or behind `env`, one with `--no-install`,
-and one with `yes=true` in your `~/.npmrc` instead of `-y`. npm 7 or newer is needed.
+Not among them are an `npx` inside `bash -c` or behind `env`, and one with `-c`
+(`--call`) or `--no-install`: these still run what the directory has of that name.
+npm 7 or newer is needed.
+
+**A name alone.** `npx my-server`, without `-y` and without a version, does not say
+whether you mean the package from the registry or one that the directory has. If the
+gateway's working directory or one above it has a program or package of that name, pmcp
+does not start the server, and the error says what to write: `-y` before the name for
+the one from the registry, which npm also takes from your `npm install -g` or `npm link`,
+or a `cwd` for the one in that folder. If there is none, the server starts as with `-y`:
+npm asks no question without a terminal. Two are exempt: a command that a project's own
+`.mcp.json` or `.pmcp/manifest.yaml` has, which you approved, runs what the directory has;
+and what is installed in your home directory itself is yours and runs.
 
 To run a server that is installed in a project, or with the project's `.npmrc`, give
 its entry a `cwd`. So also for a server that calls programs such as `eslint` from the
 project's `node_modules/.bin`, which is not on its `PATH` otherwise, and for a Node
 version that is set only for the project (asdf, mise, volta, nodenv), unless you set a
-default version. An entry without `-y` and without a version, such as
-`npx my-server`, runs what the gateway's working directory has installed and reads its
-settings, as does one that names a folder, such as `npx ./my-server`, or a workspace.
+default version. An entry that names a folder, such as `npx ./my-server`, or a
+workspace, runs what the gateway's working directory has and reads its settings.
 
 #### `index-it-mcp` code-index pilot
 
@@ -2866,10 +2876,10 @@ catalog](#exported-keys-and-the-servers-of-the-catalog).
   not get it, nor does an install script of its package. No other line of the file, and no exported
   `npm_config_*`, may name that variable: npm gives most of its settings, such as the address in
   `registry` or `https-proxy`, to what it starts. This needs npm's own `npx`, run by Node, and a
-  server that `npx` fetches: `-y` or a version in its `args`, and no `cwd`, `--prefix`,
-  `--userconfig` or `--globalconfig`. It is not so on Windows, for the `npx` of a version manager
-  that starts another one (asdf, volta, the shims of mise), for `npx` after `env`, or if a project's `.pmcp/manifest.yaml`
-  configures the server. An approved entry in a project's `.mcp.json` counts only if its `command` is
+  server that `npx` fetches, without `cwd`, `--no-install`, `--prefix`, `--userconfig` or
+  `--globalconfig`. It is not so on Windows, for the `npx` of a version manager
+  that starts another one (asdf, volta, the shims of mise), for `npx` after `env`, or if a project's
+  `.pmcp/manifest.yaml` configures the server. An approved entry in a project's `.mcp.json` counts only if its `command` is
   `npx`, its `args` begin with `-y` and a package of PMCP's catalog, it has no `cwd`, and its `env` has
   only variables that the catalog lists for that package. Elsewhere, write the token itself into
   `~/.npmrc`, or export it as `NPM_TOKEN` and name that one. If you export `npm_config_userconfig`

@@ -741,6 +741,12 @@ class ResolvedServerConfig(BaseModel):
     #: An agent found and registered this server: its process inherits no key
     #: (``env_store.sanitized_subprocess_env``). Not serialized.
     found: bool = Field(default=False, exclude=True)
+
+    @property
+    def of_project(self) -> bool:
+        """Does a project's ``.mcp.json`` or overlay say what this server runs?"""
+        return self.source == "project" or self.project_decides
+
     #: The variable of the server's own key when an argument is ``${NAME}`` of it:
     #: the spawn puts the value there (``manifest.installer.spawn_argv``), and
     #: ``config.args`` keeps the name. Not serialized.
@@ -882,8 +888,8 @@ class ServerStatus(BaseModel):
     #: Where the last start of a local server failed; None when it did not, or
     #: was refused before it began (Consiliency/pmcp#302).
     startup_phase: StartupPhase | None = None
-    #: What to do when a remote server refused the connection. pmcp's own words,
-    #: set only where it raises `ConnectionRefused`.
+    #: What to do when a remote server refused the connection, or pmcp a start. pmcp's
+    #: own words, set only where it raises `ConnectionRefused` or gets `NpxStartError`.
     refusal_advice: str | None = None
     #: That refusal was HTTP 401 or 403: it asks for another login.
     login_refused: bool = False

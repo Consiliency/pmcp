@@ -5,9 +5,12 @@ inherits only the exported keys that are meant for it, not every key that you ex
 only if** one of these is true:
 
 - you export keys where pmcp starts, and such a server uses one that the catalog does not list for it:
-  [pass it on](#catalog-servers-inherit-only-their-own-exported-keys), or
+  [pass it on](#catalog-servers-inherit-only-their-own-exported-keys),
 - you use `google-drive` with `GDRIVE_CREDENTIALS`:
-  [its variable has another name](#google-drive-uses-gdrive_credentials_path).
+  [its variable has another name](#google-drive-uses-gdrive_credentials_path), or
+- an entry in your `~/.mcp.json` or your own manifest overlay runs `npx my-server` or
+  `npm exec my-server`, without `-y` and without a version:
+  [npx may need one](#npx-needs--y-or-a-version-if-the-directory-has-that-program).
 
 Everyone else can upgrade without any step. If you run 8.1 or older, read the
 [guide for 8.2](#upgrading-from-81-to-82) too, which leads to the older ones.
@@ -79,6 +82,40 @@ If you export `GDRIVE_CREDENTIALS_PATH` already, there is nothing to do.
 
 **How to verify.** `pmcp secrets check` does not list the variable as missing, and a search in the server works.
 
+## npx needs `-y` or a version if the directory has that program
+
+**Am I affected?** You are if you have such an entry, without a `cwd`, for example
+`"command": "npx", "args": ["tsx", "/path/to/server.ts"]`, and one of these is true:
+
+- you start pmcp in a directory that has a program or package of that name, or below one. That is
+  common for a tool such as `tsx` in your own projects, and for a server that you develop there, with
+  `npm link` or in a workspace,
+- the server needs the directory's `.npmrc`, `node_modules/.bin` or Node version.
+
+The servers of the catalog have `-y`, and so do most guides of vendors. Nothing changes for an entry in
+a project's own `.mcp.json` or `.pmcp/manifest.yaml`, one with a `cwd`, `-y`, a version or
+`--no-install`, or one that names a folder, such as `npx ./my-server`.
+
+**What changed.** Up to 8.2, `npx my-server` ran whatever the directory had of that name, also if you
+meant the package from the registry. Now pmcp does not start the server there, and the error says that
+the folder has a program or package of its own. Elsewhere it starts as with `-y`, and
+[takes nothing from the directory](#npx-takes-nothing-from-the-directory-pmcp-runs-in). What is
+installed in your home directory itself still runs.
+
+**What to do.** Write in the entry which one you mean. Both forms work in 8.x too.
+
+| You mean | Write |
+|---|---|
+| the package from the registry, or what you installed with `npm install -g` or `npm link` | `-y` before the name: `"args": ["-y", "tsx", "/path/to/server.ts"]` |
+| the one that a folder has | `"cwd"` with the full path of that folder. The server then starts there, with its `.npmrc` |
+
+With `-y`, npm fetches a package of that name if you did not install it. So use `cwd` or `npm link` for a
+server of your own that is not in your registry.
+
+**How to verify.** Stop the gateway and run `pmcp status --probe` in the directory in which you start
+it. It starts your servers, and shows this error for one that needs the change. While a gateway runs,
+`pmcp status` and `gateway.health` show it after the first call of such a server.
+
 ## Rolling back to 8.2.0
 
 Install 8.2.0 by its exact version, in the way you installed pmcp, and restart the gateway:
@@ -96,6 +133,8 @@ pmcp --version
 Each server then inherits every key that you export, as before. Lines such as
 `"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"` can stay: they work there too. For `google-drive`, set
 `GDRIVE_CREDENTIALS` as well, to any value: 8.2.0 does not start the server without it.
+
+A `-y` or `cwd` that you wrote in an entry can stay: both work there too.
 
 # Upgrading from 8.1 to 8.2
 
@@ -458,7 +497,8 @@ server itself still starts in that directory. npm 7 or newer is needed.
 | a Node version set only for the project (asdf, mise, volta, nodenv) | Set a default version too, or give the entry a `cwd`. |
 | `NODE_OPTIONS` exported with a package that only the project has installed, such as `--import tsx` | Write the full path of its file there, or give the entry a `cwd`. pmcp does not start such a server otherwise, and says so. |
 
-An entry without `-y` and without a version, such as `npx my-server`, needs no change, also with
+Up to 8.2 ([9.0 changes it](#npx-needs--y-or-a-version-if-the-directory-has-that-program)), an entry
+without `-y` and without a version, such as `npx my-server`, needs no change, also with
 `yes=true` in your `~/.npmrc`, nor does one that names a folder, such as `npx ./my-server`.
 
 npm keeps packages that it fetched earlier in `~/.npm/_npx`, and may use them again. To have all of

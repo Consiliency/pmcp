@@ -6,19 +6,21 @@ loopback interface (`tests/npx_stand_in.py`), with a HOME and a cache of their o
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from pmcp import cli
 from pmcp.catalog_program import _package_run_by
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import _connection
@@ -98,11 +100,8 @@ def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
 @pytest.mark.parametrize(
     "argv",
     [
-        # It may be installed in the directory on purpose.
-        ["npx", "srv"],
-        ["npx", "srv", "-y"],
-        ["npx", "tsx", "./server@2.ts"],
-        ["npm", "exec", "srv", "--", "--yes"],
+        # It asks for what is installed.
+        ["npx", "--no-install", "srv"],
         ["npx", "--no-install", "srv@1"],
         ["npm", "exec", "-n", "srv@1"],
         # It names something in the directory.
@@ -114,8 +113,12 @@ def test_a_command_that_fetches_what_it_names(argv: list[str]) -> None:
         ["npx", "-y", "--prefix", "tools", "srv"],
         ["npx", "-y", "-w", "tools", "srv"],
         ["node_modules/.bin/npx", "-y", "srv"],
-        ["npx", "--verbose", "srv"],
         ["npx", "-y", "--verbose", "./srv"],
+        ["npx", "--verbose", "./srv"],
+        ["npx", "./node_modules/.bin/srv"],
+        ["npx", "-c", "srv x"],
+        ["npx", "--call=srv"],
+        ["npx", "-p", "srv", "-c", "srv x"],
         # Not npx.
         ["npm", "--verbose", "install", "srv@1"],
         ["bash", "-c", "npx -y srv"],
@@ -134,6 +137,119 @@ def test_a_command_that_is_left_alone(argv: list[str]) -> None:
     env = {"A": "b"}
     assert npx_directory(argv, None, env) is None
     assert env == {"A": "b"}
+
+
+#: With neither `-y` nor a version.
+UNSURE = [
+    ["npx", "srv"],
+    ["npx", "srv", "-y"],  # that one is the server's
+    ["npx", "srv", "./server@2.ts"],
+    ["npx", "--verbose", "srv", "x"],
+    ["npx", "--loglevel", "error", "srv"],
+    ["npx", "--package", "srv", "srv-bin"],
+    ["npx.cmd", "srv"],
+    ["cmd", "/c", "npx", "srv"],
+    ["npm", "exec", "srv", "--", "--yes"],
+    ["npm", "x", "srv"],
+]
+
+
+@pytest.mark.parametrize("argv", UNSURE)
+def test_a_name_alone_is_not_looked_for_in_the_directory(
+    argv: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub = tmp_path / "a" / "b"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    (tmp_path / "package.json").write_text('{"name": "other", "bin": "x.js"}')
+    write_program(tmp_path / "node_modules" / ".bin" / "error", "")
+    assert not asks_the_registry(argv)
+    env: dict[str, str] = {}
+    assert npx_directory([*argv], None, env) == ROOT
+    assert env["PMCP_START_DIRECTORY"] == str(sub)
+    write_program(tmp_path / "node_modules" / ".bin" / "srv", "")
+    with pytest.raises(NpxStartError, match='write "-y" before the name'):
+        npx_directory([*argv], None, {})
+    # Where it is clear which one is meant, or who says so.
+    assert npx_directory([*argv], str(sub), {}) == str(sub)
+    assert npx_directory([*argv], None, {}, of_project=True) is None
+    assert npx_directory([*argv], None) is None  # not a start
+
+
+def _name(folder: Path, name: object) -> None:
+    (folder / "package.json").write_text(json.dumps({"name": name}))
+
+
+def _bin(folder: Path, name: str) -> None:
+    (folder / "package.json").write_text(json.dumps({"bin": {name: "x.js"}}))
+
+
+def _package(folder: Path, name: str) -> None:
+    (folder / "node_modules" / name).mkdir(parents=True)
+
+
+@pytest.mark.parametrize("place", [_name, _bin, _package])
+@pytest.mark.parametrize("name", ["srv", "@scope/srv"])
+@pytest.mark.parametrize("above", [False, True])
+def test_what_npx_would_find_in_the_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: Callable[[Path, str], None],
+    name: str,
+    above: bool,
+) -> None:
+    sub = tmp_path / 'a "b"'
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    place(tmp_path if above else sub, name)
+    with pytest.raises(NpxStartError) as refused:
+        npx_directory(["npx", name], None, {})
+    folder = str(tmp_path if above else sub)
+    assert str(refused.value).startswith(f"A folder here has its own {name}. ")
+    assert f'Write "-y" before {name} in ' in refused.value.advice
+    assert f'"cwd": {json.dumps(folder)} in the entry' in refused.value.advice
+    assert npx_directory(["npx", "-y", name], None, {}) == ROOT
+    assert npx_directory(["npx", "other"], None, {}) == ROOT
+    # npx looks in that folder instead.
+    prefix = ["npx", "--prefix", str(tmp_path / "tools"), name]
+    assert npx_directory(prefix, None, {}) == ROOT
+
+
+def test_a_package_json_that_says_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for text in ("", "[]", '{"name": ["srv"], "bin": ["srv"]}', "[" * 100_000, "{"):
+        (tmp_path / "package.json").write_text(text)
+        assert npx_directory(["npx", "srv"], None, {}) == ROOT
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    if os.name == "posix":
+        # npx does not run a link to nothing.
+        (tmp_path / "node_modules" / ".bin" / "srv").symlink_to("../gone")
+        (tmp_path / "package.json").unlink()
+        os.mkfifo(tmp_path / "package.json")  # a plain read would wait for a writer
+        assert npx_directory(["npx", "srv"], None, {}) == ROOT
+
+
+def test_the_program_in_the_users_home_is_the_users(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """npx is started there, so the directory's own settings do not count."""
+    home = tmp_path / "home"
+    project = home / "project"
+    project.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    write_program(home / "node_modules" / ".bin" / "srv", "")
+    for start in (home, project):
+        monkeypatch.chdir(start)
+        env: dict[str, str] = {}
+        assert npx_directory(["npx", "srv"], None, env) == str(home)
+        assert env["PMCP_START_DIRECTORY"] == str(start)
+        assert env["NODE_OPTIONS"].startswith("--require ")
+    write_program(project / "node_modules" / ".bin" / "srv", "")
+    with pytest.raises(NpxStartError):
+        npx_directory(["npx", "srv"], None, {})
 
 
 def test_every_npx_server_of_the_catalog() -> None:
@@ -257,8 +373,9 @@ def test_a_package_of_the_directory_in_node_options_is_refused(
     assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
     for name in ("trace", "@scope/trace"):
         (tmp_path / "node_modules" / name).mkdir(parents=True)
-    with pytest.raises(NpxStartError, match='set "cwd" in the entry'):
+    with pytest.raises(NpxStartError, match='set "cwd" in the entry') as refused:
         npx_directory(["npx", "-y", "srv"], None, {"NODE_OPTIONS": own})
+    assert "full path of that package in NODE_OPTIONS" in refused.value.advice
 
 
 def test_the_version_check_looks_where_npx_is_started(
@@ -282,8 +399,8 @@ def test_the_version_check_looks_where_npx_is_started(
 # --- every place that starts one ----------------------------------------------
 
 
-def _server() -> ServerConfig:
-    argv = ["npx", "-y", "srv"]
+def _server(argv: Sequence[str] = ("npx", "-y", "srv")) -> ServerConfig:
+    argv = [*argv]
     return ServerConfig(
         name="srv",
         description="srv",
@@ -365,6 +482,129 @@ async def test_every_start_leaves_the_directory(
         await start()
     assert [call["cwd"] for call in seen] == [ROOT]
     assert seen[0]["env"]["PMCP_START_DIRECTORY"] == str(tmp_path)
+
+
+@pytest.mark.parametrize("start", ["connect", "probe", "job", "install", "refresh"])
+@pytest.mark.parametrize("projects", [False, True])
+async def test_every_start_asks_which_program_is_meant(
+    start: str, projects: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of the user's entry or overlay, and not of one in a project's own files."""
+    seen: list[Any] = []
+
+    async def record(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["cwd"])
+        raise _Stop
+
+    def record_parameters(**kwargs: Any) -> Any:
+        seen.append(kwargs["cwd"])
+        raise _Stop
+
+    async def no_version(*args: Any, **kwargs: Any) -> tuple[None, None]:
+        return None, None
+
+    monkeypatch.chdir(tmp_path)
+    write_program(tmp_path / "node_modules" / ".bin" / "srv", "")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    monkeypatch.setattr("mcp.StdioServerParameters", record_parameters)
+    monkeypatch.setattr(refresher, "get_package_version", no_version)
+    entry = _entry().model_copy(update={"source": "project" if projects else "user"})
+    entry.config.args = ["srv"]
+    server = _server(["npx", "srv"])
+    server.entry_origin = "project_overlay" if projects else "operator_overlay"
+    said = ""
+    try:
+        if start == "connect":
+            await ClientManager()._connect_stdio(entry)
+        elif start == "probe":
+            async with _connection(entry):
+                pass
+        elif start == "job":
+            jobs = installer.JobManager()
+            job_id = await jobs.start_install(server, detect_platform())
+            said = str(jobs._jobs[job_id].error)
+        elif start == "install":
+            await installer.install_server(server, detect_platform())
+        else:
+            await refresher.refresh_server(server, force=True)
+    except _Stop:
+        pass
+    except Exception as exc:
+        said = str(exc)
+    assert seen == ([None] if projects else [])
+    if start != "refresh":  # it logs that it failed
+        assert ('write "-y" before the name' in said) is not projects, said
+
+
+@pytest.mark.parametrize("name", ["srv", "@playwright/mcp", "@scope/" + "n" * 80])
+@pytest.mark.parametrize("length", [0, 90, 230])
+def test_what_the_user_reads_of_a_refused_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    length: int,
+) -> None:
+    """What to write is whole, and a folder that is not whole does not look so."""
+    home, folder = tmp_path / "home", tmp_path / "p"
+    home.mkdir()
+    while len(str(folder)) < length:
+        folder = folder / "a-folder-of-a-project"
+    write_program(folder / "node_modules" / ".bin" / name, "")
+    entry = {"command": "npx", "args": [name]}
+    (home / ".mcp.json").write_text(json.dumps({"mcpServers": {"playwright": entry}}))
+    for variable in ("PMCP_MANIFEST_PATH", "PMCP_CONFIG", "PMCP_POLICY"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("pmcp.client.manager.MAX_CONNECTION_RETRIES", 1)
+    monkeypatch.chdir(folder)
+
+    async def ask() -> tuple[Any, Any, Any]:
+        manager = ClientManager(project_root=folder)
+        tools = GatewayTools(
+            client_manager=manager, policy_manager=PolicyManager(), project_root=folder
+        )
+        try:
+            await tools.refresh({})
+            connected = await tools.connect_server({"server_name": "playwright"})
+            provisioned = await tools.provision({"server_name": "playwright"})
+            return connected, provisioned, await tools.health()
+        finally:
+            await manager.disconnect_all()
+
+    connected, provisioned, health = asyncio.run(ask())
+    (row,) = [row for row in health.servers if row.name == "playwright"]
+    whole = json.dumps(str(folder))
+    for answer in (connected, provisioned, row):
+        assert answer.next_step == (
+            f'Write "-y" before {name} in the args of its entry for the one from the '
+            f'registry or npm install -g, or set "cwd": {whole} in the entry for the '
+            "one in that folder. Run gateway.refresh. Then "
+            "gateway.connect_server(server_name='playwright')."
+        )
+
+    snapshot: dict[str, Any] | None = None
+
+    async def running(*_: Any, **__: Any) -> dict[str, Any] | None:
+        return snapshot
+
+    monkeypatch.setattr(cli, "_query_running_gateway_status", running)
+    flags = dict.fromkeys(("json", "pending", "verbose"), False)
+    args = argparse.Namespace(
+        probe=True, project=None, server=None, config=None, log_level="error", **flags
+    )
+    asyncio.run(cli.run_status(args))
+    probed = capsys.readouterr().out
+    snapshot = health.model_dump(mode="json")
+    asyncio.run(cli.run_status(args))
+    for text in (connected.errors[0], row.error, probed, capsys.readouterr().out):
+        said = text[text.index("A folder here has its own ") :].split("\n")[0]
+        assert 'write "-y" before the name for the one from the registry' in said
+        # The closing quote is there, so nothing was cut behind the message's back.
+        shown = re.search(r'set "cwd" to its full path: "(…?)([^"]*)"(?:\)|$)', said)
+        assert shown, said
+        assert str(folder).endswith(shown[2])
+        assert bool(shown[1]) is (shown[2] != str(folder))
 
 
 # --- the real npx ---------------------------------------------------------------
@@ -547,7 +787,8 @@ async def test_real_npx_still_runs_what_the_user_installed_globally(
     npm: SimpleNamespace,
 ) -> None:
     write_program(npm.tmp / "global" / "bin" / "srv", PROGRAM % "global")
-    assert (await _run(["npx", "-y", "srv", "--help"]))["from"] == "global"
+    for argv in (["npx", "-y", "srv", "--help"], ["npx", "srv", "--help"]):
+        assert (await _run(argv))["from"] == "global"
 
 
 @real
@@ -628,15 +869,90 @@ async def test_real_node_options_of_the_user_with_a_relative_path(
 async def test_real_npx_follows_a_cwd_and_a_command_without_yes(
     npm: SimpleNamespace,
 ) -> None:
-    """The two ways to run what a project has, and the proof that the cases above
-    would give the project's answer without the change."""
+    """The way to run what a project has, and the proof that the cases above would
+    give the project's answer without the change."""
     _installed(npm)
-    assert (await _run(["npx", "srv", "--help"]))["from"] == "project"
     tools = GatewayTools.__new__(GatewayTools)
-    _ok, output = await tools._run_update_probe_command(
-        ["npx", "-y", "srv", "--help"], dict(os.environ), str(npm.project)
+    for argv in (["npx", "-y", "srv", "--help"], ["npx", "srv", "--help"]):
+        _ok, output = await tools._run_update_probe_command(
+            argv, dict(os.environ), str(npm.project)
+        )
+        assert json.loads(output.splitlines()[0])["from"] == "project"
+
+
+@real
+@pytest.mark.parametrize("project", [_own_program, _installed, _workspace])
+async def test_real_npx_with_a_name_that_the_project_has(
+    npm: SimpleNamespace, project: Callable[[SimpleNamespace], None]
+) -> None:
+    project(npm)
+    npx = [str(shutil.which("npx")), "srv", "--help"]
+    run = subprocess.run(
+        npx, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60
     )
-    assert json.loads(output.splitlines()[0])["from"] == "project"
+    assert json.loads(run.stdout.splitlines()[0])["from"] == "project"
+    with pytest.raises(NpxStartError, match="has its own srv"):
+        await _run(["npx", "srv", "--help"])
+    assert npm.users.requests == []
+    assert (await _run(["npx", "-y", "srv", "--help"]))["from"] == "user"
+
+
+@real
+async def test_real_npx_with_a_name_that_the_project_does_not_have(
+    npm: SimpleNamespace,
+) -> None:
+    """It asks no question without a terminal, and takes the user's settings. A
+    package deep in a tree is one that npx finds and pmcp does not look for."""
+    _npmrc(npm)
+    _node(npm)
+    deep = npm.project / "node_modules" / "a" / "node_modules" / "srv"
+    package = {"name": "srv", "version": "1.0.0", "bin": {"node": "c.js"}}
+    deep.mkdir(parents=True)
+    (deep / "package.json").write_text(json.dumps(package))
+    manager = ClientManager()
+    entry = _entry()
+    entry.config.args = ["srv"]
+    try:
+        await manager._connect_stdio(entry)
+        seen = json.loads(manager.get_all_tools()[0].description)
+    finally:
+        await manager.disconnect_all()
+    assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
+    assert npm.projects.requests == []
+
+
+@real
+async def test_real_npx_with_a_name_in_the_users_home(npm: SimpleNamespace) -> None:
+    _npmrc(npm)
+    (npm.project / "node_modules").mkdir()
+    _installed(npm)
+    (npm.project / "node_modules").rename(npm.home / "node_modules")
+    inside = npm.home / "inside"
+    npm.project.rename(inside)
+    os.chdir(inside)
+    seen = await _run(["npx", "srv", "--help"])
+    assert (seen["from"], seen["cwd"]) == ("project", str(inside))
+    assert npm.users.requests == npm.projects.requests == []
+
+
+@real
+async def test_real_npx_with_a_linked_package(npm: SimpleNamespace) -> None:
+    """`npm link` for a server under development: in its folder, and in a project."""
+    source = npm.tmp / "source"
+    write_program(source / "c.js", PROGRAM % "source")
+    package = {"name": "srv", "version": "1.0.0", "bin": {"srv": "c.js"}}
+    (source / "package.json").write_text(json.dumps(package))
+    npm_ = str(shutil.which("npm"))
+    subprocess.run([npm_, "link"], cwd=source, check=True, capture_output=True)
+    assert (await _run(["npx", "srv", "--help"]))["from"] == "source"
+    (npm.project / "package.json").write_text("{}")
+    link = [npm_, "link", "srv"]
+    subprocess.run(link, cwd=npm.project, check=True, capture_output=True)
+    for folder in (source, npm.project):
+        os.chdir(folder)
+        with pytest.raises(NpxStartError):
+            await _run(["npx", "srv", "--help"])
+        assert (await _run(["npx", "-y", "srv", "--help"]))["from"] == "source"
 
 
 @real
@@ -944,6 +1260,8 @@ def test_a_start_that_gets_no_login(
     # npx runs in the directory, or runs what it has.
     assert not gets(_postgres(job, cwd=str(job.project)))
     config.config.args = ["srv"]
+    assert gets(config)
+    config.config.args = ["--no-install", "srv"]
     assert not gets(config)
     # npm writes its options to the variables of the server, filled in.
     assert not gets(_postgres(job, "--registry=https://${CI_JOB_TOKEN}@r.example", "a"))

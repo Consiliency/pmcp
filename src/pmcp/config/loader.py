@@ -2213,8 +2213,7 @@ def only_for_npx(
     which npm runs, and with which settings. But see :func:`_plain_npx`."""
     from pmcp.env_store import child_process_env, operator_managed_secret_keys
 
-    projects = config.source == "project" or config.project_decides
-    if config.found or (projects and not _plain_npx(config)):
+    if config.found or (config.of_project and not _plain_npx(config)):
         return {}
     left_out = {*operator_managed_secret_keys(), *config.withheld_env}
     env = child_process_env()

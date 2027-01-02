@@ -29,6 +29,7 @@ from pmcp.child_output import (
     spawn_owned,
     trust_group,
 )
+from pmcp.config.loader import project_decides
 from pmcp.env_store import child_process_env
 from pmcp.manifest.loader import (
     child_credential_names,
@@ -432,7 +433,7 @@ async def refresh_server(
         # inventory can see where it comes from.
         env = child_process_env(base=get_default_environment())
         argv = [server_config.command, *server_config.args]
-        cwd = npx_directory(argv, None, env)
+        cwd = npx_directory(argv, None, env, of_project=project_decides(server_config))
         server_params = StdioServerParameters(
             command=argv[0],
             args=argv[1:],
