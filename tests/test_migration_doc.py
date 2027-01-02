@@ -177,15 +177,15 @@ def _masked(text: str) -> str:
 
 
 #: The version that the install commands of every guide in MIGRATING.md give.
-NEWEST = "8.1.0"
-
-
-def _next_guide() -> str:
-    """The first part of MIGRATING.md: the 8.1 -> 8.2 guide, not released yet."""
-    return _migrating()[0]
+NEWEST = "8.2.0"
 
 
 def _newest_guide() -> str:
+    """The first part of MIGRATING.md: the short 8.1 -> 8.2 guide."""
+    return _migrating()[0]
+
+
+def _guide_8_1() -> str:
     """The second part of MIGRATING.md: the short 8.0 -> 8.1 guide."""
     return _migrating()[1]
 
@@ -1592,8 +1592,8 @@ def test_the_guide_shows_commands_anywhere() -> None:
         _guide_7,
         _minor_guide,
         _current_guide,
+        _guide_8_1,
         _newest_guide,
-        _next_guide,
     ],
     ids=[
         "archive-3",
@@ -1603,8 +1603,8 @@ def test_the_guide_shows_commands_anywhere() -> None:
         "guide-7",
         "minor",
         "current",
+        "guide-8.1",
         "newest",
-        "next",
     ],
 )
 def test_the_previous_release_is_tagged_when_tags_exist(
@@ -1720,8 +1720,12 @@ def test_the_guides_share_no_anchor() -> None:
         ("v7.0.0", [_guide_5, _guide_6, _guide_7]),
         ("v7.1.0", [_guide_5, _guide_6, _guide_7, _minor_guide]),
         ("v8.0.0", [_guide_5, _guide_6, _guide_7, _minor_guide, _current_guide]),
+        (
+            "v8.1.0",
+            [_guide_5, _guide_6, _guide_7, _minor_guide, _current_guide, _guide_8_1],
+        ),
     ],
-    ids=["v5.0.0", "v6.0.0", "v7.0.0", "v7.1.0", "v8.0.0"],
+    ids=["v5.0.0", "v6.0.0", "v7.0.0", "v7.1.0", "v8.0.0", "v8.1.0"],
 )
 def test_the_older_guides_keep_their_anchors(
     tag: str, guides: list[Callable[[], str]]
@@ -1853,6 +1857,10 @@ def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
     # And the guide to 8.1 that of 8.0.0.
     released = re.search(r"For 8\.0\.0 it prints `(\w{64})`", _norm(_current_guide()))
     assert released and released[1] in changelog
+    assert f"Skills pin, `{released[1]}`" in _norm(_guide_8_1())
+    # And the guide to 8.2 that of 8.1.0.
+    released = re.search(r"For 8\.1\.0 it is `(\w{64})`", _norm(_guide_8_1()))
+    assert released and released[1] in changelog
     assert f"Skills pin, `{released[1]}`" in _norm(_newest_guide())
     if pmcp.__version__ != NEWEST:
         pytest.skip(f"the printed pin is the one of {NEWEST}")
@@ -1868,8 +1876,8 @@ def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
 )
 @pytest.mark.parametrize(
     "guide",
-    [_minor_guide, _newest_guide, _next_guide],
-    ids=["minor", "newest", "next"],
+    [_minor_guide, _guide_8_1, _newest_guide],
+    ids=["minor", "guide-8.1", "newest"],
 )
 def test_the_minor_guides_pass(
     check: Callable[[str], list[str]], guide: Callable[[], str]
@@ -1883,10 +1891,47 @@ def test_the_newest_guide_leads_to_its_version_and_back() -> None:
     guide, changelog = _newest_guide(), CHANGELOG.read_text(encoding="utf-8")
     dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)
     assert pmcp.__version__ in dated
-    assert dated[dated.index(NEWEST) + 1] == "8.0.0"
+    assert dated[dated.index(NEWEST) + 1] == "8.1.0"
+    assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"8.1.0"}
+    assert set(re.findall(r"pmcp@([0-9.]+[0-9])", guide)) == {"8.1.0", NEWEST}
+    assert f"`pmcp {NEWEST}` or later" in guide
+
+
+def test_the_search_of_the_newest_guide_finds_each_way_to_write_the_line(
+    tmp_path: Path,
+) -> None:
+    command = re.search(r"^grep -nw .*?(?=\n```)", _newest_guide(), re.M | re.S)
+    assert command
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".pmcp").mkdir()
+    (tmp_path / ".mcp.json").write_text(
+        '{"env": {"A": "${A}"}}\n"DB_A": "${A}"\n"A": "${B}"\n"C": "x${C}"\n'
+    )
+    (tmp_path / ".claude" / ".mcp.json").write_text('"A" : "${A}",\n"A": "${A:-x}"\n')
+    (tmp_path / ".pmcp" / "manifest.yaml").write_text(
+        "A: '${A}'\nA: ${A}\nA: \"${A}\"\nx: {A: '${A}'}\nA: $A\n"
+    )
+    found = subprocess.run(
+        ["sh", "-c", command[0]],
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+    )
+    lines = [line.removeprefix(f"{tmp_path}/") for line in found.stdout.splitlines()]
+    assert [":".join(line.split(":")[:2]) for line in lines] == [
+        ".mcp.json:1",
+        ".claude/.mcp.json:1",
+        *(f".pmcp/manifest.yaml:{n}" for n in (1, 2, 3, 4)),
+    ]
+
+
+def test_the_guide_to_8_1_leads_to_the_newest_version_and_back() -> None:
+    guide, changelog = _guide_8_1(), CHANGELOG.read_text(encoding="utf-8")
+    dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)
+    assert dated[dated.index("8.1.0") + 1] == "8.0.0"
     assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"8.0.0"}
     assert set(re.findall(r"pmcp@([0-9.]+[0-9])", guide)) == {"8.0.0", NEWEST}
-    assert f"`pmcp {NEWEST}` or later" in guide
+    assert "`pmcp 8.1.0` or later" in guide
 
 
 def test_the_minor_guide_leads_to_the_newest_version_and_back() -> None:

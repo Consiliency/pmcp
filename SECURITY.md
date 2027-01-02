@@ -4,15 +4,16 @@
 
 | Version | Supported |
 |---------|-----------|
-| 8.1.x   | ✅ Active  |
-| 8.0.x   | ❌ No longer supported; upgrade to 8.1.x |
-| 7.1.x   | ❌ No longer supported; upgrade to 8.1.x |
-| 7.0.x   | ❌ No longer supported; upgrade to 8.1.x |
-| 6.0.x   | ❌ No longer supported; upgrade to 8.1.x |
-| 5.0.x   | ❌ No longer supported; upgrade to 8.1.x |
-| 4.0.x   | ❌ No longer supported; upgrade to 8.1.x |
-| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.1.x |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.1.x |
+| 8.2.x   | ✅ Active  |
+| 8.1.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 8.0.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 7.1.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 7.0.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 6.0.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 5.0.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 4.0.x   | ❌ No longer supported; upgrade to 8.2.x |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 8.2.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 8.2.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -27,7 +28,16 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 8.0 to 8.1, follow [MIGRATING.md](MIGRATING.md): it covers who
+To upgrade from 8.1 to 8.2, follow [MIGRATING.md](MIGRATING.md): it covers who
+is affected and how to roll back to 8.1.0. From 8.2.0 on, an exported variable
+whose name ends in `_HEADERS`, `_PW` or `_CREDS` looks like a key too. So the two
+kinds of servers that do not inherit such variables start without it, within the
+[same limits](README.md#exported-keys-beside-a-projects-address) as before: one
+whose address may come from a project's `.env` files, and one that an agent
+registered. Every other server still inherits it.
+
+To upgrade from 8.0 to 8.1, follow the
+[8.0 → 8.1 guide](MIGRATING.md#upgrading-from-80-to-81) in the same file: it covers who
 is affected and how to roll back to 8.0.0. From 8.1.0 on, a server whose address
 may come from a project's `.env` files does not inherit exported variables that
 look like a key, apart from those that its catalog entry names and those of the
