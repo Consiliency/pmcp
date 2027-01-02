@@ -267,7 +267,7 @@ from pmcp.provision_gate import (
     operator_safe,
     server_off,
 )
-from pmcp.npx_start import npx_directory
+from pmcp.npx_start import npm_login, npx_directory
 from pmcp.package_keys import store_key_command
 from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
@@ -9272,7 +9272,8 @@ class GatewayTools:
             probe_env = {k: v for k, v in probe_env.items() if k not in keys}
             del resolved_secrets
             run_probe = self._run_update_probe_command
-            if login := only_for_npx(resolved_config, keys):
+            npxs = only_for_npx(resolved_config, keys)
+            if login := npm_login(update_cmd, server_cwd, probe_env, npxs):
                 run_probe = functools.partial(run_probe, only_for_npx=login)
             if server_cwd is not None:
                 # As a start does: an option may name a file or folder there.

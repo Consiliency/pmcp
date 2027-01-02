@@ -41,6 +41,8 @@ from pmcp.npx_start import (
     npm_login,
     npx_directory,
 )
+from pmcp.policy.policy import PolicyManager
+from pmcp.tools import handlers
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.validation import normalized_executable_name, unwrapped_argv
@@ -846,16 +848,23 @@ posix = pytest.mark.skipif(os.name != "posix", reason="npx.cmd gets no login")
 
 
 @posix
-@pytest.mark.parametrize("start", ["connect", "probe", "job", "install"])
+@pytest.mark.parametrize("start", ["connect", "probe", "job", "install", "update"])
 async def test_every_start_gives_npx_the_login(
-    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, start: str
+    job: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    start: str,
+    allow_servers: Callable[[str], object],
 ) -> None:
+    allow_servers("postgres")
     _npms_own(job.tmp / "node", monkeypatch)
     seen: list[dict[str, str]] = []
 
     async def record(*args: Any, **kwargs: Any) -> Any:
         seen.append(kwargs["env"])
         raise _Stop
+
+    async def version(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
+        return "9.9.9", "npm"
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
     server = load_manifest(project_root=job.project).servers["postgres"]
@@ -869,10 +878,21 @@ async def test_every_start_gives_npx_the_login(
             await installer.JobManager().start_install(
                 server, detect_platform(), project_root=job.project
             )
-        else:
+        elif start == "install":
             await installer.install_server(
                 server, detect_platform(), project_root=job.project
             )
+        else:
+            tools = GatewayTools(
+                client_manager=ClientManager(project_root=job.project),
+                policy_manager=PolicyManager(),
+                project_root=job.project,
+            )
+            monkeypatch.setattr(
+                handlers, "detect_package_type", lambda *_: ("npm", server.args[1])
+            )
+            monkeypatch.setattr(handlers, "get_package_version", version)
+            await tools.update_server({"server_name": "postgres"})
     (env,) = seen
     assert json.loads(env["PMCP_START_NPM_LOGIN"]) == LOGIN
     assert not {"CI_JOB_TOKEN", "PGPASSWORD"} & env.keys()
@@ -907,6 +927,32 @@ def test_a_start_that_gets_no_login(
     (job.tmp / "node" / "bin" / "node").rename(job.tmp / "node" / "bin" / "bun")
     (job.tmp / "node" / "bin" / "node").symlink_to("bun")
     assert not gets(_postgres(job))
+
+
+@posix
+def test_a_plain_entry_of_a_project_gets_the_login(
+    job: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`npx -y` with a package of the catalog, and variables that the catalog lists."""
+    _npms_own(job.tmp / "node", monkeypatch)
+    package = "@modelcontextprotocol/server-postgres"
+
+    def gets(command: str = "npx", *args: str, **more: Any) -> bool:
+        run = LocalMcpServerConfig(command=command, args=[*args], **more)
+        config = ResolvedServerConfig(name="mine", source="project", config=run)
+        return only_for_npx(config, ["CI_JOB_TOKEN"]) == LOGIN
+
+    assert gets("npx", "-y", package)
+    assert gets("npx", "--yes", f"{package}@0.6.2", "postgresql://db.example/x")
+    assert gets("npx", "-y", package, env={"PGPASSWORD": "${PGPASSWORD}"})
+    assert not gets("npx", "-y", "@scope/other-server")
+    assert not gets("npx", package)
+    assert not gets("npx", "-y", "--registry=https://r.example", package)
+    assert not gets("npx", "-y", package, cwd=str(job.project))
+    assert not gets("npx", "-y", package, env={"npm_config_registry": "https://r.x"})
+    assert not gets("npx", "-y", package, env={"NODE_OPTIONS": "--no-warnings"})
+    assert not gets("./npx", "-y", package)
+    assert not gets("bunx", package)
 
 
 @posix
