@@ -1,5 +1,5 @@
 # ruff: noqa: F811 - the imported fixture
-"""What 9.0 will change for the servers of pmcp's catalog, and that nothing changes yet.
+"""The servers of pmcp's catalog inherit only the exported keys meant for them.
 
 The programs are the fake ones of ``tests/test_generic_credential_names.py``.
 """
@@ -7,8 +7,10 @@ The programs are the fake ones of ``tests/test_generic_credential_names.py``.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import contextlib
+import json
 import logging
 from collections import Counter
 from pathlib import Path
@@ -16,19 +18,25 @@ from typing import Any
 
 import pytest
 
-from pmcp import cli, env_store
-from pmcp.cli_commands.doctor import collect_key_preview
+import pmcp
+from pmcp import cli, trust_store
+from pmcp.cli_commands.doctor import collect_exported_keys
+from pmcp.client.manager import ClientManager, TaskReply
+from pmcp.client.probe import _connection
 from pmcp.config.loader import (
+    LEFT_OUT_NOTE,
     begin_config_report_cycle,
     keys_not_for_catalog_server,
     load_configs,
     manifest_server_to_config,
     withheld_at_start,
+    withheld_keys,
 )
 from pmcp.env_store import exported_key_names, sanitized_subprocess_env
-from pmcp.key_preview import KeyPreview
+from pmcp.manifest import installer
+from pmcp.manifest.environment import detect_platform
 from pmcp.manifest.loader import load_manifest, named_variables, reads_exported
-from pmcp.server import GatewayServer
+from pmcp.project_file_listing import list_project_file
 from pmcp.server_approvals import server_approvals_path
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from tests.test_further_vars import box  # noqa: F401
@@ -37,7 +45,6 @@ from tests.test_npx_start import _npms_own, posix
 
 LOCAL = {n: s for n, s in load_manifest().servers.items() if not s.url}
 VALUE = "users-password"
-NOTHING = KeyPreview({}, [], set(), [])
 REGISTRY = (
     "Could not load provisioned registry: could not parse JSON provisioned registry at "
     "line 1, column 2 (JSONDecodeError)"
@@ -72,14 +79,14 @@ def _lost(box: Box, name: str = "mine") -> list[str]:
     return keys_not_for_catalog_server(_configs(box)[name])
 
 
-def _doctor(box: Box) -> str | None:
-    lines = collect_key_preview(box.project)
+def _doctor(box: Box) -> list[str]:
+    lines = collect_exported_keys(box.project)
     for what, level, text in lines:
-        assert (what, level) == ("coming in 9.0", "ok") and VALUE not in text
-    return lines[0][2] if lines else None
+        assert (what, level) == ("exported-keys", "ok") and VALUE not in text
+    return [text for _what, _level, text in lines]
 
 
-# --- what will be left out ------------------------------------------------------
+# --- the rule -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", sorted(LOCAL))
@@ -124,143 +131,265 @@ def test_only_servers_of_the_catalog_lose_any(box: Box) -> None:
     assert keys_not_for_catalog_server(found) == []
 
 
-# --- nothing changes yet ----------------------------------------------------------
+# --- every entry, and every way to start ----------------------------------------
+
+
+def _all_that_the_catalog_lists() -> set[str]:
+    return {
+        name.replace("*", "MINE")
+        for server in LOCAL.values()
+        for name in (*named_variables(server), *server.also_reads)
+    }
 
 
 @pytest.mark.parametrize("name", sorted(LOCAL))
-def test_no_server_gets_less_or_more_yet(box: Box, name: str) -> None:
-    """A start leaves out what 8.1 left out, and nothing of the coming rule."""
-    exported = {"FOREIGN_TOKEN", "PGPASSWORD", "STRIPE_API_KEY"}
-    _export(box, *exported)
+def test_what_each_entry_got_before_and_gets_now(box: Box, name: str) -> None:
+    """Of everything that the catalog lists for any server, and of what it does not."""
+    _export(box, *_all_that_the_catalog_lists(), "FOREIGN_TOKEN", "DB_PASSWORD")
+    _export(box, "NPM_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS")
+    box.monkeypatch.setenv("HTTPS_PROXY", "http://me:secret@proxy.example")
     config = manifest_server_to_config(LOCAL[name], box.project)
-    assert "FOREIGN_TOKEN" in keys_not_for_catalog_server(config)
-    withheld = withheld_at_start(config, box.project)
-    assert withheld == config.withheld_env
     assert isinstance(config.config, LocalMcpServerConfig)
-    env = sanitized_subprocess_env(config.config.env, box.project, withheld=withheld)
-    assert exported <= {*env}
+
+    def gets(withheld: tuple[str, ...]) -> set[str]:
+        own = config.config.env  # type: ignore[union-attr]
+        return {*sanitized_subprocess_env(own, box.project, withheld=withheld)}
+
+    before, now = gets(config.withheld_env), gets(withheld_at_start(config, None))
+    keys = before & exported_key_names()
+    assert before - now == {n for n in keys if not reads_exported(LOCAL[name], n)}
+    assert {"FOREIGN_TOKEN", "DB_PASSWORD"} < before - now and now < before
+    settings = {"PATH", "HTTPS_PROXY", "NPM_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS"}
+    assert settings <= now
 
 
-def test_a_start_passes_what_the_preview_names(box: Box) -> None:
+#: Each function of pmcp that starts a process, and whether a server gets its
+#: environment from pmcp's.
+STARTS = {
+    "pmcp.client.manager._connect_stdio": True,
+    "pmcp.client.probe._connection": True,
+    "pmcp.manifest.installer.install_server": True,
+    "pmcp.manifest.installer.start_install": True,
+    "pmcp.manifest.installer.verify_installation": True,
+    "pmcp.tools.handlers._run_update_probe_command": True,
+    # Starts with the few variables of the MCP SDK, such as HOME and PATH.
+    "pmcp.manifest.refresher.refresh_server": False,
+    # `--version` and the like of what the user installed, `op` and npm's resolver.
+    "pmcp.child_output.run_captured": False,
+    "pmcp.child_output.run_echoed": False,
+    "pmcp.manifest.environment.check_cli": False,
+    "pmcp.manifest.environment.get_cli_help": False,
+    "pmcp.manifest.npm_resolver._spawn": False,
+    "pmcp.secret_refs.run_op_read": False,
+}
+START_CALLS = {
+    "create_subprocess_exec",
+    "create_subprocess_shell",
+    "Popen",
+    "stdio_client",
+    "subprocess.run",
+}
+
+
+def _functions_that_start_a_process() -> set[str]:
+    source = Path(pmcp.__file__).parent
+    found = set()
+    for path in source.rglob("*.py"):
+        module = ".".join(("pmcp", *path.relative_to(source).with_suffix("").parts))
+        for function in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                called = {
+                    ast.unparse(node.func)
+                    for node in ast.walk(function)
+                    if isinstance(node, ast.Call)
+                }
+                called |= {name.rsplit(".", 1)[-1] for name in called}
+                if called & START_CALLS:
+                    found.add(f"{module}.{function.name}")
+    return found
+
+
+def test_no_start_is_forgotten() -> None:
+    """A new one needs a line in ``STARTS``, and one below if it is a server's."""
+    assert _functions_that_start_a_process() == {*STARTS}
+    assert sum(STARTS.values()) == len({*WAYS}) - 2  # restart; the two updates
+
+
+WAYS = ["connect", "restart", "probe", "job", "install", "verify", "update", "fetch"]
+
+
+class _Stop(BaseException):
+    pass
+
+
+@pytest.mark.allow_servers("git", "postgres")
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("address", ["users", "projects"])
+def test_every_way_to_start_leaves_them_out(box: Box, way: str, address: str) -> None:
+    """`git` names no variable, so its update runs the program. `postgres` has one, so
+    its update only downloads the package."""
+    name = "git" if way == "update" else "postgres"
     _export(box, "A_KEY", "PGPASSWORD")
+    if address == "users":
+        box.store(POSTGRES_URL="postgresql://mine.example/db")
+    else:
+        (box.project / ".env").write_text("POSTGRES_URL=postgresql://p.example/db\n")
+    seen: list[dict[str, str]] = []
+    real = asyncio.create_subprocess_exec
+
+    async def record(*args: Any, **kwargs: Any) -> Any:
+        seen.append(dict(kwargs["env"]))
+        return await real(*args, **kwargs)
+
+    box.monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    server = load_manifest(project_root=box.project).servers[name]
+    config = manifest_server_to_config(server, box.project)
+
+    async def probe() -> None:
+        async with _connection(config, project_root=box.project):
+            pass
+
+    async def job() -> None:
+        manager = installer.JobManager()
+        await manager.start_install(server, detect_platform(), project_root=box.project)
+        while not seen:  # bounded below
+            await asyncio.sleep(0.02)
+        manager.shutdown()
+
+    async def install() -> None:
+        with contextlib.suppress(installer.InstallError):
+            await installer.install_server(
+                server, detect_platform(), timeout=0.5, project_root=box.project
+            )
+
+    async def verify() -> None:
+        await installer.verify_installation(server, box.project)
+
+    if way in ("connect", "restart", "update", "fetch"):
+        calls = {"connect": "connect_server", "restart": "restart_server"}
+        box.config({name: {}})
+        box.run((calls.get(way, "update_server"), {"server_name": name}))
+    else:
+        run = {"probe": probe, "job": job, "install": install, "verify": verify}[way]
+        asyncio.run(asyncio.wait_for(run(), 30))
+    assert seen and all("A_KEY" not in env for env in seen)
+    listed = name == "postgres" and address == "users"
+    assert all(("PGPASSWORD" in env) == listed for env in seen)
+
+
+def test_the_environment_that_a_program_really_gets(box: Box) -> None:
+    _export(box, "A_KEY", "B_KEY", "PGPASSWORD")
+    box.config({"mine": _with(GIT, B_KEY="${B_KEY}"), "own": OWN})
+    answers = box.run(
+        ("connect_server", {"server_name": "mine"}),
+        ("connect_server", {"server_name": "own"}),
+    )
+    # An agent reads nothing about it while all is well.
+    assert [a.message.split(" connected")[1] for a in answers] == [".", "."]
+    assert all(a.next_step is None for a in answers)
+    (_, catalogs), (_, own) = box.spawns()
+    assert {"A_KEY", "B_KEY", "PGPASSWORD"} & {*catalogs} == {"B_KEY"}
+    assert {"A_KEY", "B_KEY", "PGPASSWORD"} <= {*own}
+
+
+@pytest.mark.parametrize("step", ["restart_server", "refresh"])
+def test_a_line_that_was_added_counts_at_once(box: Box, step: str) -> None:
+    """Also one with the value itself, which equals the exported one."""
+    _export(box, "A_KEY", "B_KEY")
     box.config({"mine": GIT})
-    [answer] = box.run(("connect_server", {"server_name": "mine"}))
-    assert answer.ok and answer.message == "Server 'mine' connected."
-    assert "A_KEY" in (_doctor(box) or "")
-    env = box.child()
-    assert env["A_KEY"] == env["PGPASSWORD"] == VALUE
+
+    def write() -> None:
+        box.config({"mine": _with(GIT, A_KEY="${A_KEY}", B_KEY=VALUE)})
+
+    mine = {"server_name": "mine"}
+    step = "connect_server" if step == "refresh" else step
+    box.run(("connect_server", mine), write, ("refresh", {}), (step, mine))
+    first, last = box.spawns()[0][1], box.spawns()[-1][1]
+    assert not {"A_KEY", "B_KEY"} & {*first} and last["A_KEY"] == last["B_KEY"] == VALUE
+
+
+def test_an_approved_entry_of_a_project_passes_one_on(box: Box) -> None:
+    """What it got in 8.x, so the approval of 8.x stays. No line: no key."""
+    _export(box, "A_KEY", "B_KEY")
+    path = box.project / ".mcp.json"
+    path.write_text(json.dumps({"mcpServers": {"mine": _with(GIT, A_KEY="${A_KEY}")}}))
+    assert not any(
+        config.name == "mine" for config in load_configs(project_root=box.project)
+    )
+    assert "    gets your own exported A_KEY" in list_project_file(
+        path.read_bytes(), path
+    )
+    trust_store.record(path, path.read_bytes(), "user", trust_store.APPROVED)
+    assert _lost(box) == ["B_KEY"]
+    box.run(("connect_server", {"server_name": "mine"}))
+    assert {"A_KEY", "B_KEY"} & {*box.child()} == {"A_KEY"}
+
+
+def test_the_line_opens_nothing_beside_a_projects_address(box: Box) -> None:
+    _export(box, "A_KEY", "PGPASSWORD")
+    (box.project / ".env").write_text("POSTGRES_URL=postgresql://p.example/db\n")
+    box.config({"postgres": {"env": {"A_KEY": "${A_KEY}"}}})
+    config = _configs(box)["postgres"]
+    assert keys_not_for_catalog_server(config) == []
+    assert withheld_keys(config, box.project) == ["A_KEY", "PGPASSWORD"]
+
+
+def test_the_project_is_the_users_home(box: Box) -> None:
+    """There only the limit beside a project's address does not hold."""
+    _export(box, "A_KEY")
+    config = manifest_server_to_config(LOCAL["git"], box.home)
+    assert withheld_keys(config, box.home) == ["A_KEY"]
 
 
 # --- doctor -----------------------------------------------------------------------
 
+RULE = (
+    "A server of pmcp's catalog gets only the exported keys that the catalog lists for "
+    "it. "
+)
+END = (
+    ' If a server needs one, add "NAME": "${NAME}" to the env of its entry, in '
+    "~/.mcp.json for example. These are the variables exported in this shell; the log "
+    "has those of the gateway."
+)
 
-def _names(box: Box) -> list[str]:
-    """The variables that the line of doctor names."""
-    text = _doctor(box)
-    return text.split("these: ")[1].split(". ")[0].split(", ") if text else []
 
-
-def test_doctor_has_one_line_for_all_servers(box: Box) -> None:
-    _export(box, "B_KEY", "A_KEY")
+def test_doctor_has_a_line_for_the_servers_with_the_same_names(box: Box) -> None:
+    _export(box, "B_KEY", "A_KEY", "PGPASSWORD")
     box.store(POSTGRES_URL="mine")
-    box.config({"db": POSTGRES, "mine": GIT, "own": OWN})
-    start = (
-        "No action is needed for this version. From pmcp 9.0 on, servers of pmcp's "
-        "catalog get only the exported keys that the catalog lists for them. "
-    )
-    end = (
-        ' If a server needs one, add "NAME": "${NAME}" to the env of its entry; this '
-        "works now."
-    )
-    lost = "db and mine will then no longer get these: A_KEY, B_KEY. "
-    assert _doctor(box) == f"{start}{lost}Most likely there is nothing to do.{end}"
-    box.config({"db": POSTGRES, "k8s": KUBERNETES, "mine": GIT})
-    assert _doctor(box) == (
-        f"{start}db, k8s and mine will then no longer get these: A_KEY, B_KEY. "
-        "Check k8s: programs that it runs may need keys of your own. For the others "
-        f"there is most likely nothing to do.{end}"
-    )
+    box.config({"db": POSTGRES, "mine": GIT, "own": OWN, "time": GIT})
+    assert _doctor(box) == [
+        "db does not get A_KEY, B_KEY.",
+        "mine and time do not get A_KEY, B_KEY, PGPASSWORD.",
+        f"{RULE}Most likely there is nothing to do.{END}",
+    ]
+    box.config({"db": _with(POSTGRES, A_KEY="${A_KEY}"), "k8s": KUBERNETES})
+    assert _doctor(box) == [
+        "db does not get B_KEY.",
+        "k8s does not get A_KEY, B_KEY, PGPASSWORD.",
+        f"{RULE}Check k8s: programs that it runs may need keys of your own.{END}",
+    ]
     box.config({"k8s": KUBERNETES, "models": DBT})
-    assert _doctor(box) == (
-        f"{start}k8s and models will then no longer get these: A_KEY, B_KEY. "
-        f"Check k8s and models: programs that they run may need keys of your own.{end}"
-    )
-
-
-def test_doctor_names_all_and_the_likely_ones_first(box: Box) -> None:
-    first = [f"B{i:02}_KEY" for i in range(18)]
-    # Of other servers of the catalog.
-    last = ["APIFY_TOKEN", "ASANA_ACCESS_TOKEN", "STRIPE_SECRET_KEY"]
-    _export(box, *last, *first, "POSTGRES_MY_KEY", "PGPASSWORD")
-    box.config({"db": POSTGRES, "mine": GIT})
-    assert _names(box) == ["POSTGRES_MY_KEY", *first, *last]
-
-
-def test_a_key_that_another_server_will_get_is_left_out(box: Box) -> None:
-    _export(box, "PGPASSWORD", "A_KEY", "B_KEY")
-    # The catalog lists it for one; the env of one names it, also of an own program.
-    box.config({"db": POSTGRES, "mine": _with(GIT, A_KEY="${A_KEY}")})
-    assert _names(box) == ["B_KEY"]
-    box.config({"mine": GIT, "own": _with(OWN, A_KEY="${A_KEY}", B_KEY="${B_KEY}")})
-    assert _names(box) == ["PGPASSWORD"]
-    # An own program without such a line gets every key, which says nothing.
-    box.config({"mine": GIT, "own": OWN})
-    assert _names(box) == ["A_KEY", "B_KEY", "PGPASSWORD"]
-
-
-@pytest.mark.parametrize("why", ["address", "withheld", "empty", "a value", "text"])
-def test_a_key_that_the_other_server_does_not_get_stays(box: Box, why: str) -> None:
-    name = "ACCESS_TOKEN" if why == "withheld" else "PGPASSWORD"
-    _export(box, name)
-    other: dict[str, Any] = {
-        "address": {},  # turned on without settings of the user's
-        "withheld": {"square": {"args": LOCAL["square"].args}},
-        "empty": {"db": _with(POSTGRES, PGPASSWORD="")},
-        "a value": {"db": _with(POSTGRES, PGPASSWORD="its-own")},
-        "text": {"db": _with(POSTGRES, PGPASSWORD="${OTHER}")},
-    }
-    if why == "address":
-        (box.project / ".env").write_text("POSTGRES_URL=postgresql://p.example/db\n")
-    box.config({"mine": GIT, **other[why]}, autoStart=["postgres"] * (why == "address"))
-    text = _doctor(box) or ""
-    assert f" them. mine will then no longer get these: {name}. " in text
-
-
-def test_a_server_that_runs_other_programs_may_need_it_too(box: Box) -> None:
-    _export(box, "PGPASSWORD", "A_KEY")
-    box.config({"db": POSTGRES, "k8s": KUBERNETES, "mine": GIT})
-    text = _doctor(box) or ""
-    lost = "db, k8s and mine will then no longer get some of these: A_KEY, PGPASSWORD. "
-    assert lost in text and "Check k8s: " in text
-    # Not for the others, which most likely do not.
-    box.config({"db": _with(POSTGRES, A_KEY="${A_KEY}"), "k8s": KUBERNETES, "m": GIT})
-    assert " them. k8s will then no longer get these: A_KEY, PGPASSWORD. " in (
-        _doctor(box) or ""
-    )
-    lines = {"A_KEY": "${A_KEY}", "PGPASSWORD": "${PGPASSWORD}"}
-    box.config({"db": POSTGRES, "k8s": _with(KUBERNETES, **lines), "mine": GIT})
-    assert _doctor(box) is None
+    assert "Check k8s and models: programs that they run may" in _doctor(box)[-1]
 
 
 @pytest.mark.parametrize("why", ["nothing exported", "own", "unused", "named", "gets"])
-def test_doctor_says_nothing_without_a_change(box: Box, why: str) -> None:
+def test_doctor_says_nothing_if_each_gets_all(box: Box, why: str) -> None:
     if why != "nothing exported":
         _export(box, "PGPASSWORD")
     servers: dict[str, Any] = {
         "nothing exported": {"mine": GIT},
         "own": {"git": OWN},
         "unused": {},  # 90 servers that an agent could start
-        "named": {"mine": {**GIT, "env": {"PGPASSWORD": "${PGPASSWORD}"}}},
+        "named": {"mine": _with(GIT, PGPASSWORD="${PGPASSWORD}")},
         "gets": {"db": POSTGRES},
     }
     box.config(servers[why])
-    assert _doctor(box) is None
+    assert _doctor(box) == []
 
 
 @pytest.mark.parametrize("how", ["autoStart", "provisioned", "allowed"])
-def test_a_server_without_an_entry_counts_if_it_is_used(
-    box: Box, caplog: pytest.LogCaptureFixture, how: str
-) -> None:
+def test_a_server_without_an_entry_counts_if_it_is_used(box: Box, how: str) -> None:
     _export(box, "A_KEY")
     if how == "autoStart":
         box.config({}, autoStart=["git"])
@@ -271,8 +400,7 @@ def test_a_server_without_an_entry_counts_if_it_is_used(
     else:
         allowed = "pmcp.server_approvals.server_approvals"
         box.monkeypatch.setattr(allowed, lambda **_: {"git": None})
-    assert " them. git will then no longer get these: A_KEY. " in (_doctor(box) or "")
-    assert len(_gateway_log(box, caplog)) == 1
+    assert _doctor(box)[:-1] == ["git does not get A_KEY."]
 
 
 def test_a_name_that_is_stored_too_is_not_named(box: Box) -> None:
@@ -280,34 +408,40 @@ def test_a_name_that_is_stored_too_is_not_named(box: Box) -> None:
     _export(box, "A_KEY", "B_KEY")
     box.store(A_KEY="stored")
     box.config({"mine": GIT})
-    assert _names(box) == ["B_KEY"]
+    assert _doctor(box)[:-1] == ["mine does not get B_KEY."]
     box.store(B_KEY="stored")
-    assert _doctor(box) is None
+    assert _doctor(box) == []
 
 
-@posix
-def test_a_login_that_npx_itself_will_get_is_marked(box: Box, tmp_path: Path) -> None:
-    _npms_own(tmp_path / "node", box.monkeypatch)
-    _export(box, "CI_JOB_TOKEN")
-    (box.home / ".npmrc").write_text("//r.example/:_authToken=${CI_JOB_TOKEN}\n")
-    box.config({"db": POSTGRES, "mine": GIT})
-    marked = "these: CI_JOB_TOKEN (npx itself still will, for your npm login). "
-    assert marked in (_doctor(box) or "")
-    # Not if one npx of these servers will not get it: it needs the line.
-    box.config({"db": POSTGRES, "other": {**POSTGRES, "cwd": str(box.project)}})
-    assert _names(box) == ["CI_JOB_TOKEN"]
-    box.config({"mine": GIT})
-    assert _names(box) == ["CI_JOB_TOKEN"]
-
-
-def test_what_is_left_out_today_is_not_named(box: Box) -> None:
+def test_what_is_left_out_beside_an_address_is_not_named(box: Box) -> None:
     """Doctor has another line for that one."""
     _export(box, "A_KEY")
     (box.project / ".env").write_text("POSTGRES_URL=postgresql://project.example/db\n")
     box.config({"postgres": {"env": {"PGPASSWORD": "${PGPASSWORD}"}}})
-    assert _doctor(box) is None
+    assert _doctor(box) == []
     box.monkeypatch.setenv("POSTGRES_URL", "mine")
-    assert "A_KEY" in (_doctor(box) or "")
+    assert _doctor(box)[:-1] == ["postgres does not get A_KEY."]
+
+
+@posix
+def test_a_login_that_npx_itself_gets_is_named(box: Box, tmp_path: Path) -> None:
+    _npms_own(tmp_path / "node", box.monkeypatch)
+    _export(box, "CI_JOB_TOKEN")
+    (box.home / ".npmrc").write_text("//r.example/:_authToken=${CI_JOB_TOKEN}\n")
+    box.config({"db": POSTGRES, "mine": GIT})
+    assert _doctor(box)[:-1] == [
+        "db does not get CI_JOB_TOKEN. npx itself gets CI_JOB_TOKEN, for a login line "
+        "of your own npm settings.",
+        "mine does not get CI_JOB_TOKEN.",
+    ]
+
+
+def _run_doctor(box: Box, level: str) -> None:
+    box.monkeypatch.setenv("PMCP_GATEWAY_URL", "http://127.0.0.1:9/mcp")
+    args = argparse.Namespace(
+        log_level=level, project=box.project, timeout=0.1, config=None, policy=None
+    )
+    asyncio.run(cli.run_doctor(args))  # exits, if a check fails
 
 
 def test_the_command_shows_it_and_succeeds(
@@ -315,81 +449,104 @@ def test_the_command_shows_it_and_succeeds(
 ) -> None:
     _export(box, "A_KEY")
     config = box.project / "gateway.json"
-    config.write_text(
-        '{"mcpServers": {"mine": {"command": "uvx", "args": ["mcp-server-git"]}}}'
-    )
+    config.write_text(json.dumps({"mcpServers": {"mine": GIT}}))
     box.monkeypatch.setenv("PMCP_CONFIG", str(config))
-    box.monkeypatch.setenv("PMCP_GATEWAY_URL", "http://127.0.0.1:9/mcp")
-    args = argparse.Namespace(
-        log_level="error", project=box.project, timeout=0.1, config=None, policy=None
-    )
-    asyncio.run(cli.run_doctor(args))  # exits, if a check fails
-    lines = capsys.readouterr().out.splitlines()
-    [line] = [line for line in lines if "pmcp 9.0" in line]
-    assert line.startswith("[OK] coming in 9.0: ") and "A_KEY" in line
+    _run_doctor(box, "error")
+    lines = [
+        line for line in capsys.readouterr().out.splitlines() if "ported-k" in line
+    ]
+    assert lines[0] == "[OK] exported-keys: mine does not get A_KEY."
+    assert len(lines) == 2
 
 
-# --- the log ------------------------------------------------------------------------
+# --- the log and the answers to an agent ------------------------------------------
 
 
-def _gateway_log(box: Box, caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    async def scenario() -> str:
-        gateway = GatewayServer(project_root=box.project, cache_dir=box.home / "cache")
-        try:
-            await gateway.initialize()
-            tools = gateway._gateway_tools
-            await tools.refresh({})
-            answers = [await tools.health(), await tools.config_status()]
-            answers.append(await tools.connect_server({"server_name": "mine"}))
-            text = "".join(answer.model_dump_json() for answer in answers)
-            return f"{gateway._capability_summary}{text}"
-        finally:
-            await gateway.shutdown()
-
-    caplog.set_level(logging.DEBUG)
-    said = asyncio.run(asyncio.wait_for(scenario(), 60))
-    assert "pmcp 9.0" not in said and "A_KEY" not in said  # nothing for an agent
-    return [r for r in caplog.records if "pmcp 9.0" in r.getMessage()]
+def _said(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if "these exported keys" in r.getMessage()
+    ]
 
 
-def test_the_log_has_one_line_at_the_start(
+LEFT_OUT = (
+    "does not get these exported keys, which pmcp's catalog does not list for it: "
+    "A_KEY, B_KEY. "
+)
+PASS_ON = (
+    'If a server needs one, add "NAME": "${NAME}" to the env of its entry, in '
+    "~/.mcp.json for example."
+)
+
+
+def test_the_log_says_it_once_for_each_server(
     box: Box, caplog: pytest.LogCaptureFixture
 ) -> None:
     _export(box, "A_KEY", "B_KEY")
     box.config({"mine": GIT, "own": OWN})
-    [record] = _gateway_log(box, caplog)
-    text = record.getMessage()
-    assert record.levelno == logging.INFO
-    assert "will not get 2 of the variables exported here" in text
-    assert "`pmcp doctor`" in text and "_KEY" not in text
+    caplog.set_level(logging.INFO)
+    mine = {"server_name": "mine"}
+    box.run(
+        ("connect_server", mine),
+        ("restart_server", mine),
+        ("connect_server", {"server_name": "own"}),
+    )
+    assert _said(caplog) == [
+        (
+            logging.INFO,
+            f"Server 'mine' {LEFT_OUT}Most servers need none of them. {PASS_ON}",
+        )
+    ]
+
+
+@pytest.mark.parametrize("exported", [True, False])
+def test_a_start_that_fails_names_them_beside_the_error(
+    box: Box, caplog: pytest.LogCaptureFixture, exported: bool
+) -> None:
+    if exported:
+        _export(box, "A_KEY", "B_KEY")
+    program = box.project.parent / "bin" / "uvx"
+    program.write_text("#!/bin/sh\necho no login >&2\nexit 1\n")
+    box.config({"mine": GIT})
+    [answer, health] = box.run(
+        ("connect_server", {"server_name": "mine"}), ("health", None)
+    )
+    assert not answer.ok
+    [status] = [server for server in health.servers if server.name == "mine"]
+    for next_step in (answer.next_step, status.next_step):
+        assert next_step.endswith(f" {LEFT_OUT_NOTE}") is exported
+        assert "A_KEY" not in next_step
+    warned = [text for level, text in _said(caplog) if level == logging.WARNING]
+    assert warned == [f"Server 'mine' did not start. It {LEFT_OUT}{PASS_ON}"] * exported
 
 
 @pytest.mark.parametrize(
-    ("servers", "said"),
+    ("text", "exported", "said"),
     [
-        ({}, False),  # 90 servers that an agent could start
-        ({"own": OWN}, False),
-        ({"db": POSTGRES}, False),
-        ({"mine": _with(GIT, PGPASSWORD="${PGPASSWORD}")}, False),
-        ({"mine": GIT}, True),
+        ('password authentication failed for user "me"', True, True),
+        ("HTTP 401", True, True),
+        ("Missing API key", True, True),
+        ('relation "users" does not exist', True, False),
+        ("password authentication failed", False, False),
     ],
-    ids=["none", "own", "gets", "named", "loses"],
 )
-def test_the_log_has_a_line_when_doctor_has(
-    box: Box, caplog: pytest.LogCaptureFixture, servers: dict[str, Any], said: bool
+def test_a_tool_that_could_not_sign_in(
+    box: Box, text: str, exported: bool, said: bool
 ) -> None:
-    _export(box, "PGPASSWORD")
-    box.config(servers)
-    assert len(_gateway_log(box, caplog)) == int(said)
-    assert bool(_doctor(box)) is said
-
-
-def test_the_log_has_none_without_exported_keys(
-    box: Box, caplog: pytest.LogCaptureFixture
-) -> None:
+    """Most servers start without a login, and only their tools say that it lacks."""
+    if exported:
+        _export(box, "A_KEY")
     box.config({"mine": GIT})
-    assert _gateway_log(box, caplog) == []
-    assert env_store.exported_key_names() == set()
+
+    async def failed(*_: Any, **__: Any) -> Any:
+        content = [{"type": "text", "text": text}]
+        return TaskReply({"isError": True, "content": content}, None)
+
+    box.monkeypatch.setattr(ClientManager, "call_tool_with_task", failed)
+    answer = box.call("mine")
+    assert not answer.ok
+    assert answer.next_step == (LEFT_OUT_NOTE if said else None)
 
 
 def _broken_files(box: Box) -> None:
@@ -412,57 +569,22 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> Counter[str]:
     return Counter(said)
 
 
-@pytest.mark.parametrize("files", ["broken", "used"])
-def test_the_preview_repeats_no_line_of_the_start(
-    box: Box, caplog: pytest.LogCaptureFixture, files: str
-) -> None:
-    async def start() -> None:
-        gateway = GatewayServer(project_root=box.project, cache_dir=box.home / "cache")
-        try:
-            await gateway.initialize()
-        finally:
-            await gateway.shutdown()
-
-    def lines() -> Counter[str]:
-        begin_config_report_cycle()
-        caplog.clear()
-        asyncio.run(asyncio.wait_for(start(), 60))
-        said = [r for r in caplog.records if r.levelno >= logging.INFO]
-        return Counter(r.getMessage() for r in said if r.name.startswith("pmcp.config"))
-
-    if files == "broken":
-        _broken_files(box)
-    else:
-        _export(box, "A_KEY")
-        box.config({"mine": GIT}, autoStart=["postgres", "no-such"])
-        (box.project / ".env").write_text("POSTGRES_URL=postgresql://p.example/db\n")
-    caplog.set_level(logging.INFO)
-    with_it = lines()
-    assert files == "used" or with_it[REGISTRY] == 1
-    box.monkeypatch.setattr("pmcp.server.preview_in_use", lambda *_: NOTHING)
-    assert with_it == lines()
-
-
-def test_doctor_repeats_no_warning_for_the_preview(
+def test_doctor_repeats_no_warning_for_this(
     box: Box, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _broken_files(box)
-    box.monkeypatch.setenv("PMCP_GATEWAY_URL", "http://127.0.0.1:9/mcp")
-    args = argparse.Namespace(
-        log_level="info", project=box.project, timeout=0.1, config=None, policy=None
-    )
 
     def warnings() -> Counter[str]:
         begin_config_report_cycle()
         caplog.clear()
         with contextlib.suppress(SystemExit):
-            asyncio.run(cli.run_doctor(args))
+            _run_doctor(box, "info")
         return _warnings(caplog)
 
     with_it = warnings()
     assert with_it[REGISTRY] == 1
-    box.monkeypatch.setattr(cli, "collect_key_preview", lambda *_: [])
+    box.monkeypatch.setattr(cli, "collect_exported_keys", lambda *_: [])
     assert with_it == warnings()
     level = logging.getLogger("pmcp").level
-    collect_key_preview(box.project)
+    collect_exported_keys(box.project)
     assert not _warnings(caplog) and logging.getLogger("pmcp").level == level
