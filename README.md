@@ -2933,7 +2933,7 @@ A server is one of the catalog if it runs the package of a catalog entry, whatev
 and whatever its version, registry and arguments are: with `npx`, `npm exec`, `bunx`, `uvx` or
 `uv tool run`, also by a full path or after `cmd /c`. Every other server inherits what you export: one
 started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env … npx` or `sh -c`, a package from a
-git address, a program that you installed and start by its own name, a container or a script.
+git address or another URL, two packages in one command (`-p … -p …`), a program that you installed and start by its own name, a container or a script.
 
 For most people there is nothing to do. `pmcp doctor` says which keys of your shell a server that you use does
 not get, and the log says so once when the server starts, and again if the start fails. Look first at `dbt`,
@@ -2942,8 +2942,15 @@ keys those need. To pass one on, add a line to the `env` of the server's entry, 
 and run `gateway.refresh`:
 
 ```json
-{"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
+{"mcpServers": {"kubernetes": {"env": {
+  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
+  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
+  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
+}}}}
 ```
+
+A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
+export.
 
 An agent reads no names. If such a server does not start, or its tool answers that it has no login, the agent
 reads that there are some, and that `pmcp doctor` names them.

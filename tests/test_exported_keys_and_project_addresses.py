@@ -181,6 +181,7 @@ def test_a_projects_key_changes_nothing(box: Box) -> None:
         ("azure", ["AZURE_SUBSCRIPTION_ID"]),
         ("bigquery-toolbox", ["BIGQUERY_PROJECT"]),
         ("browserbase", ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"]),
+        ("google-drive", ["GDRIVE_CREDENTIALS_PATH"]),
         ("xero", ["XERO_CLIENT_ID"]),
     ],
 )

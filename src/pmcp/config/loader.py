@@ -2141,17 +2141,22 @@ def _left_out_hint(config: ResolvedServerConfig, names: Sequence[str]) -> str:
     )
 
 
-def report_failed_start(
-    config: ResolvedServerConfig, project_root: Path | None
-) -> None:
-    """Says in the log, beside the error, which exported keys the server did not get."""
-    if names := inherited_keys_left_out(config, project_root):
-        _report_unusable(
-            f"Server '{display_safe(config.name)}' did not start. It "
-            f"{_left_out_hint(config, names)}. {PASS_ONE_ON}",
-            config.name,
-            "did not start",
-        )
+def failed_start_hint(config: ResolvedServerConfig, project_root: Path | None) -> str:
+    """Which exported keys ``config`` does not get, for :func:`report_failed_start`.
+    ``""`` if it gets all. Names, no value."""
+    names = inherited_keys_left_out(config, project_root)
+    if not names:
+        return ""
+    return (
+        f"Server '{display_safe(config.name)}' did not start. It "
+        f"{_left_out_hint(config, names)}. {PASS_ONE_ON}"
+    )
+
+
+def report_failed_start(name: str, hint: str) -> None:
+    """Says ``hint`` in the log, beside the error of the server ``name``."""
+    if hint:
+        _report_unusable(hint, name, "did not start")
 
 
 def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:

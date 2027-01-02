@@ -23,7 +23,8 @@ It needs a step from you if a server uses a key that pmcp cannot know about. Tha
 server runs other programs or code with your settings:
 
 - `dbt`, if a profile reads a password from a variable of your own name,
-- `kubernetes`, if your cluster's login runs a program that reads a key, such as `AWS_SECRET_ACCESS_KEY`,
+- `kubernetes`, if your cluster's login runs a program that reads keys, such as `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY`,
 - `serena` and `browser-use`, if commands or code that they run need a key.
 
 Servers that are not in the catalog, and programs that you installed and start by their own name, inherit what
@@ -38,8 +39,15 @@ starts, and again beside the error if it does not start.
 run `gateway.refresh`. You can do so in 8.2.0 already:
 
 ```json
-{"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
+{"mcpServers": {"kubernetes": {"env": {
+  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
+  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
+  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
+}}}}
 ```
+
+A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
+export.
 
 - If a project's `.mcp.json` configures the server, write the line there and approve the file again. A file
   that you approved with such a line stays approved: the server gets what it got in 8.2.
@@ -244,7 +252,8 @@ lists for it: `postgres` gets `PGPASSWORD`. It needs a step from you only if it 
 cannot know about. That is most likely where the server runs other programs with your settings:
 
 - `dbt`, if a profile reads a password from a variable of your own name,
-- `kubernetes`, if your cluster's login runs a program that reads a key, such as `AWS_SECRET_ACCESS_KEY`,
+- `kubernetes`, if your cluster's login runs a program that reads keys, such as `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY`,
 - `serena` and `browser-use`, if commands or code that they run need a key.
 
 **How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. If a server
@@ -256,8 +265,15 @@ the number of variables at each start.
 **What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`:
 
 ```json
-{"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
+{"mcpServers": {"kubernetes": {"env": {
+  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
+  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
+  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
+}}}}
 ```
+
+A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
+export.
 
 This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`, unless another of the four
 servers above will lose it too: add it there as well, if that one needs it. You need no such line for a key

@@ -34,6 +34,7 @@ from pmcp.config.loader import (
     add_further_vars,
     catalog_key_lookup,
     consumer_source_kind,
+    failed_start_hint,
     has_further_vars,
     has_own_settings,
     project_decides,
@@ -42,6 +43,7 @@ from pmcp.config.loader import (
     missing_vars,
     var_hint,
     only_for_npx,
+    report_failed_start,
     withheld_at_start,
     withheld_keys,
 )
@@ -315,8 +317,17 @@ class InstallJob:
     # An npx server's answer to the `initialize` that the job sent: the request's
     # id and the line, for the client that adopts the process.
     answered: tuple[int, bytes] | None = field(default=None, repr=False)
+    # What the log says beside the error if its server does not start, and
+    # whether it was said (`config.loader.failed_start_hint`).
+    left_out: str = ""
+    keys_left_out: bool = False
     _monitor_task: asyncio.Task | None = field(default=None, repr=False)
     _handoff_deadline: asyncio.Task | None = field(default=None, repr=False)
+
+    def report_failed_start(self) -> None:
+        """Its process ended, or was ended, before its server was ready."""
+        report_failed_start(self.server_name, self.left_out)
+        self.keys_left_out = bool(self.left_out)
 
 
 class JobManager:
@@ -406,6 +417,9 @@ class JobManager:
             )
             cwd = npx_directory(
                 argv, None, child_env, _only_for_npx(server_config, project_root)
+            )
+            job.left_out = failed_start_hint(
+                _install_spawn_config(server_config, project_root), project_root
             )
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
@@ -641,6 +655,7 @@ class JobManager:
                                 job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
                                 if asked is not None:
                                     job.error += _NO_ANSWER
+                                job.report_failed_start()
                             return
 
                     if (
@@ -656,6 +671,7 @@ class JobManager:
                             job.error = (
                                 f"Not ready after {NPX_ANSWER_SECONDS:.0f}s{_NO_ANSWER}"
                             )
+                            job.report_failed_start()
                         return
 
                     # Process completed reads
@@ -727,6 +743,7 @@ class JobManager:
                 if reason:
                     job.error += f": {'; '.join(reason)}"
                 logger.error(f"Install job {job.id} failed: {job.error}")
+                job.report_failed_start()
 
         except asyncio.CancelledError:
             # Task was cancelled - clean up

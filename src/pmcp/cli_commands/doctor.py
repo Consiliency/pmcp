@@ -564,8 +564,8 @@ def collect_credential_diagnostics(
       answers ``credential_unavailable``, reason ``store_unreadable``);
     * a manifest runtime ``env_var`` (``API_TOKEN``) set in pmcp's environment
       from OUTSIDE pmcp and not a user-store name: pmcp strips only
-      user-store names and keys it loaded, so every server it starts
-      inherits that value;
+      user-store names and keys it loaded, so every server that is not in
+      its catalog inherits that value;
     * every ``op://`` value and every ``OP_*`` key in a server's own ``env``,
       by server and config source, and every credential lookup that answers
       with an ``op://`` value, by server and layer;
@@ -655,7 +655,8 @@ def collect_credential_diagnostics(
                 f"{'stored key' if env_var in stored_only else 'runtime variable'} of "
                 f"{', '.join(names)}) "
                 "is set in pmcp's environment from outside pmcp and is not a "
-                "user-store name, so every server pmcp starts inherits it. Store it "
+                "user-store name, so every server that is not in pmcp's catalog "
+                "inherits it. Store it "
                 "with `pmcp secrets set` and remove it from the launcher's "
                 "environment (EnvironmentFile=, a sourced file, the shell).",
             )

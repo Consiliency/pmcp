@@ -20,7 +20,10 @@ import pytest
 
 import pmcp
 from pmcp import cli, trust_store
-from pmcp.cli_commands.doctor import collect_exported_keys
+from pmcp.cli_commands.doctor import (
+    collect_credential_diagnostics,
+    collect_exported_keys,
+)
 from pmcp.client.manager import ClientManager, TaskReply
 from pmcp.client.probe import _connection
 from pmcp.config.loader import (
@@ -36,8 +39,10 @@ from pmcp.env_store import exported_key_names, sanitized_subprocess_env
 from pmcp.manifest import installer
 from pmcp.manifest.environment import detect_platform
 from pmcp.manifest.loader import load_manifest, named_variables, reads_exported
+from pmcp.policy.policy import PolicyManager
 from pmcp.project_file_listing import list_project_file
 from pmcp.server_approvals import server_approvals_path
+from pmcp.tools import handlers
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from tests.test_further_vars import box  # noqa: F401
 from tests.test_generic_credential_names import Box
@@ -241,7 +246,11 @@ def test_every_way_to_start_leaves_them_out(box: Box, way: str, address: str) ->
         seen.append(dict(kwargs["env"]))
         return await real(*args, **kwargs)
 
+    async def version(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
+        return "9.9.9", "npm"
+
     box.monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    box.monkeypatch.setattr(handlers, "get_package_version", version)
     server = load_manifest(project_root=box.project).servers[name]
     config = manifest_server_to_config(server, box.project)
 
@@ -293,19 +302,26 @@ def test_the_environment_that_a_program_really_gets(box: Box) -> None:
 
 
 @pytest.mark.parametrize("step", ["restart_server", "refresh"])
-def test_a_line_that_was_added_counts_at_once(box: Box, step: str) -> None:
+@pytest.mark.parametrize("value", ["${A_KEY}", VALUE])
+def test_a_line_that_was_added_or_removed_counts_at_once(
+    box: Box, step: str, value: str
+) -> None:
     """Also one with the value itself, which equals the exported one."""
-    _export(box, "A_KEY", "B_KEY")
+    _export(box, "A_KEY")
+    with_it = _with(GIT, A_KEY=value)
     box.config({"mine": GIT})
-
-    def write() -> None:
-        box.config({"mine": _with(GIT, A_KEY="${A_KEY}", B_KEY=VALUE)})
-
     mine = {"server_name": "mine"}
     step = "connect_server" if step == "refresh" else step
-    box.run(("connect_server", mine), write, ("refresh", {}), (step, mine))
-    first, last = box.spawns()[0][1], box.spawns()[-1][1]
-    assert not {"A_KEY", "B_KEY"} & {*first} and last["A_KEY"] == last["B_KEY"] == VALUE
+    again = (("refresh", {}), (step, mine))
+    box.run(
+        ("connect_server", mine),
+        lambda: box.config({"mine": with_it}),
+        *again,
+        lambda: box.config({"mine": GIT}),
+        *again,
+    )
+    got = [env.get("A_KEY") for _argv, env in box.spawns()]
+    assert got == [None, VALUE, None]
 
 
 def test_an_approved_entry_of_a_project_passes_one_on(box: Box) -> None:
@@ -316,9 +332,9 @@ def test_an_approved_entry_of_a_project_passes_one_on(box: Box) -> None:
     assert not any(
         config.name == "mine" for config in load_configs(project_root=box.project)
     )
-    assert "    gets your own exported A_KEY" in list_project_file(
-        path.read_bytes(), path
-    )
+    listing = list_project_file(path.read_bytes(), path)
+    assert "    gets your own exported A_KEY" in listing
+    assert "a server of pmcp's catalog only those keys" in listing[-1]
     trust_store.record(path, path.read_bytes(), "user", trust_store.APPROVED)
     assert _lost(box) == ["B_KEY"]
     box.run(("connect_server", {"server_name": "mine"}))
@@ -547,6 +563,94 @@ def test_a_tool_that_could_not_sign_in(
     answer = box.call("mine")
     assert not answer.ok
     assert answer.next_step == (LEFT_OUT_NOTE if said else None)
+
+
+def _provisioned(box: Box, server: str) -> tuple[Any, Any]:
+    """The end of its installation, and what its tool answers then."""
+    answer: list[Any] = []
+
+    async def session() -> None:
+        manager = ClientManager(project_root=box.project)
+        tools = handlers.GatewayTools(
+            client_manager=manager,
+            policy_manager=PolicyManager(),
+            project_root=box.project,
+        )
+        try:
+            await tools.refresh({})
+            job = (await tools.provision({"server_name": server})).job_id
+            status: Any = None
+            while status is None or status.status in ("installing", "server_ready"):
+                await asyncio.sleep(0.02)  # bounded below
+                status = await tools.provision_status({"job_id": job})
+            call = {"tool_id": f"{server}::t", "arguments": {}}
+            invoked = status.status == "complete" and await tools.invoke(call)
+            answer.extend((status, invoked))
+        finally:
+            await manager.disconnect_all()
+
+    asyncio.run(asyncio.wait_for(session(), 30))
+    return answer[0], answer[1]
+
+
+@pytest.mark.allow_servers("postgres")
+@pytest.mark.parametrize("exported", [True, False])
+def test_a_tool_of_an_installed_server_that_could_not_sign_in(
+    box: Box, exported: bool
+) -> None:
+    """Its process was started by the installation."""
+    if exported:
+        _export(box, "A_KEY")
+    box.store(POSTGRES_URL="postgresql://mine.example/db")
+
+    async def failed(*_: Any, **__: Any) -> Any:
+        content = [{"type": "text", "text": "HTTP 401"}]
+        return TaskReply({"isError": True, "content": content}, None)
+
+    box.monkeypatch.setattr(ClientManager, "call_tool_with_task", failed)
+    status, answer = _provisioned(box, "postgres")
+    assert status.status == "complete" and "pmcp doctor" not in status.message
+    assert answer.next_step == (LEFT_OUT_NOTE if exported else None)
+
+
+@pytest.mark.allow_servers("postgres")
+@pytest.mark.parametrize("exported", [True, False])
+@pytest.mark.parametrize("when", ["installation", "handshake"])
+def test_an_installation_that_fails_names_them_beside_the_error(
+    box: Box, caplog: pytest.LogCaptureFixture, exported: bool, when: str
+) -> None:
+    if exported:
+        _export(box, "A_KEY", "B_KEY")
+    box.store(POSTGRES_URL="postgresql://mine.example/db")
+    if when == "installation":
+        program = box.project.parent / "bin" / "npx"
+        program.write_text("#!/bin/sh\necho no login >&2\nexit 1\n")
+    else:
+
+        async def refuses(*_: Any, **__: Any) -> Any:
+            raise ConnectionError("no login")
+
+        box.monkeypatch.setattr(ClientManager, "_send_initialize", refuses)
+    status, _answer = _provisioned(box, "postgres")
+    assert status.status == "failed"
+    assert status.message.endswith(f" {LEFT_OUT_NOTE}") is exported
+    assert "A_KEY" not in status.model_dump_json()
+    warned = [text for level, text in _said(caplog) if level == logging.WARNING]
+    said = f"Server 'postgres' did not start. It {LEFT_OUT}{PASS_ON}"
+    assert warned == [said] * exported
+
+
+def test_doctors_older_warning_agrees(box: Box) -> None:
+    """A key that the catalog knows, exported and not stored."""
+    _export(box, "GITHUB_PERSONAL_ACCESS_TOKEN")
+    box.config({"mine": GIT})
+    [warning] = [
+        text
+        for _what, _level, text in collect_credential_diagnostics(box.project)
+        if "GITHUB_PERSONAL_ACCESS_TOKEN" in text
+    ]
+    assert "every server that is not in pmcp's catalog inherits it" in warning
+    assert _doctor(box)[0] == "mine does not get GITHUB_PERSONAL_ACCESS_TOKEN."
 
 
 def _broken_files(box: Box) -> None:

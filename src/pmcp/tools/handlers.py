@@ -72,9 +72,12 @@ from pmcp.client.manager import (
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
+    _ManagerAbandoned,
     _reserved_name,
     _retrieve_outcome,
     _spawned_group_pgid,
+    _StartDenied,
+    _StartSuperseded,
     _terminate_process_tree,
     next_lifecycle_request,
     parse_request_id,
@@ -1785,6 +1788,13 @@ class GatewayTools:
         withheld = withheld_beside_project(running, self._project_root)
         return WITHHELD_NOTE if withheld else None
 
+    @staticmethod
+    def _note_after_failed_start(started: Any) -> str:
+        """What an agent reads after the error of a start: of a server's status, or
+        of an installation's job."""
+        left_out = getattr(started, "keys_left_out", False) is True
+        return f" {LEFT_OUT_NOTE}" if left_out else ""
+
     def _left_out_keys_note(self, server_name: str, answer: Any) -> str | None:
         """What an agent reads if a tool's failed *answer* is about a login, and the
         server did not get every exported key."""
@@ -1830,8 +1840,7 @@ class GatewayTools:
                 f"--log-level debug, call {connect} again, then "
                 f"`pmcp logs --server {server_name}`."
             )
-            if getattr(status, "keys_left_out", False) is True:
-                next_step += f" {LEFT_OUT_NOTE}"
+            next_step += self._note_after_failed_start(status)
         return self._sanitize_error(Exception(status.last_error or "")), next_step
 
     def _start_needs_login(self, server_name: str) -> bool:
@@ -10014,13 +10023,14 @@ class GatewayTools:
                     job_error = job.error
 
             # For other statuses, return current state
+            note = self._note_after_failed_start(job)
             status_messages = {
                 "pending": f"Preparing to install '{job_server_name}'...",
                 "installing": f"Installing '{job_server_name}'... ({job_progress}%)",
                 "server_ready": f"Server '{job_server_name}' starting, connecting...",
                 "adopting": f"Server '{job_server_name}' connecting...",
-                "failed": f"Installation failed: {job_error}",
-                "timeout": f"Installation timed out: {job_error}",
+                "failed": f"Installation failed: {job_error}{note}",
+                "timeout": f"Installation timed out: {job_error}{note}",
             }
 
             return ProvisionJobStatus(
@@ -10083,12 +10093,14 @@ class GatewayTools:
             job.answered = None
             job.status = "failed"
             job.error = f"Server process exited before handoff{why}"
+            job.report_failed_start()
             return ProvisionJobStatus(
                 job_id=job_id,
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Server process for '{job_server_name}' exited unexpectedly{why}",
+                message=f"Server process for '{job_server_name}' exited unexpectedly{why}"
+                f"{self._note_after_failed_start(job)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
                 error=f"Process exited before handoff{why}",
@@ -10110,6 +10122,7 @@ class GatewayTools:
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
         refused: str | None = None
+        handed_over = False
         try:
             started: ServerConfig | None = getattr(job, "server_config", None)
             registered = started and started.entry_origin == "discovered"
@@ -10153,6 +10166,7 @@ class GatewayTools:
                 known["evidence"] = evidence
             if answered is not None:
                 known["answered"] = answered
+            handed_over = True
             await self._client_manager.adopt_process(
                 job_server_name, process, resolved_config, **known
             )
@@ -10228,6 +10242,9 @@ class GatewayTools:
                 kill_tree(process)  # its whole group (round 7)
             release(process)
             job.process = None
+            stopped = (_ManagerAbandoned, _StartDenied, _StartSuperseded)
+            if handed_over and not isinstance(e, stopped):
+                job.report_failed_start()
 
             return ProvisionJobStatus(
                 job_id=job_id,
@@ -10235,7 +10252,8 @@ class GatewayTools:
                 status="failed",
                 progress=job_progress,
                 message=f"Failed to connect to '{job_server_name}': "
-                f"{refused or self._sanitize_error(e)}",
+                f"{refused or self._sanitize_error(e)}"
+                f"{self._note_after_failed_start(job)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
                 error=refused or self._sanitize_error(e),

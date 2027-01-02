@@ -66,6 +66,7 @@ from pmcp.client.result_guard import (
 )
 from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
 from pmcp.config.loader import (
+    failed_start_hint,
     inherited_keys_left_out,
     make_tool_id,
     only_for_npx,
@@ -5348,11 +5349,7 @@ class ClientManager:
             self._remove_server_indexes(name)
 
         # Initialize status
-        status = ServerStatus(
-            name=name,
-            status=ServerStatusEnum.CONNECTING,
-            tool_count=0,
-        )
+        status = self._status_of_local_start(name, config)
         self._publish_start_status(name, status)
 
         if not isinstance(config.config, LocalMcpServerConfig):
@@ -5387,7 +5384,6 @@ class ClientManager:
         # A fresh dict per spawn: the resolved values go only into this
         # child's environment, never onto the config (plan 3.5).
         withheld = withheld_at_start(config, self._project_root)
-        status.keys_left_out = bool(inherited_keys_left_out(config, self._project_root))
         env = sanitized_subprocess_env(
             _secret_refs.apply_overlay(local_config.env, overlay),
             self._project_root,
@@ -5505,7 +5501,7 @@ class ClientManager:
             status.status = ServerStatusEnum.ERROR
             status.startup_phase = phase
             status.last_error = describe_exception(e)
-            report_failed_start(config, self._project_root)
+            report_failed_start(name, failed_start_hint(config, self._project_root))
             failure = e
             try:
                 if isinstance(e, (ConnectionError, TimeoutError)):
@@ -7608,6 +7604,18 @@ class ClientManager:
         self._remove_server_indexes(name)
         self._clients[name] = managed
 
+    def _status_of_local_start(
+        self, name: str, config: ResolvedServerConfig
+    ) -> ServerStatus:
+        """The status of a server whose process starts, or was started by its
+        installation."""
+        return ServerStatus(
+            name=name,
+            status=ServerStatusEnum.CONNECTING,
+            tool_count=0,
+            keys_left_out=bool(inherited_keys_left_out(config, self._project_root)),
+        )
+
     def _refuse_adoption_if_abandoned(self, name: str) -> None:
         # Adoption registers a client without going through `_connect_server`,
         # so it checks abandonment itself: nothing may register a client after
@@ -7692,11 +7700,7 @@ class ClientManager:
         self._remove_server_indexes(name)
 
         # Initialize status
-        status = ServerStatus(
-            name=name,
-            status=ServerStatusEnum.CONNECTING,
-            tool_count=0,
-        )
+        status = self._status_of_local_start(name, config)
         self._servers[name] = status
 
         managed = ManagedClient(
