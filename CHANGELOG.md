@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.2.0] - 2027-01-02
+
+### Upgrade notes
+
+Most people need to do nothing. This concerns you if the `env` of a local server has a line such as
+`"PGPASSWORD": "${PGPASSWORD}"`, which now passes on the variable that you exported, if you export a
+variable whose name ends in `_HEADERS`, `_PW` or `_CREDS` for a server whose address is in a project's
+`.env` or `.env.pmcp`, or that an agent registered, or if you use first-party Skills. Everyone else can
+upgrade without any step. From 9.0 on, a server of pmcp's catalog will get only the exported keys that
+are meant for it. Nothing of that changes now, and `pmcp doctor` names the variables that it is about.
+[MIGRATING.md](MIGRATING.md#upgrading-from-81-to-82) shows how to find these servers, what to do, how to
+prepare for 9.0, and the way back to 8.1.0. If you come from 8.0 or older, the
+[older guides](MIGRATING.md#which-guides-you-need-for-80) in it apply too.
+
+- **First-party Skills need the 8.2.0 manifest pin.** The pin changes with every release, this time without a change to the text of the packaged `gateway-health` skill. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `0686571e75586c3f17702f216ffee37da50911ff90c51f67168133659e3e477e`. With the old pin, `skills/list` is empty. [Steps](MIGRATING.md#what-to-do-for-82)
+
 ### Changed
 
 - **Exported variables with names that end in `_HEADERS`, `_PW` or `_CREDS` count as keys.** You are affected if you export one, such as `GRAFANA_EXTRA_HEADERS`, `OTEL_EXPORTER_OTLP_HEADERS`, `ANTHROPIC_CUSTOM_HEADERS` or `DB_PW`, and the server that reads it gets its address from a project's `.env` or `.env.pmcp`, or an agent registered it. Such a server does not inherit keys that you export, and now starts without these variables too. If you trust the address, write it in the `env` of the server's entry in the project's `.mcp.json` and approve that file, or export it; add a server that an agent registered to your own `~/.mcp.json`. For every other server nothing changes. [README](README.md#exported-keys-beside-a-projects-address), [steps](MIGRATING.md#more-exported-variables-count-as-a-key)
@@ -20,11 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `pmcp secrets check` no longer lists a setting such as `NODE_OPTIONS` as missing if an entry passes it on with `"NODE_OPTIONS": "${NODE_OPTIONS}"` and it is exported empty: the server gets it. An empty key is still missing. For an empty value of a variable that is not exported, the new `env_notes` says what to do.
-
-### Fixed
-
 - **`gateway.config_status` works again if `autoStart` names a server that pmcp does not know.** One such name, for example a misspelled one, made the whole status fail with a validation error. Now all entries come back. The one for this name has the source `auto_start`, and its `diagnostics` say that no server definition was found, as do those of the whole status. `gateway.health` and `gateway.get_startup_policy` did not have this problem.
+- `pmcp secrets check` no longer lists a setting such as `NODE_OPTIONS` as missing if an entry passes it on with `"NODE_OPTIONS": "${NODE_OPTIONS}"` and it is exported empty: the server gets it. An empty key is still missing. For an empty value of a variable that is not exported, the new `env_notes` says what to do.
 
 ## [8.1.0] - 2027-01-01
 
@@ -4015,7 +4028,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v8.1.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v8.2.0...HEAD
+[8.2.0]: https://github.com/Consiliency/pmcp/compare/v8.1.0...v8.2.0
 [8.1.0]: https://github.com/Consiliency/pmcp/compare/v8.0.0...v8.1.0
 [8.0.0]: https://github.com/Consiliency/pmcp/compare/v7.1.0...v8.0.0
 [7.1.0]: https://github.com/Consiliency/pmcp/compare/v7.0.0...v7.1.0
