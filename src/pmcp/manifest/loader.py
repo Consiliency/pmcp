@@ -350,9 +350,10 @@ class ServerConfig:
     # look like a key (``package_keys.looks_like_a_key``). pmcp does not look them
     # up or ask for them. They are no :func:`named_variables`, so beside an address
     # from a project's ``.env`` files they are withheld as others are. A ``*`` at
-    # the end stands for any rest. Nothing uses the list yet: it is for a coming
-    # limit on the exported keys that a server of the catalog inherits. Set by the
-    # manifest build from pmcp's SHIPPED file only, as ``risk`` is.
+    # the end stands for any rest. It changes nothing for a server yet: it is for
+    # the limit of 9.0 on the exported keys that a server of the catalog inherits,
+    # which ``key_preview`` announces. Set by the manifest build from pmcp's SHIPPED
+    # file only, as ``risk`` is.
     also_reads: list[str] = field(default_factory=list)
     # The exact client version this entry runs (Consiliency/pmcp#294). Set by
     # `version:` on an entry or by an overlay's `server_version:` patch, and
@@ -666,6 +667,15 @@ def named_variables(server: Any) -> set[str]:
     text = server.env_instructions or ""
     named = re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text)
     return {*child_credential_names(server), *server.further_vars, *named}
+
+
+def reads_exported(server: Any, name: str) -> bool:
+    """Does the program of the catalog's entry *server* read the exported variable
+    *name*: one of its :func:`named_variables` or of its ``also_reads``?"""
+    return name in named_variables(server) or any(
+        name.startswith(listed[:-1]) if listed.endswith("*") else name == listed
+        for listed in server.also_reads
+    )
 
 
 def _runs_package_of(line: list[str], command: str, args: list[str]) -> bool:

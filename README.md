@@ -1930,7 +1930,7 @@ These examples illustrate the servers available through the manifest.
 `.env.example` shows common keys; each server's own variable is its `env_var` in
 `src/pmcp/manifest/manifest.yaml`. Some servers read more variables, which the entry
 lists under `further_vars`: see [below](#servers-that-need-more-than-one-variable). `also_reads`
-names further keys that a server reads if you export them; that list changes nothing yet.
+names further keys that a server reads if you export them. It counts [from 9.0 on](#what-90-will-change-for-exported-keys).
 
 The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
@@ -2726,11 +2726,12 @@ still works but exposes it in `ps` output and shell history. `pmcp secrets check
 prints, as JSON, the keys your configured servers require and which are present.
 Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
 entry sets in its own `env` is not listed, unless it is empty and you did not export the
-variable, a `${NAME}`, or an `op://` reference that the entry does not ask pmcp to resolve.
+variable (`env_notes` then says what to do), a `${NAME}`, or an `op://` reference that the entry does not ask pmcp to resolve.
 A variable that an entry [passes on](#passing-on-an-exported-variable) is present only if
 it is exported in the shell in which you run the command and the server gets it: not if it is
 in your store too, or [beside a project's address](#exported-keys-beside-a-projects-address).
-`env_notes` says which `${NAME}` gives a server nothing, and what to do. Do not store such a
+An exported but empty one counts if its name is not that of a key, such as `NODE_OPTIONS`.
+`env_notes` also says which `${NAME}` gives a server nothing, and what to do. Do not store such a
 variable; if you did, export it and remove it from your store.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
@@ -2886,6 +2887,35 @@ starts the server and writes it nowhere. After you change an export, restart PMC
   were not there, also in your store.
 - A project's file may use it once you approved the file. `pmcp trust approve` lists it as
   "gets your own exported PGPASSWORD".
+
+#### What 9.0 will change for exported keys
+
+Today a server inherits every key that you export, with the exceptions above. From 9.0 on, a server of
+PMCP's catalog will get only the exported keys that are meant for it:
+
+- those that its catalog entry names, in `env_var`, `further_vars`, `also_reads` or its instructions, and
+- those that the `env` of its entry or an overlay names, also as
+  [`"NAME": "${NAME}"`](#passing-on-an-exported-variable).
+
+What counts as a key, and what every server gets all the same, is as
+[beside a project's address](#exported-keys-beside-a-projects-address): paths, proxies and the settings
+of the package managers stay, and so does every variable that does not look like a key.
+
+A server is one of the catalog if it runs the package of a catalog entry, whatever your entry is called
+and whatever its version, registry and arguments are: with `npx`, `npm exec`, `bunx`, `uvx` or
+`uv tool run`, also by a full path or after `cmd /c`. Nothing will change for a server that PMCP does not
+recognize in this way: one started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env … npx` or
+`sh -c`, a package from a git address, a program that you installed and start by its own name, a container
+or a script.
+
+`pmcp doctor` has one line, `coming in 9.0`, if a server that you use will lose a variable. It leaves out a
+variable that another server in use will still get because its catalog entry or its `env` names it: most
+likely that is the server that needs it. The line always names what `dbt`, `kubernetes`, `serena` and
+`browser-use` will lose, because they run other programs or code of yours, and PMCP cannot know which keys
+those need. First come the variables that begin like one of these servers' own, last those that the catalog
+lists for another server. A variable that only `npx` needs, for
+[a login line of your `~/.npmrc`](#exported-keys-beside-a-projects-address), is marked: `npx` will still
+get it. The gateway logs how many variables there are when it starts. For most people there is nothing to do.
 
 #### Servers that need more than one variable
 

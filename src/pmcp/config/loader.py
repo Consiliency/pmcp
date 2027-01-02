@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -2074,6 +2075,31 @@ def keys_beside_address(config: ResolvedServerConfig) -> list[str]:
     return sorted(exported_key_names() - passed)
 
 
+def keys_not_for_catalog_server(config: ResolvedServerConfig) -> list[str]:
+    """What a server of pmcp's catalog will not inherit from 9.0 on, whoever set its
+    address: the exported variables that look like a key and that neither the catalog
+    nor the ``env`` of its entry or of an overlay names. A line ``"A": "${A}"`` names
+    ``A``. Empty for a server that runs no package of the catalog.
+
+    No start uses it yet, only ``key_preview``. 9.0 withholds these beside what
+    :func:`withheld_beside_project` withholds, which stays as it is.
+    """
+    from pmcp.catalog_program import catalog_server_of
+    from pmcp.env_store import exported_key_names
+    from pmcp.manifest.loader import reads_exported
+
+    # One that an agent registered inherits no key at all.
+    catalogs = None if config.found else catalog_server_of(config)
+    if catalogs is None:
+        return []
+    named = _local_env(config) or {}
+    return sorted(
+        name
+        for name in exported_key_names()
+        if name not in named and not reads_exported(catalogs, name)
+    )
+
+
 def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
     """What the user reads about :func:`withheld_beside_project`: names, no value."""
     addresses = projects_addresses(config)
@@ -2098,19 +2124,24 @@ def withheld_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
 
 
 def _npx_hint(config: ResolvedServerConfig, withheld: Sequence[str]) -> str:
+    names = ", ".join(map(display_safe, npx_itself_gets(config, withheld)))
+    if not names:
+        return ""
+    return f". npx itself gets {names}, for a login line of your own npm settings"
+
+
+def npx_itself_gets(config: ResolvedServerConfig, withheld: Iterable[str]) -> list[str]:
+    """Which of the variables ``withheld`` from the process of ``config`` its npx gets
+    all the same, for its login."""
     from pmcp.env_store import sanitized_subprocess_env
     from pmcp.npx_start import npm_login
 
     local = config.config
     values = only_for_npx(config, withheld)
     if not values or not isinstance(local, LocalMcpServerConfig):
-        return ""
+        return []
     env = sanitized_subprocess_env(local.env, None)  # the root counts only if found
-    login = npm_login([local.command, *local.args], local.cwd, env, values)
-    if not login:
-        return ""
-    names = ", ".join(map(display_safe, login))
-    return f". npx itself gets {names}, for a login line of your own npm settings"
+    return [*npm_login([local.command, *local.args], local.cwd, env, values)]
 
 
 def only_for_npx(
@@ -4032,6 +4063,52 @@ def manifest_servers_in_use(
             legacy_auto_start=legacy_auto_start and server.name not in disabled,
         )
     }
+
+
+def turned_on(project_root: Path | None, custom_config_path: Path | None) -> set[str]:
+    """The names in ``autoStart``, without ``disableAutoStart``, and the provisioned."""
+    enabled = load_enabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    disabled = load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    return (enabled - disabled) | set(load_provisioned_registry())
+
+
+def servers_in_use(
+    configs: Sequence[ResolvedServerConfig],
+    servers: Mapping[str, "ManifestServerConfig"],
+    on: Collection[str],
+    project_root: Path | None,
+) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
+    """``configs``, and those of the catalog's ``servers`` without an entry there that
+    the user allowed or turned on (``on``: :func:`turned_on`) or a project
+    configures, and that have their key. Then why the others of these start nothing:
+    held, or a value cannot be read."""
+    from pmcp.env_store import CredentialUnavailableError
+    from pmcp.server_approvals import server_approvals
+
+    used = set(on)
+    with contextlib.suppress(Exception):  # an unreadable list allows nothing
+        used |= set(server_approvals(project_root=project_root))
+    found = list(configs)
+    failed: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        used |= {name for name, server in servers.items() if project_decides(server)}
+        for name in sorted(used & servers.keys() - {c.name for c in configs}):
+            try:
+                config = manifest_server_to_config(servers[name], project_root)
+            except CredentialUnavailableError as exc:
+                failed[name] = exc.reason
+                continue
+            key = servers[name].env_var
+            if key is None or key in (getattr(config.config, "env", None) or {}):
+                found.append(config)
+    failed |= {
+        c.name: c.credential_unavailable for c in found if c.credential_unavailable
+    }
+    return [config for config in found if config.name not in failed], failed
 
 
 def resolve_startup_configs(

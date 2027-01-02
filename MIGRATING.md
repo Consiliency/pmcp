@@ -12,7 +12,8 @@
   line of your `~/.npmrc` names an exported variable, such as `_authToken=${CI_JOB_TOKEN}`:
   [`npx` can sign in again](#npx-gets-the-login-that-your-npmrc-names), and you need not do anything.
 
-Everyone else can upgrade without any step.
+Everyone else can upgrade without any step. If you export keys, [see what 9.0 will
+change](#prepare-for-90) for them.
 
 ## `${NAME}` in `env` passes on an exported variable
 
@@ -90,10 +91,44 @@ the server: `npx` does not get the variable there. Nor does it get one that anot
 or an exported `npm_config_*` variable also names, such as in the address of `registry` or
 `https-proxy`: npm would give that setting to the server. Name the variable only in the login line.
 
-**How to verify.** In the project's directory, the line of `pmcp doctor` for the server ends with
+**How to verify.** In the project's directory, the line of `pmcp doctor` for the server contains
 `npx itself gets CI_JOB_TOKEN`. pmcp's log has the same line.
 
 **If you go back to 8.1,** use one of these two ways again.
+
+## Prepare for 9.0
+
+**Nothing changes in 8.2, and most people need to do nothing.** From 9.0 on, a server of pmcp's catalog
+will inherit only the exported keys that are meant for it, not every key that you export.
+
+**Am I affected?** You may be if you export keys where pmcp starts, and use a server that runs a package
+of the catalog, whatever your entry for it is called. Such a server still gets the keys that the catalog
+lists for it: `postgres` gets `PGPASSWORD`. It needs a step from you only if it uses a key that pmcp
+cannot know about. That is most likely where the server runs other programs with your settings:
+
+- `dbt`, if a profile reads a password from a variable of your own name,
+- `kubernetes`, if your cluster's login runs a program that reads a key, such as `AWS_SECRET_ACCESS_KEY`,
+- `serena` and `browser-use`, if commands or code that they run need a key.
+
+**How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. If a server
+that you use will lose one, there is a line `coming in 9.0` with the names of the servers and the
+variables, and it says which of these four servers to check. A variable that another server of yours will
+still get, because the catalog or its `env` names it, is listed only for these four. The gateway's log has
+the number of variables at each start.
+
+**What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`:
+
+```json
+{"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
+```
+
+This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`, unless another of the four
+servers above will lose it too: add it there as well, if that one needs it. You need no such line for a key
+that you stored with `pmcp secrets set`, which goes only to its own server already, nor for one that
+only a login line of your `~/.npmrc` needs: [`npx` itself gets it](#npx-gets-the-login-that-your-npmrc-names),
+and `pmcp doctor` says so. The
+[README](README.md#what-90-will-change-for-exported-keys) says which servers are meant and what counts as a
+key.
 
 # Upgrading from 8.0 to 8.1
 
