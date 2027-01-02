@@ -35,11 +35,12 @@ guides that you need before this one. You install once.
    variable that another of your servers still gets, and does not know some forms of `npx`: one after
    `env`, or with `-yq`, `--yes=true`, `--no-audit` or `--no-fund`.
 
-   `pmcp doctor` does not find the other two cases. Look for `GDRIVE_CREDENTIALS` if you use
-   `google-drive`, and for entries that start `npx` or `npm exec` without `-y` and without a version.
+   Do not rely on `pmcp doctor` for the other two cases. It can name `GDRIVE_CREDENTIALS` if you export it,
+   but not if it is stored or in a file. Look for it if you use `google-drive`, and for entries that start
+   `npx` or `npm exec` without `-y` and without a version.
 
 2. **Correct them** as the three sections below say. All of it works in 8.2.0 too, so you can do it before
-   the upgrade. Keep `GDRIVE_CREDENTIALS` until you have upgraded: 8.2.0 asks for it.
+   the upgrade. Keep `GDRIVE_CREDENTIALS` until you have upgraded, also in your files: 8.2.0 asks for it.
 
 3. **Install the new version** as [the guide for 8.0](#install-800) says, and restart the gateway. To
    stay on 8.x for now, pin `pmcp<9`. Check that `pmcp --version` prints `pmcp 9.0.0` or later.
@@ -112,8 +113,11 @@ file in its own folder. pmcp now asks for the name that the program reads, and n
 pmcp secrets set GDRIVE_CREDENTIALS_PATH --scope user
 ```
 
-If you export `GDRIVE_CREDENTIALS_PATH` already, there is nothing to do. 9.0.0 does not look for
-`GDRIVE_CREDENTIALS`, so you can remove it after the upgrade.
+If an entry, a project's `.mcp.json` or an overlay (as its `env_var`) has the old name, that is not enough.
+After the upgrade, write the new name there in place of the old one, and approve a project's file again.
+
+Otherwise, if you export `GDRIVE_CREDENTIALS_PATH` already, there is nothing to do. 9.0.0 itself does not
+look for `GDRIVE_CREDENTIALS`, so you can remove it after the upgrade.
 
 **How to verify.** A search in the server works. Without the path, pmcp does not start the server, and its
 answer names `GDRIVE_CREDENTIALS_PATH`.
@@ -175,8 +179,8 @@ you wrote in an entry: all of them work there too. These things are as before ag
 
 - A server of the catalog inherits every key that you export, within the limits of 8.2.0.
 - `google-drive` does not start without `GDRIVE_CREDENTIALS`, which can have any value, and a stored
-  `GDRIVE_CREDENTIALS_PATH` does not reach its program. Write both in its entry in `~/.mcp.json`, which works in
-  9.0.0 too:
+  `GDRIVE_CREDENTIALS_PATH` does not reach its program. Write both in its entry in `~/.mcp.json`, or in the
+  project's file if that has the entry, and approve that file again. This works in 9.0.0 too:
 
   ```json
   {"mcpServers": {"google-drive": {"env": {
@@ -478,15 +482,18 @@ entry, or if the project's files give the server only a key or an ID, such as
 **What changed.** Such a server starts without the exported variables that look like a key by their
 name, or that are a URL with a login in it. It may then fail to sign in. It still gets the variables
 that its catalog entry names, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings and
-those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes: it still inherits what you
-export, unless an agent registered it.
+those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes in 8.1 and 8.2:
+it still inherits what you export, unless an agent registered it. From 9.0 on, a server of the catalog gets
+[only the keys that are meant for it](#catalog-servers-inherit-only-their-own-exported-keys).
 
 **What to do.** Only if you trust the address, choose one:
 
 - For this project: write the address in the `env` of the server's entry in the project's
   `.mcp.json`, and run `pmcp trust approve` for that file. Or put the password in the address in
   `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can. A server with its address in
-  the project's entry gets the keys that you export, not those in your user store.
+  the project's entry gets the keys that you export, not those in your user store. From 9.0 on, a
+  server of the catalog also [needs a line](#catalog-servers-inherit-only-their-own-exported-keys) for
+  a key that it needs and that the catalog does not list for it.
 - For every project: export the address where pmcp starts, or store it:
 
   ```bash
