@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from pmcp import provision_gate
 from pmcp.catalog_program import catalog_server_of, catalog_server_run_by
 from pmcp.manifest.loader import ServerConfig, shipped_servers
 from pmcp.types import (
@@ -14,6 +15,7 @@ from pmcp.types import (
     RemoteMcpServerConfig,
     ResolvedServerConfig,
 )
+from pmcp.validation import unwrapped_argv
 
 LOCAL = {n: s for n, s in shipped_servers().items() if not s.url}
 NPM = {n: s for n, s in LOCAL.items() if s.command == "npx"}
@@ -76,6 +78,21 @@ def test_every_way_to_start_an_npm_package(name: str) -> None:
         ["npx", "--registry=https://x.example", "-p", package, "a-command"],
         ["npm", "exec", "--registry", "https://x.example", "--", package],
         ["npm", "--registry=https://x.example", "exec", package],
+        ["npx", "-yq", f"{package}@1.2.3"],
+        ["npx", "-yq", package, "its", "--own", "-p", "3"],
+        ["npx", "--yes=true", package, "--their", "own"],
+        ["npx", "-y", "--no-audit", "--no-fund", package, "x"],
+        ["npx", "--no-audit", "-y", package, "--their", "own"],
+        ["npx", "--no-fund", package, "--", "-p", "its"],
+        ["npx", "-yq", "-p", package, "a-command", "x"],
+        ["npx", "--no-audit", "--registry", "https://x.example", package],
+        ["npx", "--registry=https://x.example", "--no-fund", package],
+        ["npm", "exec", "-yq", "--no-audit", "--no-fund", "--", package, "--flag"],
+        ["npm", "--no-audit", "exec", "--yes=true", package],
+        ["cmd", "/c", "npx", "-yq", "--no-audit", package],
+        ["env", "npx", "-y", package],
+        ["env", "A=b", "B_2=x y=z", "npx", "-yq", f"{package}@1.2.3", "C=d"],
+        ["/usr/bin/env", "A=", "_b=c", "/usr/local/bin/npx", package],
     ]
     assert {" ".join(line): _run(line) for line in lines} == {
         " ".join(line): name for line in lines
@@ -148,7 +165,45 @@ def test_the_same_name_in_the_other_registry_is_another_package(name: str) -> No
         "uvx --unknown mcp-server-git",
         "uv run mcp-server-git",
         "uv run --with mcp-server-git mcp-server-git",
-        "env A=b npx -y @notionhq/notion-mcp-server",
+        # npx takes the package for the switch's value, and reads on.
+        "npx --no-audit @notionhq/notion-mcp-server -p other",
+        "npx -yq @notionhq/notion-mcp-server --package=other",
+        "npx -p @notionhq/notion-mcp-server --no-fund a-command -p other",
+        # Near to a switch that is read.
+        "npx -yqq @notionhq/notion-mcp-server",
+        "npx -yp @notionhq/notion-mcp-server",
+        "npx -yq=x @notionhq/notion-mcp-server",
+        "npx --yq @notionhq/notion-mcp-server",
+        "npx --yes=false @notionhq/notion-mcp-server",
+        "npx --yes=true -c @notionhq/notion-mcp-server",
+        "npx --no-audit=x @notionhq/notion-mcp-server",
+        "npx --audit=false @notionhq/notion-mcp-server",
+        "npx --no-fund true @notionhq/notion-mcp-server",
+        "npx --no-funds @notionhq/notion-mcp-server",
+        "npm exec --no-fund false @notionhq/notion-mcp-server",
+        "npx -yq",
+        "npx -yq another-package",
+        "bunx -yq @notionhq/notion-mcp-server",
+        "bunx --no-audit @notionhq/notion-mcp-server",
+        # Only NAME=value, and then npx.
+        "env -i npx -y @notionhq/notion-mcp-server",
+        "env -u A npx -y @notionhq/notion-mcp-server",
+        "env A=b -i npx -y @notionhq/notion-mcp-server",
+        "env -S npx @notionhq/notion-mcp-server",
+        "env -- npx @notionhq/notion-mcp-server",
+        "env A-B=c npx @notionhq/notion-mcp-server",
+        "env 1A=b npx @notionhq/notion-mcp-server",
+        "env =b npx @notionhq/notion-mcp-server",
+        "env A=b env C=d npx @notionhq/notion-mcp-server",
+        "env A=b sh -c npx @notionhq/notion-mcp-server",
+        "env A=b cmd /c npx @notionhq/notion-mcp-server",
+        "env A=b npx -y another-package",
+        "env A=b npm exec @notionhq/notion-mcp-server",
+        "env A=b uvx mcp-server-git",
+        "./env A=b npx @notionhq/notion-mcp-server",
+        "/home/me/bin/env npx @notionhq/notion-mcp-server",
+        "env A=b",
+        "env",
         "sh -c npx @notionhq/notion-mcp-server",
         "yarn dlx @notionhq/notion-mcp-server",
         "pipx run mcp-server-git",
@@ -162,6 +217,20 @@ def test_the_same_name_in_the_other_registry_is_another_package(name: str) -> No
 )
 def test_not_certain_is_no_server_of_the_catalog(line: str) -> None:
     assert _run(line.split()) is None
+
+
+@pytest.mark.parametrize("switch", ["-yq", "--yes=true", "--no-audit", "--no-fund"])
+def test_approvals_and_the_policy_do_not_read_them(switch: str) -> None:
+    """A wrong match there would allow something; here it only takes keys away."""
+    package = "@notionhq/notion-mcp-server@1.2.3"
+    assert _run(["npx", switch, package]) == "notion"
+    assert not provision_gate._runs_exactly([switch, package], package)
+    assert provision_gate._npx_options([switch, package], npm_exec=False)[2] == switch
+    assert not provision_gate.npx_only_package([switch, package])
+    line = ["A=b", "npx", "-y", package]
+    assert _run(["env", *line]) == "notion"
+    assert provision_gate._npm_command_specs("env", line) is None
+    assert unwrapped_argv(["env", *line]) == ["env", *line]
 
 
 def test_the_name_of_a_configured_server_does_not_count(

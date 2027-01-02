@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from pmcp.catalog_program import _package_run_by
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import _connection
 from pmcp.config.loader import (
@@ -658,6 +659,37 @@ async def test_real_npx_in_its_other_forms(
     seen = await _run(argv)
     assert (seen["from"], seen["cwd"]) == ("user", str(npm.project))
     assert npm.projects.requests == []
+
+
+@real
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["npx", "-yq", "srv", "x", "-p", "srv-other", "--help"],
+        ["npx", "--yes=true", "srv", "-p", "srv-other", "--help"],
+        ["npx", "-y", "--no-audit", "--no-fund", "srv", "x", "--help"],
+        ["npx", "--no-audit", "-y", "srv", "-p", "srv-other", "--help"],
+        ["env", "A=b", "npx", "-yq", "-p", "srv", "srv", "--help"],
+    ],
+)
+async def test_real_npx_runs_the_package_that_pmcp_reads(
+    npm: SimpleNamespace, argv: list[str]
+) -> None:
+    assert _package_run_by(argv[0], argv[1:]) == ("srv", False)
+    assert (await _run(argv))["from"] == "user"
+    assert not [path for path in npm.users.requests if "srv-other" in str(path)]
+
+
+@real
+async def test_real_npx_reads_on_behind_a_switch_that_it_does_not_know(
+    npm: SimpleNamespace,
+) -> None:
+    """So ``srv`` is a command of the other package, and pmcp does not read it."""
+    line = ["-y", "--no-audit", "srv", "-p", "srv-other"]
+    tools = GatewayTools.__new__(GatewayTools)
+    await tools._run_update_probe_command(["npx", *line], dict(os.environ))
+    assert [path for path in npm.users.requests if "srv-other" in str(path)]
+    assert _package_run_by("npx", line) is None
 
 
 @real

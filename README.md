@@ -2877,8 +2877,8 @@ catalog](#exported-keys-and-the-servers-of-the-catalog).
   `registry` or `https-proxy`, to what it starts. This needs npm's own `npx`, run by Node, and a
   server that `npx` fetches, without `cwd`, `--no-install`, `--prefix`, `--userconfig` or
   `--globalconfig`. It is not so on Windows, for the `npx` of a version manager
-  that starts another one (asdf, volta, the shims of mise), or if a project's `.pmcp/manifest.yaml`
-  configures the server. An approved entry in a project's `.mcp.json` counts only if its `command` is
+  that starts another one (asdf, volta, the shims of mise), for `npx` after `env`, or if a project's
+  `.pmcp/manifest.yaml` configures the server. An approved entry in a project's `.mcp.json` counts only if its `command` is
   `npx`, its `args` begin with `-y` and a package of PMCP's catalog, it has no `cwd`, and its `env` has
   only variables that the catalog lists for that package. Elsewhere, write the token itself into
   `~/.npmrc`, or export it as `NPM_TOKEN` and name that one. If you export `npm_config_userconfig`
@@ -2940,9 +2940,13 @@ not, as described there.
 
 A server is one of the catalog if it runs the package of a catalog entry, whatever your entry is called
 and whatever its version, registry and arguments are: with `npx`, `npm exec`, `bunx`, `uvx` or
-`uv tool run`, also by a full path or after `cmd /c`. Every other server inherits what you export: one
-started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env … npx` or `sh -c`, a package from a
+`uv tool run`, also by a full path or after `cmd /c`, and with `npx` after `env NAME=value` or
+`/usr/bin/env NAME=value`. A variable that is set there counts as one that the `env` of the entry names.
+Every other server inherits what you export: one
+started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env` with an option or `sh -c`, a package from a
 git address or another URL, two packages in one command (`-p … -p …`), a program that you installed and start by its own name, a container or a script.
+So does one whose command has an option of `npx` or `uvx` that PMCP does not know. Of `npx`, it knows `-y`,
+`-q`, `-yq`, `--yes=true`, `--no-audit`, `--no-fund`, `--registry` and a few more.
 
 For most people there is nothing to do. `pmcp doctor` says which keys of your shell a server that you use does
 not get, and the log says so once when the server starts, and again if the start fails. Look first at `dbt`,

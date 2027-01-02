@@ -35,7 +35,8 @@ they did before.
 
 **How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. A line
 `exported-keys` names the servers that you use and the variables that they do not get. In 8.2.0 the same
-command says it in advance, in a line `coming in 9.0`. The gateway's log names them once when such a server
+command says it in advance, in a line `coming in 9.0`, but not yet for an `npx` after `env` or with `-yq`,
+`--yes=true`, `--no-audit` or `--no-fund`. The gateway's log names them once when such a server
 starts, and again beside the error if it does not start.
 
 **What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`, and
@@ -58,7 +59,7 @@ export.
   [guide for 8.1](#exported-keys-beside-an-address-from-a-projects-env-files) says what to do there.
 - You need no line for a key that only a login line of your `~/.npmrc` needs: `npx` itself gets it, as
   [in 8.2](#npx-gets-the-login-that-your-npmrc-names), now for each catalog server that `npx` starts. Where that
-  does not work, such as on Windows or with `uvx`, export the login as `NPM_TOKEN` or in a setting of the
+  does not work, such as on Windows, with `uvx` or for `npx` after `env`, export the login as `NPM_TOKEN` or in a setting of the
   package manager, such as `UV_INDEX_..._PASSWORD`, or write it into that program's own file.
 
 **How to verify.** Connect the server and use one of its tools. The line of `pmcp doctor` no longer names the

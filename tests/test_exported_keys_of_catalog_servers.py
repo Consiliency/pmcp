@@ -111,6 +111,17 @@ def test_what_the_entry_names_stays(box: Box, env: dict[str, str]) -> None:
     assert _lost(box) == [n for n in ("A_KEY", "B_KEY", "PGPASSWORD") if n not in env]
 
 
+def test_what_env_sets_in_the_command_line_stays(box: Box) -> None:
+    """As a line of the entry's `env` does. Behind the command it is an argument."""
+    _export(box, "A_KEY", "B_KEY", "C_KEY")
+    line = ["A_KEY=x", "npx", *POSTGRES["args"], "B_KEY=x"]
+    box.config({"mine": {"command": "env", "args": line, "env": {"C_KEY": "y"}}})
+    assert _lost(box) == ["B_KEY"]
+    box.run(("connect_server", {"server_name": "mine"}))
+    child = box.child()
+    assert (child["A_KEY"], child["C_KEY"]) == ("x", "y") and "B_KEY" not in child
+
+
 def test_what_an_overlay_names_stays(box: Box) -> None:
     _export(box, "A_KEY", "B_KEY")
     box.config({"git": {"args": GIT["args"]}})

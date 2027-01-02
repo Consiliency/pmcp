@@ -2091,7 +2091,7 @@ def keys_not_for_catalog_server(config: ResolvedServerConfig) -> list[str]:
 
     Beside a project's address :func:`withheld_beside_project` has the stricter rule.
     """
-    from pmcp.catalog_program import catalog_server_of
+    from pmcp.catalog_program import catalog_server_of, set_by_env
     from pmcp.env_store import exported_key_names
     from pmcp.manifest.loader import reads_exported
 
@@ -2099,7 +2099,7 @@ def keys_not_for_catalog_server(config: ResolvedServerConfig) -> list[str]:
     catalogs = None if config.found else catalog_server_of(config)
     if catalogs is None:
         return []
-    named = _local_env(config) or {}
+    named = {*(_local_env(config) or {}), *set_by_env(config)}
     return sorted(
         name
         for name in exported_key_names()
