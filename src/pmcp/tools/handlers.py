@@ -4617,6 +4617,23 @@ class GatewayTools:
                 if config.auth_check_refused
             },
         }
+        # A name that only autoStart has gets an entry, and is not known.
+        undefined = {
+            name
+            for name, observation in observations.items()
+            if observation.startup_skip_reason
+            == StartupSkipReason.UNKNOWN_AUTO_START.value
+        }
+        policy = get_startup_policy(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
+            known_server_names=known_names - undefined,
+        )
+        undefined_messages = {
+            diagnostic.server_name: diagnostic.message
+            for diagnostic in policy.diagnostics
+            if diagnostic.code == "stale_auto_start"
+        }
         entries: list[EffectiveConfigEntry] = []
         for name in sorted(known_names):
             observation = observations.get(name)
@@ -4650,6 +4667,8 @@ class GatewayTools:
                 credential_reason = None
             if skip_reason:
                 diagnostics.append(skip_reason)
+            if name in undefined_messages:
+                diagnostics.append(undefined_messages[name])
             if observation and isinstance(observation.remedy, ServerOff):
                 diagnostics.append(observation.remedy)
             if skip_reason == StartupSkipReason.MISSING_AUTH.value and (
@@ -4671,7 +4690,7 @@ class GatewayTools:
                     status=status,
                     startup_policy=startup_policy,
                     startup_source=startup_source,
-                    source=cast(Any, source_name or startup_source),
+                    source=source_name or startup_source,
                     source_path=source_path,
                     startup_skip_reason=skip_reason,
                     startup_env_var=env_var,
@@ -4685,11 +4704,6 @@ class GatewayTools:
                     diagnostics=diagnostics,
                 )
             )
-        policy = get_startup_policy(
-            project_root=self._project_root,
-            custom_config_path=self._custom_config_path,
-            known_server_names=known_names,
-        )
         return ConfigStatusOutput(
             entries=entries,
             sources=[source.info() for source in config_sources],

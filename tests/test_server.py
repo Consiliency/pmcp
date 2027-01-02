@@ -13,6 +13,10 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.types import CallToolRequestParams, PaginatedRequestParams
 
+from pmcp.config.loader import (
+    build_startup_observation_snapshot,
+    resolve_startup_configs,
+)
 from pmcp.server import GatewayServer
 from pmcp.types import (
     PromptArgumentInfo,
@@ -308,6 +312,60 @@ class TestServerCreation:
             "gateway.disconnect_server",
             "gateway.restart_server",
         } <= set(names)
+
+    @pytest.mark.asyncio
+    async def test_status_tools_with_names_that_no_entry_defines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name in `autoStart`, and one in the list of installed servers."""
+        home, project = tmp_path / "home", tmp_path / "project"
+        (home / ".config" / "pmcp").mkdir(parents=True)
+        project.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        (home / ".config" / "pmcp" / "provisioned.json").write_text('{"gone": null}')
+        config = {
+            "autoStart": ["nobody", "svc"],
+            "disableAutoStart": ["nobody-off"],
+            "mcpServers": {"svc": {"command": "svc"}},
+        }
+        (home / ".mcp.json").write_text(json.dumps(config))
+        server = GatewayServer(project_root=project)
+        server._create_server()
+        assert server._server is not None
+        entry = server._server.get_request_handler("tools/call")
+        assert entry is not None
+
+        async def call(name: str) -> Any:
+            result = await entry.handler(
+                _make_ctx(), CallToolRequestParams(name=name, arguments={})
+            )
+            assert not result.is_error, result.content[0].text
+            return json.loads(result.content[0].text)
+
+        said = "nobody is listed in autoStart but no server definition was found"
+        status = await call("gateway.config_status")
+        entries = {e["name"]: e for e in status["entries"]}
+        nobody = entries["nobody"]
+        assert (nobody["source"], nobody["status"]) == ("auto_start", "offline")
+        assert nobody["startup_skip_reason"] == "unknown_auto_start"
+        assert nobody["diagnostics"] == ["unknown_auto_start", said]
+        assert not nobody["configured"] and not nobody["manifest"]
+        assert entries["svc"]["source"] == "user"
+        assert entries["svc"]["diagnostics"] == []
+        assert entries["gone"]["source"] == "provisioned"
+        assert entries["context7"]["source"] == "manifest"
+        policy = await call("gateway.get_startup_policy")
+        assert said in [d["message"] for d in policy["diagnostics"]]
+        assert said in status["diagnostics"]
+        # As the start of the gateway records it.
+        resolution = resolve_startup_configs([], enabled_auto_start={"nobody"})
+        server._gateway_tools.set_startup_observations(
+            build_startup_observation_snapshot(resolution)
+        )
+        health = await call("gateway.health")
+        row = {s["name"]: s for s in health["servers"]}["nobody"]
+        assert row["startup_source"] == "auto_start"
+        assert row["startup_skip_reason"] == "unknown_auto_start"
 
     @pytest.mark.asyncio
     async def test_conformance_config_and_lifecycle_tools_route_json(self) -> None:

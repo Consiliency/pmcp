@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A catalog entry can list `also_reads`: further keys that its server reads if you export them, such as `PGPASSWORD` for `postgres`. 37 entries have such a list. It changes nothing yet: pmcp does not look these keys up, and a server inherits what it did before. Only pmcp's own catalog can have the list; in a manifest overlay it is ignored, and the log says so.
 - **`npx` signs in with the login that your `~/.npmrc` takes from an exported variable, and the server does not get it.** With `//registry.example.com/:_authToken=${CI_JOB_TOKEN}`, a server beside an address from a project's `.env` files did not start in 8.1.0, because `npx` did not see the variable either. Now `npx` gets the exported variables that a login line of your own npm settings names, and passes them neither to the server nor to an install script of its package. A login line starts with `//`. npm gives most other settings to what it starts, so a variable that is also in one of them, such as in the address of `registry` or `https-proxy`, is not passed. The log and `pmcp doctor` say so. Not on Windows, not with an `npx` that is not npm's own program, such as that of asdf or volta, and not for a server that a project configures: these start as in 8.1.0. [README](README.md#exported-keys-beside-a-projects-address), [what to check](MIGRATING.md#npx-gets-the-login-that-your-npmrc-names)
 
+### Fixed
+
+- **`gateway.config_status` works again if `autoStart` names a server that pmcp does not know.** One such name, for example a misspelled one, made the whole status fail with a validation error. Now all entries come back. The one for this name has the source `auto_start`, and its `diagnostics` say that no server definition was found, as do those of the whole status. `gateway.health` and `gateway.get_startup_policy` did not have this problem.
+
 ## [8.1.0] - 2027-01-01
 
 ### Upgrade notes
