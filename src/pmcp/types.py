@@ -888,8 +888,8 @@ class ServerStatus(BaseModel):
     #: Where the last start of a local server failed; None when it did not, or
     #: was refused before it began (Consiliency/pmcp#302).
     startup_phase: StartupPhase | None = None
-    #: What to do when a remote server refused the connection. pmcp's own words,
-    #: set only where it raises `ConnectionRefused`.
+    #: What to do when a remote server refused the connection, or pmcp a start. pmcp's
+    #: own words, set only where it raises `ConnectionRefused` or gets `NpxStartError`.
     refusal_advice: str | None = None
     #: That refusal was HTTP 401 or 403: it asks for another login.
     login_refused: bool = False

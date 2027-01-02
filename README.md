@@ -2300,7 +2300,8 @@ your `~/.npmrc`. This is so for every server of the catalog, every server an age
 registered, and each entry without a `cwd` whose `command` is `npx` or `npm`, also
 behind `cmd /c`, and whose `args` have `-y` or name a version, such as
 `npx -y my-server` or `npx my-server@1.2.3`. It does not matter which file the entry is in.
-Not among them are an `npx` inside `bash -c` or behind `env`, and one with `--no-install`.
+Not among them are an `npx` inside `bash -c` or behind `env`, and one with `-c`
+(`--call`) or `--no-install`: these still run what the directory has of that name.
 npm 7 or newer is needed.
 
 **A name alone.** `npx my-server`, without `-y` and without a version, does not say

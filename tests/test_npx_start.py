@@ -6,6 +6,7 @@ loopback interface (`tests/npx_stand_in.py`), with a HOME and a cache of their o
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
@@ -19,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from pmcp import cli
 from pmcp.catalog_program import _package_run_by
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import _connection
@@ -166,7 +168,7 @@ def test_a_name_alone_is_not_looked_for_in_the_directory(
     assert npx_directory([*argv], None, env) == ROOT
     assert env["PMCP_START_DIRECTORY"] == str(sub)
     write_program(tmp_path / "node_modules" / ".bin" / "srv", "")
-    with pytest.raises(NpxStartError, match='Write "-y" before srv in its args'):
+    with pytest.raises(NpxStartError, match='write "-y" before the name'):
         npx_directory([*argv], None, {})
     # Where it is clear which one is meant, or who says so.
     assert npx_directory([*argv], str(sub), {}) == str(sub)
@@ -203,8 +205,9 @@ def test_what_npx_would_find_in_the_directory(
     with pytest.raises(NpxStartError) as refused:
         npx_directory(["npx", name], None, {})
     folder = str(tmp_path if above else sub)
-    assert str(refused.value).startswith(f"{folder} has a program or package {name} ")
-    assert f'"cwd": {json.dumps(folder)}' in str(refused.value)
+    assert str(refused.value).startswith(f"A folder here has its own {name}. ")
+    assert f'Write "-y" before {name} in ' in refused.value.advice
+    assert f'"cwd": {json.dumps(folder)} in the entry' in refused.value.advice
     assert npx_directory(["npx", "-y", name], None, {}) == ROOT
     assert npx_directory(["npx", "other"], None, {}) == ROOT
     # npx looks in that folder instead.
@@ -370,8 +373,9 @@ def test_a_package_of_the_directory_in_node_options_is_refused(
     assert npx_directory(["npx", "-y", "srv"], None, env) == ROOT
     for name in ("trace", "@scope/trace"):
         (tmp_path / "node_modules" / name).mkdir(parents=True)
-    with pytest.raises(NpxStartError, match='set "cwd" in the entry'):
+    with pytest.raises(NpxStartError, match='set "cwd" in the entry') as refused:
         npx_directory(["npx", "-y", "srv"], None, {"NODE_OPTIONS": own})
+    assert "full path of that package in NODE_OPTIONS" in refused.value.advice
 
 
 def test_the_version_check_looks_where_npx_is_started(
@@ -529,7 +533,78 @@ async def test_every_start_asks_which_program_is_meant(
         said = str(exc)
     assert seen == ([None] if projects else [])
     if start != "refresh":  # it logs that it failed
-        assert ('Write "-y" before srv' in said) is not projects, said
+        assert ('write "-y" before the name' in said) is not projects, said
+
+
+@pytest.mark.parametrize("name", ["srv", "@playwright/mcp", "@scope/" + "n" * 80])
+@pytest.mark.parametrize("length", [0, 90, 230])
+def test_what_the_user_reads_of_a_refused_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    length: int,
+) -> None:
+    """What to write is whole, and a folder that is not whole does not look so."""
+    home, folder = tmp_path / "home", tmp_path / "p"
+    home.mkdir()
+    while len(str(folder)) < length:
+        folder = folder / "a-folder-of-a-project"
+    write_program(folder / "node_modules" / ".bin" / name, "")
+    entry = {"command": "npx", "args": [name]}
+    (home / ".mcp.json").write_text(json.dumps({"mcpServers": {"playwright": entry}}))
+    for variable in ("PMCP_MANIFEST_PATH", "PMCP_CONFIG", "PMCP_POLICY"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("pmcp.client.manager.MAX_CONNECTION_RETRIES", 1)
+    monkeypatch.chdir(folder)
+
+    async def ask() -> tuple[Any, Any, Any]:
+        manager = ClientManager(project_root=folder)
+        tools = GatewayTools(
+            client_manager=manager, policy_manager=PolicyManager(), project_root=folder
+        )
+        try:
+            await tools.refresh({})
+            connected = await tools.connect_server({"server_name": "playwright"})
+            provisioned = await tools.provision({"server_name": "playwright"})
+            return connected, provisioned, await tools.health()
+        finally:
+            await manager.disconnect_all()
+
+    connected, provisioned, health = asyncio.run(ask())
+    (row,) = [row for row in health.servers if row.name == "playwright"]
+    whole = json.dumps(str(folder))
+    for answer in (connected, provisioned, row):
+        assert answer.next_step == (
+            f'Write "-y" before {name} in the args of its entry for the one from the '
+            f'registry or npm install -g, or set "cwd": {whole} in the entry for the '
+            "one in that folder. Run gateway.refresh. Then "
+            "gateway.connect_server(server_name='playwright')."
+        )
+
+    snapshot: dict[str, Any] | None = None
+
+    async def running(*_: Any, **__: Any) -> dict[str, Any] | None:
+        return snapshot
+
+    monkeypatch.setattr(cli, "_query_running_gateway_status", running)
+    flags = dict.fromkeys(("json", "pending", "verbose"), False)
+    args = argparse.Namespace(
+        probe=True, project=None, server=None, config=None, log_level="error", **flags
+    )
+    asyncio.run(cli.run_status(args))
+    probed = capsys.readouterr().out
+    snapshot = health.model_dump(mode="json")
+    asyncio.run(cli.run_status(args))
+    for text in (connected.errors[0], row.error, probed, capsys.readouterr().out):
+        said = text[text.index("A folder here has its own ") :].split("\n")[0]
+        assert 'write "-y" before the name for the one from the registry' in said
+        # The closing quote is there, so nothing was cut behind the message's back.
+        shown = re.search(r'set "cwd" to its full path: "(…?)([^"]*)"(?:\)|$)', said)
+        assert shown, said
+        assert str(folder).endswith(shown[2])
+        assert bool(shown[1]) is (shown[2] != str(folder))
 
 
 # --- the real npx ---------------------------------------------------------------
@@ -816,7 +891,7 @@ async def test_real_npx_with_a_name_that_the_project_has(
         npx, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60
     )
     assert json.loads(run.stdout.splitlines()[0])["from"] == "project"
-    with pytest.raises(NpxStartError, match="of its own"):
+    with pytest.raises(NpxStartError, match="has its own srv"):
         await _run(["npx", "srv", "--help"])
     assert npm.users.requests == []
     assert (await _run(["npx", "-y", "srv", "--help"]))["from"] == "user"

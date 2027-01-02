@@ -113,10 +113,17 @@ _CALL = frozenset({"-c", "--call"})
 _SETTINGS = _PREFIX | {"--globalconfig", "--userconfig"}
 #: A longer settings file or ``package.json`` counts as one that says nothing.
 _MAX_FILE = 1024 * 1024
+#: Of the name and the folder of a program together, in the text of a refusal.
+_SHOWN = 150
 
 
 class NpxStartError(OSError):
-    """The command cannot be started outside the directory. Says what to do."""
+    """The command cannot be started outside the directory. The text says what to do, and
+    so does ``advice``, for the next step that an answer names."""
+
+    def __init__(self, text: str, advice: str | None = None) -> None:
+        super().__init__(text)
+        self.advice = advice
 
 
 def _is_local(spec: str) -> bool:
@@ -263,6 +270,16 @@ def _has_program(directory: Path, name: str) -> bool:
     return isinstance(own, str) and name in (own, own.rpartition("/")[2])
 
 
+def _tail(text: str, limit: int) -> str:
+    """The end of a longer text, which then begins with an ellipsis."""
+    return text if len(text) <= limit else f"…{text[1 - limit :]}"
+
+
+def _in_quotes(path: str) -> str:
+    """As it is written in the entry."""
+    return display_safe(json.dumps(path, ensure_ascii=False))
+
+
 def _folder_of_program(names: list[str], start: Path) -> Path | None:
     """The home of the user if npx would run one of *names* from there, or ``None`` if it
     would find none. Raises :class:`NpxStartError` for any other folder."""
@@ -274,14 +291,18 @@ def _folder_of_program(names: list[str], start: Path) -> Path | None:
                 continue
             if is_home(directory):
                 return directory
-            folder = display_safe(directory)
-            as_json = display_safe(json.dumps(str(directory), ensure_ascii=False))
+            short = _tail(name, 60)
+            folder = _in_quotes(_tail(str(directory), _SHOWN - len(short)))
             raise NpxStartError(
-                f"{folder} has a program or package {name} of its own, and the entry "
-                f'does not say which one it means. Write "-y" before {name} in its args '
-                "for the package from the registry, or the one that you installed with "
-                f'npm install -g. To run the one in that folder, set "cwd": {as_json} '
-                "in the entry."
+                # A status shows 400 characters. So the folder is last, and in quotes:
+                # without the second one it is not whole.
+                f'A folder here has its own {short}. In the entry\'s args, write "-y" '
+                "before the name for the one from the registry or npm install -g. To run "
+                f'the folder\'s own, set "cwd" to its full path: {folder}',
+                f'Write "-y" before {name} in the args of its entry for the one from the '
+                'registry or npm install -g, or set "cwd": '
+                f"{_in_quotes(str(directory))} in the entry for the one in that folder. "
+                "Run gateway.refresh.",
             )
     return None
 
@@ -344,7 +365,10 @@ def _from_start(option: str, value: str, start: Path) -> str:
         raise NpxStartError(
             f"NODE_OPTIONS has {option} with a package that is installed in the "
             "directory pmcp runs in, where npx is not started. Write its full path "
-            'there, or set "cwd" in the entry of the server.'
+            'there, or set "cwd" in the entry of the server.',
+            "Write the full path of that package in NODE_OPTIONS, and restart pmcp if it "
+            'is exported there, or set "cwd" in the entry of the server. Run '
+            "gateway.refresh.",
         )
     return value
 

@@ -100,7 +100,7 @@ from pmcp.manifest.installer import (
     _render_install_argv,
     spawn_argv,
 )
-from pmcp.npx_start import npx_directory
+from pmcp.npx_start import NpxStartError, npx_directory
 from pmcp.parsing import load_json
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
@@ -5426,6 +5426,12 @@ class ClientManager:
                         **detached(),
                     )
                 )
+            except NpxStartError as e:
+                not_spawned = describe_exception(e)
+                if e.advice is not None:
+                    status.refusal_advice = sanitize_auth_diagnostic(
+                        e.advice, max_length=None
+                    )
             except (OSError, MissingApiKeyError) as e:
                 not_spawned = describe_exception(e)
         if process is None:
