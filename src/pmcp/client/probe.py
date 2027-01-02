@@ -405,7 +405,13 @@ async def _connection(
             env,
             project_root,
         )
-        cwd = npx_directory(argv, effective.cwd, env, only_for_npx(config, beside))
+        cwd = npx_directory(
+            argv,
+            effective.cwd,
+            env,
+            only_for_npx(config, beside),
+            config.of_project,
+        )
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *argv,

@@ -11,9 +11,13 @@ the root of the file system, the one directory it would look at in any case, and
 directory stays on the PATH, so its ``node`` runs the server, and npx no longer
 finds what the user installed with ``npm install -g``.
 
-Only a command that asks for a package of the registry is started this way: with
-``-y``, or with a version. ``npx my-server`` may mean the one that is installed in
-the directory, and ``npx ./my-server`` names it.
+This is so for a command that asks for a package of the registry: with ``-y``, or
+with a version. ``npx my-server`` says neither, and npx would run what the directory
+has of that name, whoever put it there. So it is started there too, unless the
+directory, or one above it, has such a program: then the entry has to say which one it
+means (:class:`NpxStartError`). Not so if that one is the user's home, or if a project's
+own file has the command. ``npx ./my-server`` and ``npx --no-install`` name what is in
+the directory, and are left alone.
 
 npm signs in to a registry with what the user's ``~/.npmrc`` says, and that may name
 an exported variable: ``//host/:_authToken=${CI_JOB_TOKEN}``. Where the server does not
@@ -34,10 +38,17 @@ import shutil
 import stat
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urljoin
 
-from pmcp.home_identity import optional_home_path
-from pmcp.provision_gate import _NPM_EXEC, _NPX_PACKAGE_OPTIONS, _NPX_SWITCHES
+from pmcp.display import display_safe
+from pmcp.home_identity import is_home, optional_home_path
+from pmcp.provision_gate import (
+    _NPM_EXEC,
+    _NPX_PACKAGE_OPTIONS,
+    _NPX_SWITCHES,
+    _NPX_VALUE_OPTIONS,
+)
 from pmcp.validation import (
     NPM_FILE_TYPE_RE,
     normalized_executable_name,
@@ -94,10 +105,13 @@ _NODE_PATHS = frozenset(
 
 #: ``${NAME}`` or ``${NAME?}``: what npm fills in, wherever it is in the file.
 _NAMED = re.compile(r"\$\{([^${}?]+)\??\}")
+#: A package by its name alone: not a version, an address or ``owner/repository``.
+_PACKAGE_NAME = re.compile(r"(?:@[\w.~-]+/)?[\w.~-]+")
+_CALL = frozenset({"-c", "--call"})
 #: They choose another settings file, which can be one of a project.
 _SETTINGS = _PREFIX | {"--globalconfig", "--userconfig"}
-#: A longer settings file counts as one that names nothing.
-_MAX_SETTINGS = 1024 * 1024
+#: A longer settings file or ``package.json`` counts as one that says nothing.
+_MAX_FILE = 1024 * 1024
 
 
 class NpxStartError(OSError):
@@ -125,12 +139,20 @@ def _has_version(spec: str) -> bool:
 def asks_the_registry(argv: list[str]) -> bool:
     """Is this an ``npx`` or ``npm exec`` that fetches what it names, rather than
     one that may be meant to run what the start directory has?"""
-    return _path_arguments(argv) is not None
+    command = _read(argv)
+    return command is not None and not command.unsure
 
 
-def _path_arguments(argv: list[str]) -> list[int] | None:
-    """Where *argv* has the path of an npm setting. ``None`` if it is not a command
-    as :func:`asks_the_registry` means."""
+class _Command(NamedTuple):
+    #: Where the arguments have the path of an npm setting.
+    paths: list[int]
+    #: What it names with neither ``-y`` nor a version: npx runs what is installed.
+    unsure: list[str]
+
+
+def _read(argv: list[str]) -> _Command | None:
+    """An ``npx`` or ``npm exec`` that may fetch what it names. ``None`` for another
+    command, and for one that names something in the directory."""
     command, *args = unwrapped_argv(argv) or [""]
     if os.path.dirname(command) and not os.path.isabs(command):
         return None  # `node_modules/.bin/npx`: a program of the directory
@@ -141,7 +163,8 @@ def _path_arguments(argv: list[str]) -> list[int] | None:
     first = len(argv) - len(args)
     paths: list[int] = []
     yes = False
-    versioned = False
+    versioned = calls = prefix = False
+    maybe: list[str] = []
     specs: list[str] = []
     words: list[str] = []
     index = 0
@@ -160,6 +183,7 @@ def _path_arguments(argv: list[str]) -> list[int] | None:
         # To npx, `-n` is an old option with a value, which it drops.
         if arg in _NO or option in _WORKSPACE or (arg == "-n" and name == "npm"):
             return None
+        calls = calls or option in _CALL
         if _YES.fullmatch(option):
             yes = True
         if arg in _NPX_SWITCHES:
@@ -175,6 +199,7 @@ def _path_arguments(argv: list[str]) -> list[int] | None:
         elif option in _PREFIX:
             if not os.path.isabs(value):
                 return None
+            prefix = True
         elif option in _PATHS:
             paths.append(first + index - 1)
         elif not joined and value:
@@ -182,6 +207,8 @@ def _path_arguments(argv: list[str]) -> list[int] | None:
             # knows. One with a version is taken for the package.
             if _is_local(value):
                 return None
+            if arg not in _NPX_VALUE_OPTIONS:
+                maybe.append(value)
             if _has_version(value):
                 versioned = True
                 if name == "npx":
@@ -193,7 +220,66 @@ def _path_arguments(argv: list[str]) -> list[int] | None:
     if any(_is_local(spec) for spec in specs):
         return None
     if yes or versioned or any(_has_version(spec) for spec in specs):
-        return paths
+        return _Command(paths, [])
+    names = [name for name in specs + maybe if _PACKAGE_NAME.fullmatch(name)]
+    if calls or not names:
+        return None
+    # With a prefix, npx looks there, and not in the directory.
+    return _Command(paths, [] if prefix else names)
+
+
+def _file_text(path: str) -> str | None:
+    """The text of a regular file that is not too long. ``None`` for any other."""
+    try:
+        # Not blocking: it may be a pipe.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            text = file.read(_MAX_FILE + 1)
+    except (OSError, ValueError):
+        return None
+    return text.decode("utf-8", "replace") if len(text) <= _MAX_FILE else None
+
+
+def _has_program(directory: Path, name: str) -> bool:
+    """Would npx, started in *directory*, run a program of this name from there? Also a
+    package of that name, whose program may be called something else."""
+    modules = directory / "node_modules"
+    if os.path.isfile(modules / ".bin" / name) or os.path.isdir(modules / name):
+        return True
+    try:
+        package = json.loads(_file_text(str(directory / "package.json")) or "")
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(package, dict):
+        return False
+    own, programs = package.get("name"), package.get("bin")
+    if isinstance(programs, dict) and name in programs:
+        return True
+    return isinstance(own, str) and name in (own, own.rpartition("/")[2])
+
+
+def _folder_of_program(names: list[str], start: Path) -> Path | None:
+    """The home of the user if npx would run one of *names* from there, or ``None`` if it
+    would find none. Raises :class:`NpxStartError` for any other folder."""
+    for directory in (start, *start.parents):
+        if directory == Path(start.anchor):
+            break  # npx finds that one in any case
+        for name in names:
+            if not _has_program(directory, name):
+                continue
+            if is_home(directory):
+                return directory
+            folder = display_safe(directory)
+            as_json = display_safe(json.dumps(str(directory), ensure_ascii=False))
+            raise NpxStartError(
+                f"{folder} has a program or package {name} of its own, and the entry "
+                f'does not say which one it means. Write "-y" before {name} in its args '
+                "for the package from the registry, or the one that you installed with "
+                f'npm install -g. To run the one in that folder, set "cwd": {as_json} '
+                "in the entry."
+            )
     return None
 
 
@@ -321,18 +407,7 @@ def _logins_in_users_settings(env: Mapping[str, str]) -> set[str]:
         path = str(optional_home_path(path[2:]) or "")
     if files or not all(map(os.path.isabs, [path, *others])):
         return set()
-    try:
-        # Not blocking: it may be a pipe.
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                return set()
-            text = file.read(_MAX_SETTINGS + 1)
-    except (OSError, ValueError):
-        return set()
-    if len(text) > _MAX_SETTINGS:
-        return set()
-    return _only_in_logins(text.decode("utf-8", "replace"))
+    return _only_in_logins(_file_text(path) or "")
 
 
 def _is_npms_own(command: str, env: Mapping[str, str]) -> bool:
@@ -360,7 +435,7 @@ def npm_login(
 ) -> dict[str, str]:
     """Which of the variables *withheld* from a server, which are not in *env*, its
     npx gets all the same: those that a login in the user's own npm settings names."""
-    if not withheld or cwd is not None or not asks_the_registry(argv):
+    if not withheld or cwd is not None or _read(argv) is None:
         return {}
     if any(argument.partition("=")[0] in _SETTINGS for argument in argv):
         return {}
@@ -380,30 +455,35 @@ def npx_directory(
     cwd: str | None,
     env: dict[str, str] | None = None,
     withheld: Mapping[str, str] | None = None,
+    of_project: bool = False,
 ) -> str | None:
     """The ``cwd`` to start *argv* with, for a server whose entry says *cwd*.
 
-    That is *cwd*, unless there is none and :func:`asks_the_registry`. Then it is
+    That is *cwd*, unless there is none and npx may fetch what *argv* names. Then it is
     the root of the file system, and *env*, the environment of this one child, gets
     what makes npx start the server in pmcp's own directory. The paths of npm
     settings that count from there are written in full, in *env* and in *argv*.
 
     Raises :class:`NpxStartError` if *env* has an option of Node that cannot be
-    followed from there.
+    followed from there, or if the directory has what *argv* names and nothing says
+    that the one of the registry is meant. Not if *of_project*: a project's own file,
+    which the user approved, has the command. That one runs in the directory, as does
+    any for which there is no *env*: it is only asked about, and not started.
 
     *withheld*: the variables that *env* lacks and that npx may have
     (``config.loader.only_for_npx``). It gets those of :func:`npm_login`.
     """
-    paths = None if cwd is not None else _path_arguments(argv)
-    if paths is None:
+    command = None if cwd is not None else _read(argv)
+    if command is None or (command.unsure and (of_project or env is None)):
         return cwd
     try:
         start = Path.cwd()
     except OSError:  # it was removed; npx says so itself
         return None
+    home = _folder_of_program(command.unsure, start) if command.unsure else None
     if env is not None:
         login = npm_login(argv, cwd, env, withheld or {})
-        for at in paths:
+        for at in command.paths:
             option, joined, value = "", "", argv[at]
             if value.startswith("--"):
                 option, joined, value = value.partition("=")
@@ -420,4 +500,4 @@ def npx_directory(
         env["NODE_OPTIONS"] = options
         if login:
             env["PMCP_START_NPM_LOGIN"] = json.dumps(login)
-    return start.anchor
+    return start.anchor if home is None else str(home)

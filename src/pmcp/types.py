@@ -741,6 +741,12 @@ class ResolvedServerConfig(BaseModel):
     #: An agent found and registered this server: its process inherits no key
     #: (``env_store.sanitized_subprocess_env``). Not serialized.
     found: bool = Field(default=False, exclude=True)
+
+    @property
+    def of_project(self) -> bool:
+        """Does a project's ``.mcp.json`` or overlay say what this server runs?"""
+        return self.source == "project" or self.project_decides
+
     #: The variable of the server's own key when an argument is ``${NAME}`` of it:
     #: the spawn puts the value there (``manifest.installer.spawn_argv``), and
     #: ``config.args`` keeps the name. Not serialized.

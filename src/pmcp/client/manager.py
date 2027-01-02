@@ -5402,7 +5402,11 @@ class ClientManager:
                     self._project_root,
                 )
                 cwd = npx_directory(
-                    argv, local_config.cwd, env, only_for_npx(config, withheld)
+                    argv,
+                    local_config.cwd,
+                    env,
+                    only_for_npx(config, withheld),
+                    config.of_project,
                 )
                 process = await spawn_owned(
                     lambda: asyncio.create_subprocess_exec(

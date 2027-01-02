@@ -2154,7 +2154,7 @@ def only_for_npx(
     which npm runs, and with which settings."""
     from pmcp.env_store import child_process_env, operator_managed_secret_keys
 
-    if config.source == "project" or config.project_decides or config.found:
+    if config.of_project or config.found:
         return {}
     left_out = {*operator_managed_secret_keys(), *config.withheld_env}
     env = child_process_env()

@@ -405,7 +405,11 @@ class JobManager:
                 project_root,
             )
             cwd = npx_directory(
-                argv, None, child_env, _only_for_npx(server_config, project_root)
+                argv,
+                None,
+                child_env,
+                _only_for_npx(server_config, project_root),
+                project_decides(server_config),
             )
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
@@ -1253,7 +1257,13 @@ async def install_server(
         argv = spawn_argv(
             install_cmd, key_argument(server_config, install_cmd), env, project_root
         )
-        cwd = npx_directory(argv, None, env, _only_for_npx(server_config, project_root))
+        cwd = npx_directory(
+            argv,
+            None,
+            env,
+            _only_for_npx(server_config, project_root),
+            project_decides(server_config),
+        )
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *argv,
@@ -1325,7 +1335,9 @@ async def verify_installation(
         )
         secrets = await resolve_install_secrets(server_config, project_root)
         env = build_install_child_env(server_config, project_root, secrets=secrets)
-        cwd = npx_directory(verify_cmd, None, env)
+        cwd = npx_directory(
+            verify_cmd, None, env, of_project=project_decides(server_config)
+        )
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *verify_cmd,

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING: `npx my-server`, without `-y` and without a version, no longer runs what the directory has of that name.** You are affected if your `~/.mcp.json` or your own manifest overlay has such an entry without a `cwd`, and you start pmcp in or below a directory with a program or package of that name, for example `npx tsx /path/to/server.ts` in a project that has `tsx`. pmcp does not start the server then, and the error says what to write: `-y` for the package from the registry or your `npm install -g`, or a `cwd` for the one in the folder. Elsewhere the server starts as with `-y`, and does not read the directory's `.npmrc` either. Nothing changes for an entry in a project's own `.mcp.json`, and for what is installed in your home directory itself. [README](README.md#adding-custom-servers), [what to do](MIGRATING.md#npx-needs--y-or-a-version-if-the-directory-has-that-program)
+
 ## [8.2.0] - 2027-01-02
 
 ### Upgrade notes
