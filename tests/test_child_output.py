@@ -776,20 +776,32 @@ def test_the_audit_backstop_passes_a_detached_spawn_from_pmcp_code(
 
 # --- round 6: the drain releases everything; groups are killed whole ---------------
 
+#: For a child's script: a file that a test waits for is there only with its whole
+#: text. What the test relies on after the wait has to come before it.
+_RECORD = textwrap.dedent(
+    """
+    import os
+    def record(out, name, pid):
+        path = os.path.join(out, name)
+        with open(path + ".tmp", "w") as handle:
+            handle.write(str(pid))
+        os.replace(path + ".tmp", path)
+    """
+)
+
 #: A child that starts a grandchild (recording its pid), optionally traps
 #: SIGINT (recording that it ran), and then waits.
-_FAMILY = textwrap.dedent(
+_FAMILY = _RECORD + textwrap.dedent(
     """
     import os, signal, subprocess, sys, time
     out = sys.argv[1]
     grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    with open(os.path.join(out, "grandchild"), "w") as handle:
-        handle.write(str(grandchild.pid))
     def trapped(signum, frame):
         with open(os.path.join(out, "trapped"), "w") as handle:
             handle.write("yes")
         sys.exit(130)
     signal.signal(signal.SIGINT, trapped)
+    record(out, "grandchild", grandchild.pid)
     time.sleep(60)
     """
 )
@@ -1042,7 +1054,7 @@ def test_a_child_reaped_behind_returncode_is_not_signalled_as_a_group(
 #: A leader that starts a grandchild holding its stdout and stderr, records
 #: the grandchild's pid, and exits at once: `communicate()` then waits for
 #: the grandchild and times out (round 7, grok F001 / codex F002).
-_LEADER_EXITS_FIRST = textwrap.dedent(
+_LEADER_EXITS_FIRST = _RECORD + textwrap.dedent(
     """
     import os, subprocess, sys
     out = sys.argv[1]
@@ -1050,8 +1062,7 @@ _LEADER_EXITS_FIRST = textwrap.dedent(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
     )
-    with open(os.path.join(out, "grandchild"), "w") as handle:
-        handle.write(str(grandchild.pid))
+    record(out, "grandchild", grandchild.pid)
     """
 )
 
@@ -1684,7 +1695,7 @@ async def test_windows_teardown_terminates_job_when_leader_already_exited(
     assert kernel32.calls.count("CloseHandle") >= 2  # the process's, then the job's
 
 
-_LEADER_STAYS = textwrap.dedent(
+_LEADER_STAYS = _RECORD + textwrap.dedent(
     """
     import os, subprocess, sys, time
     out = sys.argv[1]
@@ -1692,8 +1703,7 @@ _LEADER_STAYS = textwrap.dedent(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
     )
-    with open(os.path.join(out, "grandchild"), "w") as handle:
-        handle.write(str(grandchild.pid))
+    record(out, "grandchild", grandchild.pid)
     time.sleep(60)
     """
 )
@@ -1915,7 +1925,7 @@ def test_windows_npx_takes_nothing_from_the_directory_it_is_started_for(
     ]
 
 
-_WINDOWS_LEADER = textwrap.dedent(
+_WINDOWS_LEADER = _RECORD + textwrap.dedent(
     """
     import os, subprocess, sys, time
     out, stay = sys.argv[1], sys.argv[2] == "stay"
@@ -1923,8 +1933,7 @@ _WINDOWS_LEADER = textwrap.dedent(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
     )
-    with open(os.path.join(out, "grandchild"), "w") as handle:
-        handle.write(str(grandchild.pid))
+    record(out, "grandchild", grandchild.pid)
     if stay:
         time.sleep(60)
     """
@@ -2107,14 +2116,15 @@ async def test_the_group_watcher_never_waits_on_the_pipes(tmp_path: Path) -> Non
 
     script = tmp_path / "leader.py"
     script.write_text(
-        textwrap.dedent(
+        _RECORD
+        + textwrap.dedent(
             f"""
             import subprocess, sys
             child = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(60)"],
                 start_new_session=True,  # leaves the group, keeps the pipes
             )
-            open({str(tmp_path / "grandchild")!r}, "w").write(str(child.pid))
+            record({str(tmp_path)!r}, "grandchild", child.pid)
             """
         )
     )
@@ -3000,7 +3010,7 @@ def test_every_async_spawn_goes_through_spawn_owned() -> None:
     assert problems == []
 
 
-_FORKS_AT_ONCE = textwrap.dedent(
+_FORKS_AT_ONCE = _RECORD + textwrap.dedent(
     """
     import os, subprocess, sys, time
     out = sys.argv[1]
@@ -3008,8 +3018,8 @@ _FORKS_AT_ONCE = textwrap.dedent(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    open(os.path.join(out, "grandchild"), "w").write(str(child.pid))
-    open(os.path.join(out, "leader"), "w").write(str(os.getpid()))
+    record(out, "leader", os.getpid())
+    record(out, "grandchild", child.pid)
     time.sleep(60)
     """
 )
@@ -3466,13 +3476,13 @@ def _fake_installer(tmp_path: Path, finishes: bool) -> Path:
     bin_dir.mkdir()
     uv = bin_dir / "uv"
     uv.write_text(
-        f"#!{sys.executable}\n"
+        f"#!{sys.executable}\n{_RECORD}"
         "import os, subprocess, sys, time\n"
         f"out = {str(tmp_path)!r}\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
         "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        "open(os.path.join(out, 'grandchild'), 'w').write(str(child.pid))\n"
-        "open(os.path.join(out, 'installer'), 'w').write(str(os.getpid()))\n"
+        "record(out, 'installer', os.getpid())\n"
+        "record(out, 'grandchild', child.pid)\n"
         "print('installing', flush=True)\n"
         + (
             "time.sleep(1.5)\nchild.kill()\nopen(os.path.join(out, 'done'), 'w').close()\n"
@@ -3605,11 +3615,11 @@ def test_a_sigterm_during_an_async_subcommand_ends_its_children(
 
     script = tmp_path / "server.py"
     script.write_text(
-        "import os, subprocess, sys, time\n"
+        f"{_RECORD}import os, subprocess, sys, time\n"
         f"out = {str(tmp_path)!r}\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        "open(os.path.join(out, 'grandchild'), 'w').write(str(child.pid))\n"
-        "open(os.path.join(out, 'leader'), 'w').write(str(os.getpid()))\n"
+        "record(out, 'leader', os.getpid())\n"
+        "record(out, 'grandchild', child.pid)\n"
         "time.sleep(60)\n"
     )
 
@@ -3773,7 +3783,7 @@ _SECOND_SIGNAL = textwrap.dedent(
     """
 )
 
-_IGNORES_STOP_SIGNALS = textwrap.dedent(
+_IGNORES_STOP_SIGNALS = _RECORD + textwrap.dedent(
     """
     import os, signal, subprocess, sys, time
     out = sys.argv[1]
@@ -3783,10 +3793,8 @@ _IGNORES_STOP_SIGNALS = textwrap.dedent(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL,
     )
-    open(os.path.join(out, "child"), "w").write(str(os.getpid()))
-    with open(os.path.join(out, "grandchild.tmp"), "w") as handle:
-        handle.write(str(grandchild.pid))
-    os.rename(os.path.join(out, "grandchild.tmp"), os.path.join(out, "grandchild"))
+    record(out, "child", os.getpid())
+    record(out, "grandchild", grandchild.pid)
     time.sleep(60)
     """
 )

@@ -2829,7 +2829,12 @@ async def test_a_client_adopted_during_disconnect_all_is_not_left_running(
             disconnecting = asyncio.create_task(mgr.disconnect_all())
             await asyncio.wait_for(terminating.wait(), _HANG_GUARD_S)
             late = await _spawn_handover(late_pidfile)
-            await eventually(late_pidfile.exists, timeout=_HANG_GUARD_S)
+            await eventually(
+                lambda: (
+                    late_pidfile.exists() and len(late_pidfile.read_text().split()) == 2
+                ),
+                timeout=_HANG_GUARD_S,
+            )
             late_pids = [int(p) for p in late_pidfile.read_text().split()]
             adopting = asyncio.create_task(mgr.adopt_process("late", late, late_cfg))
             for _ in range(10):
@@ -2915,7 +2920,12 @@ async def test_an_adoption_waits_for_a_per_server_teardown(
             )
             await asyncio.wait_for(terminating.wait(), _HANG_GUARD_S)
             late = await _spawn_handover(late_pidfile)
-            await eventually(late_pidfile.exists, timeout=_HANG_GUARD_S)
+            await eventually(
+                lambda: (
+                    late_pidfile.exists() and len(late_pidfile.read_text().split()) == 2
+                ),
+                timeout=_HANG_GUARD_S,
+            )
             late_pids = [int(p) for p in late_pidfile.read_text().split()]
             adopting = asyncio.create_task(mgr.adopt_process("srv", late, cfg))
             for _ in range(10):
