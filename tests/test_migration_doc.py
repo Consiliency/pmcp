@@ -1897,6 +1897,34 @@ def test_the_newest_guide_leads_to_its_version_and_back() -> None:
     assert f"`pmcp {NEWEST}` or later" in guide
 
 
+def test_the_search_of_the_newest_guide_finds_each_way_to_write_the_line(
+    tmp_path: Path,
+) -> None:
+    command = re.search(r"^grep -nw .*?(?=\n```)", _newest_guide(), re.M | re.S)
+    assert command
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".pmcp").mkdir()
+    (tmp_path / ".mcp.json").write_text(
+        '{"env": {"A": "${A}"}}\n"DB_A": "${A}"\n"A": "${B}"\n"C": "x${C}"\n'
+    )
+    (tmp_path / ".claude" / ".mcp.json").write_text('"A" : "${A}",\n"A": "${A:-x}"\n')
+    (tmp_path / ".pmcp" / "manifest.yaml").write_text(
+        "A: '${A}'\nA: ${A}\nA: \"${A}\"\nx: {A: '${A}'}\nA: $A\n"
+    )
+    found = subprocess.run(
+        ["sh", "-c", command[0]],
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+    )
+    lines = [line.removeprefix(f"{tmp_path}/") for line in found.stdout.splitlines()]
+    assert [":".join(line.split(":")[:2]) for line in lines] == [
+        ".mcp.json:1",
+        ".claude/.mcp.json:1",
+        *(f".pmcp/manifest.yaml:{n}" for n in (1, 2, 3, 4)),
+    ]
+
+
 def test_the_guide_to_8_1_leads_to_the_newest_version_and_back() -> None:
     guide, changelog = _guide_8_1(), CHANGELOG.read_text(encoding="utf-8")
     dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)

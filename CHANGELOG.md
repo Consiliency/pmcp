@@ -14,9 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Most people need to do nothing. This concerns you if the `env` of a local server has a line such as
 `"PGPASSWORD": "${PGPASSWORD}"`, which now passes on the variable that you exported, if you export a
 variable whose name ends in `_HEADERS`, `_PW` or `_CREDS` for a server whose address is in a project's
-`.env` or `.env.pmcp`, or that an agent registered, or if you use first-party Skills. Everyone else can
-upgrade without any step. From 9.0 on, a server of pmcp's catalog will get only the exported keys that
-are meant for it. Nothing of that changes now, and `pmcp doctor` names the variables that it is about.
+`.env` or `.env.pmcp`, or that an agent registered, or if you use first-party Skills. If a script reads
+`ok` from `pmcp secrets check`: with such a line, and the variable only in your store, it was `true` in
+8.1.0 and is `false` now, because the server does not get the variable. Everyone else can upgrade
+without any step. From 9.0 on, a server of pmcp's catalog will get only the exported keys that are
+meant for it. Nothing of that changes now, and `pmcp doctor` names the variables that it is about.
 [MIGRATING.md](MIGRATING.md#upgrading-from-81-to-82) shows how to find these servers, what to do, how to
 prepare for 9.0, and the way back to 8.1.0. If you come from 8.0 or older, the
 [older guides](MIGRATING.md#which-guides-you-need-for-80) in it apply too.

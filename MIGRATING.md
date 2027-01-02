@@ -59,14 +59,22 @@ If anything blocks you, [roll back to 8.1.0](#rolling-back-to-810).
 **Am I affected?** You are if the `env` of a local server, or `server_env` or `extra_env` in a
 manifest overlay, has a line such as `"PGPASSWORD": "${PGPASSWORD}"`, with the same name on both
 sides. Up to 8.1 the server got this text. Now it gets the variable that you exported where pmcp
-starts, and nothing if you did not export it. This command finds such lines in your own files; give it
-a project's `.mcp.json` and `.pmcp/manifest.yaml` too:
+starts, and nothing if you did not export it. This command finds such lines in your own files:
 
 ```bash
-grep -n '\([A-Za-z_][A-Za-z0-9_]*\)"* *: *"*[$]{\1}' ~/.mcp.json ~/.pmcp/manifest.yaml
+grep -nw '\([A-Za-z_][A-Za-z0-9_]*\)[^A-Za-z0-9_$]*:[^A-Za-z0-9_$]*[$]{\1}' \
+  ~/.mcp.json ~/.claude/.mcp.json ~/.pmcp/manifest.yaml
 ```
 
+It says so if you do not have one of these files, which is no problem. Give it the other files that
+pmcp reads too: the one that you name with `-c` or `PMCP_CONFIG`, the one in `PMCP_MANIFEST_PATH`, and
+a project's `.mcp.json` and `.pmcp/manifest.yaml`.
+
 Lines under `headers`, and for the key of a catalog server, work as before.
+
+If a script reads `ok` from `pmcp secrets check`: with such a line, and the variable only in your store,
+it was `true` in 8.1.0 and is `false` now, because the server does not get the variable. `env_notes` in
+the same answer says what to do.
 
 **What to do.** Nothing, if the server is to have the variable. If it is not, write
 `"PGPASSWORD": ""`: without a line, a server inherits what you export. A project's file that you
