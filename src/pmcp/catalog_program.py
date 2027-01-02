@@ -28,6 +28,13 @@ if TYPE_CHECKING:
 
 #: Options of ``bunx`` that npx does not have. None takes a value.
 _BUNX_SWITCHES = frozenset({"--bun", "-b", "--verbose"})
+#: Further switches of npm that do not change which package runs. Only for this reading:
+#: what reads a command line for an approval or the policy takes none of them.
+_MORE_SWITCHES = frozenset({"-yq", "--yes=true", "--no-audit", "--no-fund"})
+#: ``env`` and what it may set before the command. Any other word, such as an option of
+#: its own, is not read.
+_ENV = frozenset({"env", "/usr/bin/env"})
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=.*", re.DOTALL)
 #: Programs that run a file or a command of the user's, from whichever package.
 _RUNS_ANOTHER = re.compile(
     r"(?:python|pypy)w?[\d.]*|node|nodejs|deno|bun|tsx|ts-node|env|cmd|powershell|pwsh"
@@ -49,11 +56,41 @@ def _as_npx(args: list[str]) -> list[str]:
     return [*options, *args[first:]]
 
 
-def _without_registry(args: list[str], npm_exec: bool) -> list[str]:
-    """The arguments of npx or npm without ``--registry URL``: another registry, such as
-    a company's mirror, has the package by the same name, as for an ``--index`` of uvx."""
+def _after_env(command: str, args: list[str]) -> tuple[list[str], list[str]]:
+    """The names that ``env NAME=value npx …`` sets, and the command line behind it. Any
+    other command line is returned as it is."""
+    names: list[str] = []
+    if command in _ENV:
+        for at, word in enumerate(args):
+            if (assignment := _ASSIGNMENT.fullmatch(word)) is None:
+                if normalized_executable_name(word) == "npx":
+                    return names, args[at:]
+                break
+            names.append(assignment[1])
+    return [], [command, *args]
+
+
+def _may_select_later(rest: list[str]) -> bool:
+    """Do options follow the first word of ``rest``? npx takes that word for the value of
+    a switch that it does not know itself, and so reads on: ``--no-audit pkg -p other``
+    runs a program of ``other``."""
+    first, second = [*rest, "", ""][:2]
+    return not first.startswith("-") and second.startswith("-") and second != "--"
+
+
+def _without_harmless(args: list[str], npm_exec: bool) -> list[str]:
+    """The arguments of npx or npm without what does not change which package runs: some
+    switches, and ``--registry URL``. Another registry, such as a company's mirror, has
+    the package by the same name, as for an ``--index`` of uvx."""
     while True:
         stopped = _npx_options(args, npm_exec=npm_exec)[2]
+        if stopped in _MORE_SWITCHES:
+            at = args.index(stopped)
+            known = npm_exec or stopped == "--yes=true"
+            if not known and _may_select_later(args[at + 1 :]):
+                return args
+            args = [*args[:at], *args[at + 1 :]]
+            continue
         name, joined, value = (stopped or "").partition("=")
         if stopped is None or name != "--registry":
             return args
@@ -68,12 +105,12 @@ def _without_registry(args: list[str], npm_exec: bool) -> list[str]:
 def _package_run_by(command: str, args: list[str]) -> tuple[str, bool] | None:
     """The one package whose program a command line runs, and whether it is a Python
     package. ``None`` if that is not certain."""
-    command, *args = unwrapped_argv([command, *args])
+    command, *args = unwrapped_argv(_after_env(command, args)[1])
     executable = normalized_executable_name(command)
     if executable == "bunx" or (executable == "bun" and args[:1] == ["x"]):
         command, args = "npx", _as_npx(args[executable == "bun" :])
     elif executable in ("npx", "npm"):
-        args = _without_registry(args, executable == "npm")
+        args = _without_harmless(args, executable == "npm")
     read = _npm_command_specs(command, args)
     if read is None:
         program = uv_tool_program(command, args)
@@ -112,6 +149,14 @@ def catalog_server_run_by(command: str, args: list[str]) -> ServerConfig | None:
         if server.command and _package_run_by(server.command, server.args) == package:
             return server
     return None
+
+
+def set_by_env(config: ResolvedServerConfig) -> list[str]:
+    """The variables that the command line of ``config`` sets, as its ``env`` does."""
+    run = config.config
+    if not isinstance(run, LocalMcpServerConfig):
+        return []
+    return _after_env(run.command, list(run.args))[0]
 
 
 def catalog_server_of(config: ResolvedServerConfig) -> ServerConfig | None:
