@@ -7,13 +7,50 @@ only if** one of these is true:
 - you export keys where pmcp starts, and such a server uses one that the catalog does not list for it:
   [pass it on](#catalog-servers-inherit-only-their-own-exported-keys),
 - you use `google-drive` with `GDRIVE_CREDENTIALS`:
-  [its variable has another name](#google-drive-uses-gdrive_credentials_path), or
+  [its variable has another name](#google-drive-uses-gdrive_credentials_path),
 - an entry in your `~/.mcp.json` or your own manifest overlay runs `npx my-server` or
   `npm exec my-server`, without `-y` and without a version:
-  [npx may need one](#npx-needs--y-or-a-version-if-the-directory-has-that-program).
+  [npx may need one](#npx-needs--y-or-a-version-if-the-directory-has-that-program), or
+- you use first-party Skills: [step 4](#what-to-do-for-90).
 
-Everyone else can upgrade without any step. If you run 8.1 or older, read the
-[guide for 8.2](#upgrading-from-81-to-82) too, which leads to the older ones.
+Everyone else can upgrade without any step. The [CHANGELOG](CHANGELOG.md) has every change. If you run
+8.1 or older, start with the table in [the guide for 8.0](#which-guides-you-need-for-80): it names the
+guides that you need before this one. You install once.
+
+## What to do for 9.0
+
+1. **See what concerns you.** Run the new version once, without installing it, in the directory in which
+   you start pmcp and in each project that configures servers. The same variables have to be exported
+   there as for the gateway:
+
+   ```bash
+   uvx --python 3.12 pmcp@9.0.0 doctor
+   ```
+
+   If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before the command.
+
+   Lines with `exported-keys` name the servers that you use and the exported variables that they do not
+   get. Whether a server needs one of them, only you know; in most cases it does not. If 8.2.0 is
+   installed, its own `pmcp doctor` says this in advance, in a line `coming in 9.0`. It leaves out a
+   variable that another of your servers still gets, and does not know some forms of `npx`: one after
+   `env`, or with `-yq`, `--yes=true`, `--no-audit` or `--no-fund`.
+
+   Do not rely on `pmcp doctor` for the other two cases. It can name `GDRIVE_CREDENTIALS` if you export it,
+   but not if it is stored or in a file. Look for it if you use `google-drive`, and for entries that start
+   `npx` or `npm exec` without `-y` and without a version.
+
+2. **Correct them** as the three sections below say. All of it works in 8.2.0 too, so you can do it before
+   the upgrade. Keep `GDRIVE_CREDENTIALS` until you have upgraded, also in your files: 8.2.0 asks for it.
+
+3. **Install the new version** as [the guide for 8.0](#install-800) says, and restart the gateway. To
+   stay on 8.x for now, pin `pmcp<9`. Check that `pmcp --version` prints `pmcp 9.0.0` or later.
+
+4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
+   release. The text of the packaged `gateway-health` skill is the same as in 8.2.0. Review the files,
+   then [print the pin and export it](#first-party-skills-need-the-800-manifest-pin). For 9.0.0 it is
+   `64f3c8d2bb967daf564ac7573d3ff3eaf35d9a3b34f5ebb4fa8c24d956d80954`.
+
+If anything blocks you, [roll back to 8.2.0](#rolling-back-to-820).
 
 ## Catalog servers inherit only their own exported keys
 
@@ -33,11 +70,8 @@ server runs other programs or code with your settings:
 Servers that are not in the catalog, and programs that you installed and start by their own name, inherit what
 they did before.
 
-**How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. A line
-`exported-keys` names the servers that you use and the variables that they do not get. In 8.2.0 the same
-command says it in advance, in a line `coming in 9.0`, but not yet for an `npx` after `env` or with `-yq`,
-`--yes=true`, `--no-audit` or `--no-fund`. The gateway's log names them once when such a server
-starts, and again beside the error if it does not start.
+**How to see it.** `pmcp doctor` has the names, as [step 1](#what-to-do-for-90) says. The gateway's log has
+them too: once when such a server starts, and again beside the error if it does not start.
 
 **What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`, and
 run `gateway.refresh`. You can do so in 8.2.0 already:
@@ -59,8 +93,9 @@ export.
   [guide for 8.1](#exported-keys-beside-an-address-from-a-projects-env-files) says what to do there.
 - You need no line for a key that only a login line of your `~/.npmrc` needs: `npx` itself gets it, as
   [in 8.2](#npx-gets-the-login-that-your-npmrc-names), now for each catalog server that `npx` starts. Where that
-  does not work, such as on Windows, with `uvx` or for `npx` after `env`, export the login as `NPM_TOKEN` or in a setting of the
-  package manager, such as `UV_INDEX_..._PASSWORD`, or write it into that program's own file.
+  does not work, such as on Windows, with `uvx` or for `npx` after `env`, export the login as
+  `NPM_TOKEN` or in a setting of the package manager, such as `UV_INDEX_..._PASSWORD`, or write it into
+  that program's own file.
 
 **How to verify.** Connect the server and use one of its tools. The line of `pmcp doctor` no longer names the
 variable for this server. The [README](README.md#exported-keys-and-the-servers-of-the-catalog) has the exact
@@ -78,9 +113,14 @@ file in its own folder. pmcp now asks for the name that the program reads, and n
 pmcp secrets set GDRIVE_CREDENTIALS_PATH --scope user
 ```
 
-If you export `GDRIVE_CREDENTIALS_PATH` already, there is nothing to do.
+If an entry, a project's `.mcp.json` or an overlay (as its `env_var`) has the old name, that is not enough.
+After the upgrade, write the new name there in place of the old one, and approve a project's file again.
 
-**How to verify.** `pmcp secrets check` does not list the variable as missing, and a search in the server works.
+Otherwise, if you export `GDRIVE_CREDENTIALS_PATH` already, there is nothing to do. 9.0.0 itself does not
+look for `GDRIVE_CREDENTIALS`, so you can remove it after the upgrade.
+
+**How to verify.** A search in the server works. Without the path, pmcp does not start the server, and its
+answer names `GDRIVE_CREDENTIALS_PATH`.
 
 ## npx needs `-y` or a version if the directory has that program
 
@@ -130,11 +170,28 @@ systemctl --user restart pmcp
 pmcp --version
 ```
 
-Each server then inherits every key that you export, as before. Lines such as
-`"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"` can stay: they work there too. For `google-drive`, set
-`GDRIVE_CREDENTIALS` as well, to any value: 8.2.0 does not start the server without it.
+Where a client or service runs `uvx` with a later version, write `uvx --python 3.12 pmcp@8.2.0` and
+restart it. With `uv tool`, that version then stays pinned. To upgrade again, run
+`uv tool install --force --python 3.12 pmcp`.
 
-A `-y` or `cwd` that you wrote in an entry can stay: both work there too.
+Lines such as `"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"` can stay, and so can a `-y` or `cwd` that
+you wrote in an entry: all of them work there too. These things are as before again:
+
+- A server of the catalog inherits every key that you export, within the limits of 8.2.0.
+- `google-drive` does not start without `GDRIVE_CREDENTIALS`, which can have any value, and a stored
+  `GDRIVE_CREDENTIALS_PATH` does not reach its program. Write both in its entry in `~/.mcp.json`, or in the
+  project's file if that has the entry, and approve that file again. This works in 9.0.0 too:
+
+  ```json
+  {"mcpServers": {"google-drive": {"env": {
+    "GDRIVE_CREDENTIALS_PATH": "/full/path/to/credentials.json",
+    "GDRIVE_CREDENTIALS": "unused"
+  }}}}
+  ```
+- `npx my-server` runs what the directory has of that name.
+- 8.2.0 has its own Skills pin,
+  `0686571e75586c3f17702f216ffee37da50911ff90c51f67168133659e3e477e`.
+
 
 # Upgrading from 8.1 to 8.2
 
@@ -153,9 +210,11 @@ these is true:
   [`npx` can sign in again](#npx-gets-the-login-that-your-npmrc-names), and you need not do anything, or
 - you use first-party Skills: [step 4](#what-to-do-for-82).
 
-Everyone else can upgrade without any step. If you export keys, [see what 9.0 will
-change](#prepare-for-90) for them. The [CHANGELOG](CHANGELOG.md) has every change. If you run an
+Everyone else can upgrade without any step. The [CHANGELOG](CHANGELOG.md) has every change. If you run an
 older version, start with the table in [the guide for 8.0](#which-guides-you-need-for-80).
+
+**The commands in this guide now use 9.0.0 or later.** So do steps 1 and 2 here, and then follow the
+[guide for 9.0](#what-to-do-for-90), which has one more limit for the keys that you export. You install once.
 
 ## What to do for 8.2
 
@@ -164,18 +223,18 @@ older version, start with the table in [the guide for 8.0](#which-guides-you-nee
    project that has a `.env` or `.env.pmcp`, or configures servers:
 
    ```bash
-   uvx --python 3.12 pmcp@8.2.0 doctor
-   uvx --python 3.12 pmcp@8.2.0 secrets check
+   uvx --python 3.12 pmcp@9.0.0 doctor
+   uvx --python 3.12 pmcp@9.0.0 secrets check
    ```
 
    If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before each command.
 
    A line of the first with `from the environment, because a project's .env files set` names a server
-   and the exported variables that it does not get. In 8.2.0 these can be more. A line `coming in 9.0`
-   [needs no step now](#prepare-for-90). The second says under `env_notes` which `${NAME}` in an `env`
-   pmcp does not fill in, and why. Both look at the variables of your shell, not at those of the
-   gateway's service. If only the service exports a variable, put it before each command too, such as
-   `DB_PW=x`.
+   and the exported variables that it does not get. Since 8.2.0 these can be more. Lines with
+   `exported-keys` are about [the change in 9.0](#catalog-servers-inherit-only-their-own-exported-keys).
+   The second says under `env_notes` which `${NAME}` in an `env` pmcp does not fill in, and why.
+   Both look at the variables of your shell, not at those of the gateway's service. If only the service
+   exports a variable, put it before each command too, such as `DB_PW=x`.
 
 2. **Correct them** as the sections below say. Another place for an address, an entry of your own for
    a server that an agent registered, and a line such as `"PGPASSWORD": ""` work on 8.1.0 too, so you
@@ -188,7 +247,8 @@ older version, start with the table in [the guide for 8.0](#which-guides-you-nee
 4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
    release. The text of the packaged `gateway-health` skill is the same as in 8.1.0. Review the files,
    then [print the pin and export it](#first-party-skills-need-the-800-manifest-pin). For 8.2.0 it is
-   `0686571e75586c3f17702f216ffee37da50911ff90c51f67168133659e3e477e`.
+   `0686571e75586c3f17702f216ffee37da50911ff90c51f67168133659e3e477e`. 9.0.0 has
+   [another one](#what-to-do-for-90).
 
 If anything blocks you, [roll back to 8.1.0](#rolling-back-to-810).
 
@@ -215,9 +275,10 @@ it was `true` in 8.1.0 and is `false` now, because the server does not get the v
 the same answer says what to do.
 
 **What to do.** Nothing, if the server is to have the variable. If it is not, write
-`"PGPASSWORD": ""`: without a line, a server inherits what you export. A project's file that you
-approved needs no new approval, because the line gives the server only what it would inherit without
-it.
+`"PGPASSWORD": ""`: without a line, a server of 8.2 inherits what you export. A project's file that you
+approved needs no new approval, because in 8.2 the line gives the server only what it would inherit
+without it. In 9.0, a server of the catalog [needs the line](#catalog-servers-inherit-only-their-own-exported-keys)
+for a key that the catalog does not list for it.
 
 **How to verify.** Connect the server and read pmcp's log. It names a variable that is not exported.
 The [README](README.md#passing-on-an-exported-variable) has the exact rules.
@@ -242,7 +303,7 @@ env | cut -d= -f1 | grep -iE '_(HEADERS|PW|CREDS)$'
 ```
 
 **What changed.** These names count as those of a key, as `..._TOKEN` and `..._KEY` do. The two kinds
-of servers above start without them. For every other server nothing changes: it still inherits what
+of servers above start without them. For every other server nothing changes in 8.2: it still inherits what
 you export.
 
 **What to do.**
@@ -275,6 +336,8 @@ one, such as that of asdf or volta, or if a project's `.mcp.json` or `.pmcp/mani
 the server: `npx` does not get the variable there. Nor does it get one that another line of `~/.npmrc`
 or an exported `npm_config_*` variable also names, such as in the address of `registry` or
 `https-proxy`: npm would give that setting to the server. Name the variable only in the login line.
+From 9.0 on, `npx` also gets it for a plain entry of a project: the
+[README](README.md#exported-keys-beside-a-projects-address) says for which.
 
 **How to verify.** In the project's directory, the line of `pmcp doctor` for the server contains
 `npx itself gets CI_JOB_TOKEN`. pmcp's log has the same line.
@@ -283,45 +346,18 @@ or an exported `npm_config_*` variable also names, such as in the address of `re
 
 ## Prepare for 9.0
 
-**Nothing changes in 8.2, and most people need to do nothing.** From 9.0 on, a server of pmcp's catalog
-will inherit only the exported keys that are meant for it, not every key that you export.
+**If you install 9.0.0 or later now, follow the [guide for 9.0](#upgrading-from-8x-to-90) instead.** This
+section is for those who stay on 8.2 for a while. There, each server of the catalog still inherits every key
+that you export, within the limits above. In 9.0 it inherits only those that are meant for it.
 
-**Am I affected?** You may be if you export keys where pmcp starts, and use a server that runs a package
-of the catalog, whatever your entry for it is called. Such a server still gets the keys that the catalog
-lists for it: `postgres` gets `PGPASSWORD`. It needs a step from you only if it uses a key that pmcp
-cannot know about. That is most likely where the server runs other programs with your settings:
-
-- `dbt`, if a profile reads a password from a variable of your own name,
-- `kubernetes`, if your cluster's login runs a program that reads keys, such as `AWS_ACCESS_KEY_ID` and
-  `AWS_SECRET_ACCESS_KEY`,
-- `serena` and `browser-use`, if commands or code that they run need a key.
-
-**How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. If a server
-that you use will lose one, there is a line `coming in 9.0` with the names of the servers and the
-variables, and it says which of these four servers to check. A variable that another server of yours will
-still get, because the catalog or its `env` names it, is listed only for these four. The gateway's log has
+**How to see it.** `pmcp doctor` of 8.2.0 has a line `coming in 9.0` if a server that you use will lose a
+variable, with the names of both. [Step 1](#what-to-do-for-90) says what it leaves out. The gateway's log has
 the number of variables at each start.
 
-**What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`:
-
-```json
-{"mcpServers": {"kubernetes": {"env": {
-  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
-  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
-  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
-}}}}
-```
-
-A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
-export.
-
-This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`, unless another of the four
-servers above will lose it too: add it there as well, if that one needs it. You need no such line for a key
-that you stored with `pmcp secrets set`, which goes only to its own server already, nor for one that
-only a login line of your `~/.npmrc` needs: [`npx` itself gets it](#npx-gets-the-login-that-your-npmrc-names),
-and `pmcp doctor` says so. The
-[README](README.md#exported-keys-and-the-servers-of-the-catalog) says which servers are meant and what counts as a
-key.
+**What to do.** Most people need to do nothing. If a server needs such a variable, name it in the `env` of its
+entry, as [the guide for 9.0](#catalog-servers-inherit-only-their-own-exported-keys) shows. This works in 8.2
+too, and the variable then leaves the line of `pmcp doctor`, unless `dbt`, `kubernetes`, `serena` or `browser-use`
+will lose it too: add it there as well, if that one needs it.
 
 ## Rolling back to 8.1.0
 
@@ -372,8 +408,9 @@ exported keys it inherits. **You are affected only if** one of these is true:
 Everyone else can upgrade without any step. The [CHANGELOG](CHANGELOG.md) has every change. If you
 run an older version, start with the table in [the guide for 8.0](#which-guides-you-need-for-80).
 
-**The commands in this guide now use 8.2.0 or later.** So do steps 1 and 2 here, and then follow the
-[guide for 8.2](#what-to-do-for-82). You install once. In 8.2.0, `npx`
+**The commands in this guide now use 9.0.0 or later.** So do steps 1 and 2 here, then steps 1 and 2 of the
+[guide for 8.2](#what-to-do-for-82), and then follow the [guide for 9.0](#what-to-do-for-90). You install once.
+Since 8.2.0, `npx`
 [gets the login that your `.npmrc` names](#npx-gets-the-login-that-your-npmrc-names) again in most
 cases, so the steps for `~/.npmrc` in this guide are only for the cases that are left.
 
@@ -383,7 +420,7 @@ cases, so the steps for `~/.npmrc` in this guide are only for the cases that are
    `.env.pmcp`, run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.2.0 doctor
+   uvx --python 3.12 pmcp@9.0.0 doctor
    ```
 
    If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before the command.
@@ -407,8 +444,8 @@ cases, so the steps for `~/.npmrc` in this guide are only for the cases that are
 4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
    release: the packaged `gateway-health` skill explains a new note in `next_step`. Review the files,
    then [print the pin and export it](#first-party-skills-need-the-800-manifest-pin). For 8.1.0 it is
-   `36143386a0d73db3cbc687f8a851ab6b78761bdb67b99803b432bfc6b128b93b`. 8.2.0 has
-   [another one](#what-to-do-for-82).
+   `36143386a0d73db3cbc687f8a851ab6b78761bdb67b99803b432bfc6b128b93b`. 9.0.0 has
+   [another one](#what-to-do-for-90).
 
 If anything blocks you, [roll back to 8.0.0](#rolling-back-to-800).
 
@@ -445,15 +482,18 @@ entry, or if the project's files give the server only a key or an ID, such as
 **What changed.** Such a server starts without the exported variables that look like a key by their
 name, or that are a URL with a login in it. It may then fail to sign in. It still gets the variables
 that its catalog entry names, `GOOGLE_APPLICATION_CREDENTIALS`, `SSH_AUTH_SOCK`, proxy settings and
-those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes: it still inherits what you
-export, unless an agent registered it.
+those of the package managers, such as `NPM_TOKEN`. For every other server nothing changes in 8.1 and 8.2:
+it still inherits what you export, unless an agent registered it. From 9.0 on, a server of the catalog gets
+[only the keys that are meant for it](#catalog-servers-inherit-only-their-own-exported-keys).
 
 **What to do.** Only if you trust the address, choose one:
 
 - For this project: write the address in the `env` of the server's entry in the project's
   `.mcp.json`, and run `pmcp trust approve` for that file. Or put the password in the address in
   `.env`, if it can hold one, as `POSTGRES_URL` and `REDIS_URL` can. A server with its address in
-  the project's entry gets the keys that you export, not those in your user store.
+  the project's entry gets the keys that you export, not those in your user store. From 9.0 on, a
+  server of the catalog also [needs a line](#catalog-servers-inherit-only-their-own-exported-keys) for
+  a key that it needs and that the catalog does not list for it.
 - For every project: export the address where pmcp starts, or store it:
 
   ```bash
@@ -562,14 +602,15 @@ affected if:
 Everyone else can upgrade without any other step. **7.x gets no more fixes,** so the upgrade is
 recommended for everyone.
 
-**The commands in this guide now use 8.2.0 or later.** So read the
-[guide for 8.1](#upgrading-from-80-to-81) and the [guide for 8.2](#upgrading-from-81-to-82) too. They
-are short, and most people are not affected. You install once.
+**The commands in this guide now use 9.0.0 or later.** So read the
+[guide for 8.1](#upgrading-from-80-to-81), the [guide for 8.2](#upgrading-from-81-to-82) and the
+[guide for 9.0](#upgrading-from-8x-to-90) too. They are short, and most people are not affected. You
+install once.
 
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for 8.0.0, in the same
 order. Each one answers four questions: **Am I affected?**, **What changed**, **What to do**, and
 **How to verify**. The [CHANGELOG](CHANGELOG.md) has the full detail. Above this guide are
-[the one for 8.2](#upgrading-from-81-to-82) and [the one for 8.1](#upgrading-from-80-to-81). Below it are [the one for 7.1](#upgrading-from-70-to-71), the
+[the one for 9.0](#upgrading-from-8x-to-90), [the one for 8.2](#upgrading-from-81-to-82) and [the one for 8.1](#upgrading-from-80-to-81). Below it are [the one for 7.1](#upgrading-from-70-to-71), the
 [6.x to 7.0 guide](#upgrading-from-6x-to-70), the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
 [4.x to 5.0 guide](#upgrading-from-4x-to-50).
 
@@ -577,9 +618,10 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
 
 | You run now | Read and do, in this order |
 |---|---|
-| 8.1.0 | Not this guide: read [the one for 8.2](#upgrading-from-81-to-82) |
-| 8.0.0 | Not this guide: steps 1 and 2 of [the one for 8.1](#what-to-do-for-81), then [the one for 8.2](#what-to-do-for-82). You install once |
-| 7.1.0 | Steps 1 and 2 of [the guide for 8.1](#what-to-do-for-81) and of [the guide for 8.2](#what-to-do-for-82), then the [checklist for 8.0](#upgrade-checklist-for-80) |
+| 8.2.0 | Not this guide: read [the one for 9.0](#upgrading-from-8x-to-90) |
+| 8.1.0 | Not this guide: steps 1 and 2 of [the one for 8.2](#what-to-do-for-82), then [the one for 9.0](#what-to-do-for-90). You install once |
+| 8.0.0 | Not this guide: steps 1 and 2 of [the one for 8.1](#what-to-do-for-81), then the row for 8.1.0 |
+| 7.1.0 | Steps 1 and 2 of the guides [for 8.1](#what-to-do-for-81), [for 8.2](#what-to-do-for-82) and [for 9.0](#what-to-do-for-90), then the [checklist for 8.0](#upgrade-checklist-for-80) |
 | a build from `main` after 7.1.0 | The same. You may have done some of the steps already |
 | 7.0.0 | Steps 1 and 2 of [the guide for 7.1](#what-to-do-for-71), then the row for 7.1.0 |
 | 4.x, 5.x or 6.0.0 | The guides in between, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70), then the row for 7.1.0. You install once |
@@ -597,7 +639,7 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
    has a `.env` or `.env.pmcp`, run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.2.0 doctor
+   uvx --python 3.12 pmcp@9.0.0 doctor
    ```
 
    Look for lines with `in a project's .env files, not used`, and for failed ones with
@@ -622,7 +664,7 @@ order. Each one answers four questions: **Am I affected?**, **What changed**, **
    | `uv tool install pmcp` | `uv tool install --force --python 3.12 pmcp`. uv downloads that Python if you have none. Name a newer one if you prefer it |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment if it has Python 3.12 or newer, else [in a new one](#pmcp-needs-python-312-or-newer) |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment if it has Python 3.12 or newer, else [in a new one](#pmcp-needs-python-312-or-newer) |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.2.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@9.0.0` there, and for `pmcp` in the commands of this guide |
    | a container | build the image again, see [Python](#pmcp-needs-python-312-or-newer) |
 
    To stay on 7.x for now, use `uv tool install --force 'pmcp<8'`, `pip install 'pmcp<8'`,
@@ -668,7 +710,7 @@ pmcp that runs on it. The container image that you build from this repository al
 **What changed.** pmcp 7.x also runs on 3.10 and 3.11; 8.0.0 does not. Nothing tells you: on an older
 Python, `pip install --upgrade pmcp`, `uv tool upgrade pmcp`, `pmcp upgrade` and `uvx pmcp` report no
 error and stay on the last 7.x, which gets no more fixes. Only a command that names the version, such
-as `uvx pmcp@8.2.0` or `uvx pmcp@latest`, fails there.
+as `uvx pmcp@9.0.0` or `uvx pmcp@latest`, fails there.
 
 **What to do.** It depends on how you installed pmcp:
 
@@ -795,8 +837,8 @@ systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<prin
 systemctl --user restart pmcp
 ```
 
-For 8.0.0 it prints `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`. 8.2.0 has
-[another one](#what-to-do-for-82).
+For 8.0.0 it prints `05d7cf9e412b832843c88fc268762d91d4c523a811754401040e58a6931e22fa`. 9.0.0 has
+[another one](#what-to-do-for-90).
 
 **How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
 `gateway-health` skill. An empty list usually means that the pin does not match the installed
@@ -848,9 +890,9 @@ Everyone else can upgrade without any of the steps below, unless you use a `regi
 recommended. The [CHANGELOG](CHANGELOG.md) has every change. If you run an older version, start with
 the table in [the guide for 7.0](#which-guides-you-need-for-70).
 
-**The commands in this guide now use 8.2.0 or later,** and 7.x gets no more fixes. So do steps 1 and 2
-here, then steps 1 and 2 of [the guide for 8.1](#what-to-do-for-81) and of
-[the guide for 8.2](#what-to-do-for-82), and the [checklist for 8.0](#upgrade-checklist-for-80). You
+**The commands in this guide now use 9.0.0 or later,** and 7.x gets no more fixes. So do steps 1 and 2
+here, then steps 1 and 2 of the guides [for 8.1](#what-to-do-for-81), [for 8.2](#what-to-do-for-82) and
+[for 9.0](#what-to-do-for-90), and the [checklist for 8.0](#upgrade-checklist-for-80). You
 install once.
 
 ## What to do for 7.1
@@ -859,8 +901,8 @@ install once.
    run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.2.0 secrets check
-   uvx --python 3.12 pmcp@8.2.0 trust approve --dry-run .pmcp/manifest.yaml
+   uvx --python 3.12 pmcp@9.0.0 secrets check
+   uvx --python 3.12 pmcp@9.0.0 trust approve --dry-run .pmcp/manifest.yaml
    ```
 
    If your gateway gets a `-c` file, put `PMCP_CONFIG=/path/to/file` with its path before each command.
@@ -888,8 +930,8 @@ install once.
 4. **With first-party Skills** (`PMCP_SKILLS_FIRST_PARTY=1`), the pin is another one, as with every
    release: the packaged `gateway-health` skill explains `own_command_line`. Review the files, then
    [print the pin and export it](#first-party-skills-need-the-700-manifest-pin). For 7.1.0 it is
-   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. 8.2.0 has
-   [another one](#what-to-do-for-82).
+   `04a4d4e980bf43e0ea815eafa6f48552bcd0af716b6b67f4fc184f24ed8d16bf`. 9.0.0 has
+   [another one](#what-to-do-for-90).
 
 Two more things, for few people:
 
@@ -932,12 +974,13 @@ a server that a project configures gets its key from that project, no longer fro
 Skills, you can upgrade without any other step. If you work with project files, the upgrade is
 recommended.
 
-**The install commands in this guide now install 8.2.0 or later.** So read the
+**The install commands in this guide now install 9.0.0 or later.** So read the
 [guide for 7.1](#upgrading-from-70-to-71), the [guide for 8.0](#upgrading-from-7x-to-80), the
-[guide for 8.1](#upgrading-from-80-to-81) and the [guide for 8.2](#upgrading-from-81-to-82) too. They need Python 3.12 or newer. On an
+[guide for 8.1](#upgrading-from-80-to-81), the [guide for 8.2](#upgrading-from-81-to-82) and the
+[guide for 9.0](#upgrading-from-8x-to-90) too. They need Python 3.12 or newer. On an
 older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
 
-This file has seven guides: [the one for 8.2](#upgrading-from-81-to-82),
+This file has eight guides: [the one for 9.0](#upgrading-from-8x-to-90), [the one for 8.2](#upgrading-from-81-to-82),
 [the one for 8.1](#upgrading-from-80-to-81), [the one for 8.0](#upgrading-from-7x-to-80),
 [the one for 7.1](#upgrading-from-70-to-71), this one, the [5.x to 6.0 guide](#upgrading-from-5x-to-60) and the
 [4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
@@ -952,26 +995,27 @@ CHANGELOG's *Upgrade notes* for 7.0.0, in the same order. Each one answers four 
 | 7.0.0 or later | Not this guide: read [the table for 8.0](#which-guides-you-need-for-80) |
 | 6.0.0 | The [checklist for 7.0](#upgrade-checklist-for-70), then the row for 7.0.0 in [the table for 8.0](#which-guides-you-need-for-80). You install once |
 | a build from `main` after 6.0.0 | The same. You may have done some of the steps already |
-| 5.0.0 | The guides for 6.0, 7.0, 7.1, 8.0, 8.1 and 8.2, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
+| 5.0.0 | The guides for 6.0, 7.0, 7.1, 8.0, 8.1, 8.2 and 9.0, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 4.0.0 or 4.0.1 | All guides in this file, see [From 4.x or 5.x to 7.0](#from-4x-or-5x-to-70) |
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
 
 ### From 4.x or 5.x to 7.0
 
-You can install the newest version, 8.2.0, in one step. Do the steps of each guide that applies:
+You can install the newest version, 9.0.0, in one step. Do the steps of each guide that applies:
 
 1. Before the install: from 4.x, the steps that the [4.x to 5.0 guide](#before-you-install) lists.
    Its commands that name 5.0.0 work as they stand, and later versions keep what they save. Then
    the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60) and
    [Before you upgrade to 7.0](#before-you-upgrade-to-70), steps 1 and 2 of
    [the guide for 7.1](#what-to-do-for-71), [Before you upgrade to 8.0](#before-you-upgrade-to-80), and
-   steps 1 and 2 of [the guide for 8.1](#what-to-do-for-81) and of [the guide for 8.2](#what-to-do-for-82).
+   steps 1 and 2 of the guides [for 8.1](#what-to-do-for-81), [for 8.2](#what-to-do-for-82) and
+   [for 9.0](#what-to-do-for-90).
 2. Install and restart once, as [Install 8.0.0](#install-800) says, and store the
    [second variable](#install-600) that four servers need since 6.0.0.
 3. After it: the last steps of the [guide for 5.0](#after-the-upgrade), if you come from 4.x, and
    those [for 6.0](#after-the-upgrade-to-60). Take the Skills pin from
-   [the guide for 8.2](#what-to-do-for-82).
+   [the guide for 9.0](#what-to-do-for-90).
 
 To go back later, use the rollback section for the version you had:
 [5.0.0](#rolling-back-to-500) or [4.0.1](#rolling-back-to-401). For 4.0.1, first do what the
@@ -986,8 +1030,8 @@ you did for 7.0 and later can stay. Only the Skills pin is another one for each 
    run the new version once, without installing it:
 
    ```bash
-   uvx --python 3.12 pmcp@8.2.0 secrets check
-   uvx --python 3.12 pmcp@8.2.0 trust approve --dry-run .mcp.json
+   uvx --python 3.12 pmcp@9.0.0 secrets check
+   uvx --python 3.12 pmcp@9.0.0 trust approve --dry-run .mcp.json
    ```
 
    The first lists, under `unavailable_servers`, each server that this version does not start, with
@@ -1014,7 +1058,7 @@ you did for 7.0 and later can stay. Only the Skills pin is another one for each 
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.2.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@9.0.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 6.x for now, use `uv tool install --force 'pmcp<7'`, `pip install 'pmcp<7'`,
    `uv pip install 'pmcp<7'` or `uvx pmcp@6.0.0`, and pin `pmcp<7` in any requirements file or
@@ -1175,7 +1219,7 @@ through a chat client, and use none of the servers in
 [this table](#catalog-servers-get-more-of-your-stored-values) and no first-party Skills, you can
 upgrade without any other step.
 
-**The install commands in this guide now install 8.2.0 or later.** So read the
+**The install commands in this guide now install 9.0.0 or later.** So read the
 [guide for 7.0](#upgrading-from-6x-to-70) too. It says how to
 [do all in one step](#from-4x-or-5x-to-70). They need Python 3.12 or newer. On an
 older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
@@ -1234,7 +1278,7 @@ You can install the newest version in one step, but every guide in between appli
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.2.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@9.0.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
    `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
@@ -1476,7 +1520,7 @@ allow each one, and a gateway over HTTP without a login serves only the computer
 it runs on. Some keys have a new name, and some settings that were ignored now
 stop the start.
 
-**The install commands in this guide now install 8.2.0 or later.** So read the
+**The install commands in this guide now install 9.0.0 or later.** So read the
 guides [for 6.0](#upgrading-from-5x-to-60) and [for 7.0](#upgrading-from-6x-to-70)
 too. The last one says how to [do all in one step](#from-4x-or-5x-to-70). They need Python 3.12 or newer. On an
 older one they report no error and give you 7.1.0, so [look at that first](#pmcp-needs-python-312-or-newer).
@@ -1673,7 +1717,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@8.2.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx --python 3.12 pmcp@9.0.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not

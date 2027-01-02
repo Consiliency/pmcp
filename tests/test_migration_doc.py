@@ -1,11 +1,11 @@
 """The upgrade guides stay true to the CHANGELOG and to the code (see Consiliency/pmcp#351).
 
-There are six guides to a major version. ``MIGRATING.md`` holds four: the current
-one ("Upgrading from 7.x to 8.0") and below it "Upgrading from 6.x to 7.0",
+There are six long guides to a major version. ``MIGRATING.md`` holds four:
+"Upgrading from 7.x to 8.0" and below it "Upgrading from 6.x to 7.0",
 "Upgrading from 5.x to 6.0" and "Upgrading from 4.x to 5.0", which pmcp 7.0.0, 6.0.0
 and 5.0.0 link and name. ``docs/migrating-3.x-to-4.0.md`` and
 ``docs/migrating-2.x-to-3.0.md`` are the archived ones. ``MIGRATING.md`` also has short
-guides to other versions: above the current one to 9.0, 8.2 and 8.1, and below it to 7.1.
+guides to other versions: above these to 9.0, 8.2 and 8.1, and below the first to 7.1.
 Each guide's title names the major it upgrades to (M) and so the CHANGELOG
 block it follows (the ``### Upgrade notes`` of ``[M.0.0]``) and the release it
 rolls back to (the newest dated release below M). The checks that hold for any
@@ -148,7 +148,7 @@ def _guide_4() -> str:
 
 
 def _migrating() -> list[str]:
-    """The guides in MIGRATING.md: to 9.0, 8.2, 8.1, the current major, 7.1, 7.0, 6.0 and 5.0."""
+    """The guides in MIGRATING.md: to 9.0, 8.2, 8.1, 8.0, 7.1, 7.0, 6.0 and 5.0."""
     text = MIGRATING.read_text(encoding="utf-8")
     starts = [m.start() for m in re.finditer(r"^# ", _masked(text), re.MULTILINE)]
     assert starts[0] == 0
@@ -178,15 +178,15 @@ def _masked(text: str) -> str:
 
 
 #: The version that the install commands of every guide in MIGRATING.md give.
-NEWEST = "8.2.0"
-
-
-def _next_guide() -> str:
-    """The first part of MIGRATING.md: the 8.x -> 9.0 guide, not released yet."""
-    return _migrating()[0]
+NEWEST = "9.0.0"
 
 
 def _newest_guide() -> str:
+    """The first part of MIGRATING.md: the short 8.x -> 9.0 guide."""
+    return _migrating()[0]
+
+
+def _guide_8_2() -> str:
     """The second part of MIGRATING.md: the short 8.1 -> 8.2 guide."""
     return _migrating()[1]
 
@@ -196,8 +196,8 @@ def _guide_8_1() -> str:
     return _migrating()[2]
 
 
-def _current_guide() -> str:
-    """The fourth part of MIGRATING.md: the guide to the current major."""
+def _guide_8() -> str:
+    """The fourth part of MIGRATING.md: the 7.x -> 8.0 guide."""
     return _migrating()[3]
 
 
@@ -1597,10 +1597,10 @@ def test_the_guide_shows_commands_anywhere() -> None:
         _guide_6,
         _guide_7,
         _minor_guide,
-        _current_guide,
+        _guide_8,
         _guide_8_1,
+        _guide_8_2,
         _newest_guide,
-        _next_guide,
     ],
     ids=[
         "archive-3",
@@ -1609,10 +1609,10 @@ def test_the_guide_shows_commands_anywhere() -> None:
         "guide-6",
         "guide-7",
         "minor",
-        "current",
+        "guide-8",
         "guide-8.1",
+        "guide-8.2",
         "newest",
-        "next",
     ],
 )
 def test_the_previous_release_is_tagged_when_tags_exist(
@@ -1703,14 +1703,14 @@ def test_a_link_that_leads_nowhere_is_found() -> None:
 # -- the guides in MIGRATING.md and the archived 3.x -> 4.0 guide ------------
 
 
-def test_the_guide_7_targets_the_installed_major() -> None:
+def test_the_newest_guide_targets_the_installed_major() -> None:
     import pmcp
 
-    previous, target = _versions(_current_guide())
+    previous, target = _versions(_newest_guide())
     assert pmcp.__version__ == previous or pmcp.__version__.split(".")[0] == target
-    older = (_guide_7, _guide_6, _guide_5, _guide_4, _guide)
+    older = (_guide_8, _guide_7, _guide_6, _guide_5, _guide_4, _guide)
     others = [_target_major(g()) for g in older]
-    assert [target, *others] == ["8", "7", "6", "5", "4", "3"]
+    assert [target, *others] == ["9", "8", "7", "6", "5", "4", "3"]
 
 
 def test_the_guides_share_no_anchor() -> None:
@@ -1727,10 +1727,10 @@ def test_the_guides_share_no_anchor() -> None:
         ("v6.0.0", [_guide_5, _guide_6]),
         ("v7.0.0", [_guide_5, _guide_6, _guide_7]),
         ("v7.1.0", [_guide_5, _guide_6, _guide_7, _minor_guide]),
-        ("v8.0.0", [_guide_5, _guide_6, _guide_7, _minor_guide, _current_guide]),
+        ("v8.0.0", [_guide_5, _guide_6, _guide_7, _minor_guide, _guide_8]),
         (
             "v8.1.0",
-            [_guide_5, _guide_6, _guide_7, _minor_guide, _current_guide, _guide_8_1],
+            [_guide_5, _guide_6, _guide_7, _minor_guide, _guide_8, _guide_8_1],
         ),
         ("v8.2.0", [lambda: "".join(_migrating()[1:])]),
     ],
@@ -1784,9 +1784,9 @@ def test_the_6_0_guide_lists_the_variables_of_the_catalog() -> None:
         (_guide_5, 30),
         (_guide_6, 4),
         (_guide_7, 3),
-        (_current_guide, 4),
+        (_guide_8, 4),
     ],
-    ids=["archive-4", "guide-5", "guide-6", "guide-7", "current"],
+    ids=["archive-4", "guide-5", "guide-6", "guide-7", "guide-8"],
 )
 def test_the_changelog_has_newer_upgrade_notes_to_cover(
     guide: Callable[[], str], minimum: int
@@ -1797,8 +1797,8 @@ def test_the_changelog_has_newer_upgrade_notes_to_cover(
 
 @pytest.mark.parametrize(
     "guide",
-    [_guide_5, _guide_6, _guide_7, _current_guide],
-    ids=["guide-5", "guide-6", "guide-7", "current"],
+    [_guide_5, _guide_6, _guide_7, _guide_8],
+    ids=["guide-5", "guide-6", "guide-7", "guide-8"],
 )
 def test_the_guide_follows_the_order_of_the_upgrade_notes(
     guide: Callable[[], str],
@@ -1815,7 +1815,7 @@ def test_the_install_tables_lead_to_the_newest_version() -> None:
         (_guide_5, "Install"),
         (_guide_6, "Install 6.0.0"),
         (_guide_7, "Install 7.0.0"),
-        (_current_guide, "Install 8.0.0"),
+        (_guide_8, "Install 8.0.0"),
     ):
         rows = [r for r in _section(guide(), title).splitlines() if "| nothing:" in r]
         # With the Python named: on an older one, uvx does not run this version.
@@ -1864,11 +1864,15 @@ def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
     assert released and released[1] in changelog
     assert f"Skills pin, `{released[1]}`" in _norm(_minor_guide())
     # And the guide to 8.1 that of 8.0.0.
-    released = re.search(r"For 8\.0\.0 it prints `(\w{64})`", _norm(_current_guide()))
+    released = re.search(r"For 8\.0\.0 it prints `(\w{64})`", _norm(_guide_8()))
     assert released and released[1] in changelog
     assert f"Skills pin, `{released[1]}`" in _norm(_guide_8_1())
     # And the guide to 8.2 that of 8.1.0.
     released = re.search(r"For 8\.1\.0 it is `(\w{64})`", _norm(_guide_8_1()))
+    assert released and released[1] in changelog
+    assert f"Skills pin, `{released[1]}`" in _norm(_guide_8_2())
+    # And the guide to 9.0 that of 8.2.0.
+    released = re.search(r"For 8\.2\.0 it is `(\w{64})`", _norm(_guide_8_2()))
     assert released and released[1] in changelog
     assert f"Skills pin, `{released[1]}`" in _norm(_newest_guide())
     if pmcp.__version__ != NEWEST:
@@ -1885,8 +1889,8 @@ def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
 )
 @pytest.mark.parametrize(
     "guide",
-    [_minor_guide, _guide_8_1, _newest_guide, _next_guide],
-    ids=["minor", "guide-8.1", "newest", "next"],
+    [_minor_guide, _guide_8_1, _guide_8_2, _newest_guide],
+    ids=["minor", "guide-8.1", "guide-8.2", "newest"],
 )
 def test_the_minor_guides_pass(
     check: Callable[[str], list[str]], guide: Callable[[], str]
@@ -1900,16 +1904,25 @@ def test_the_newest_guide_leads_to_its_version_and_back() -> None:
     guide, changelog = _newest_guide(), CHANGELOG.read_text(encoding="utf-8")
     dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)
     assert pmcp.__version__ in dated
-    assert dated[dated.index(NEWEST) + 1] == "8.1.0"
-    assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"8.1.0"}
-    assert set(re.findall(r"pmcp@([0-9.]+[0-9])", guide)) == {"8.1.0", NEWEST}
+    assert dated[dated.index(NEWEST) + 1] == "8.2.0"
+    assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"8.2.0"}
+    assert set(re.findall(r"pmcp@([0-9.]+[0-9])", guide)) == {"8.2.0", NEWEST}
     assert f"`pmcp {NEWEST}` or later" in guide
 
 
-def test_the_search_of_the_newest_guide_finds_each_way_to_write_the_line(
+def test_the_guide_to_8_2_leads_to_the_newest_version_and_back() -> None:
+    guide, changelog = _guide_8_2(), CHANGELOG.read_text(encoding="utf-8")
+    dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)
+    assert dated[dated.index("8.2.0") + 1] == "8.1.0"
+    assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"8.1.0"}
+    assert set(re.findall(r"pmcp@([0-9.]+[0-9])", guide)) == {"8.1.0", NEWEST}
+    assert "`pmcp 8.2.0` or later" in guide
+
+
+def test_the_search_of_the_guide_to_8_2_finds_each_way_to_write_the_line(
     tmp_path: Path,
 ) -> None:
-    command = re.search(r"^grep -nw .*?(?=\n```)", _newest_guide(), re.M | re.S)
+    command = re.search(r"^grep -nw .*?(?=\n```)", _guide_8_2(), re.M | re.S)
     assert command
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".pmcp").mkdir()
@@ -1952,8 +1965,8 @@ def test_the_minor_guide_leads_to_the_newest_version_and_back() -> None:
     assert "`pmcp 7.1.0` or later" in guide
 
 
-def test_the_current_guide_leads_to_the_newest_version_and_back() -> None:
-    guide, changelog = _current_guide(), CHANGELOG.read_text(encoding="utf-8")
+def test_the_guide_to_8_0_leads_to_the_newest_version_and_back() -> None:
+    guide, changelog = _guide_8(), CHANGELOG.read_text(encoding="utf-8")
     dated = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, flags=re.MULTILINE)
     assert dated[dated.index("8.0.0") + 1] == "7.1.0"
     assert set(re.findall(r"pmcp==([0-9.]+[0-9])", guide)) == {"7.1.0"}
@@ -1963,8 +1976,8 @@ def test_the_current_guide_leads_to_the_newest_version_and_back() -> None:
 
 @pytest.mark.parametrize(
     "guide",
-    [_guide_4, _guide_5, _guide_6, _guide_7, _current_guide],
-    ids=["archive-4", "guide-5", "guide-6", "guide-7", "current"],
+    [_guide_4, _guide_5, _guide_6, _guide_7, _guide_8],
+    ids=["archive-4", "guide-5", "guide-6", "guide-7", "guide-8"],
 )
 @pytest.mark.parametrize(
     "check",
@@ -1984,9 +1997,9 @@ def test_the_newer_guides_pass(
         (_guide_5, 20),
         (_guide_6, 0),
         (_guide_7, 0),
-        (_current_guide, 0),
+        (_guide_8, 0),
     ],
-    ids=["archive-4", "guide-5", "guide-6", "guide-7", "current"],
+    ids=["archive-4", "guide-5", "guide-6", "guide-7", "guide-8"],
 )
 def test_the_newer_guides_snippets_load(
     guide: Callable[[], str], minimum: int, work: Path
@@ -1996,8 +2009,8 @@ def test_the_newer_guides_snippets_load(
 
 @pytest.mark.parametrize(
     "guide",
-    [_guide_4, _guide_5, _guide_6, _guide_7, _current_guide],
-    ids=["archive-4", "guide-5", "guide-6", "guide-7", "current"],
+    [_guide_4, _guide_5, _guide_6, _guide_7, _guide_8],
+    ids=["archive-4", "guide-5", "guide-6", "guide-7", "guide-8"],
 )
 def test_the_newer_guides_show_commands(guide: Callable[[], str]) -> None:
     bash, other = _code_blocks_with_commands(guide())
@@ -2146,7 +2159,7 @@ def _seeded_wrong_guides_7(text: str) -> dict[str, str]:
     return _mutated(text, mutations)
 
 
-def _seeded_wrong_current_guides(text: str) -> dict[str, str]:
+def _seeded_wrong_guides_8(text: str) -> dict[str, str]:
     mutations: dict[str, Callable[[str], str]] = {
         "rollback-pins-the-new-release": lambda t: t.replace(
             "'pmcp==7.1.0'", "'pmcp==8.0.0'", 1
@@ -2203,9 +2216,9 @@ def test_seeded_wrong_guides_7_fail(name: str, work: Path) -> None:
     assert _newer_problems(wrong, work, 0), f"the wrong guide {name} passed"
 
 
-@pytest.mark.parametrize("name", sorted(_seeded_wrong_current_guides(_current_guide())))
-def test_seeded_wrong_current_guides_fail(name: str, work: Path) -> None:
-    wrong = _seeded_wrong_current_guides(_current_guide())[name]
+@pytest.mark.parametrize("name", sorted(_seeded_wrong_guides_8(_guide_8())))
+def test_seeded_wrong_guides_8_fail(name: str, work: Path) -> None:
+    wrong = _seeded_wrong_guides_8(_guide_8())[name]
     assert _newer_problems(wrong, work, 0), f"the wrong guide {name} passed"
 
 
