@@ -7,18 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.0] - 2027-01-02
+
 ### Upgrade notes
 
-Most people need to do nothing. This concerns you if you export keys where pmcp starts and a server of
-pmcp's catalog uses one that the catalog does not list for it, which is most likely with `dbt`,
-`kubernetes`, `serena` and `browser-use`, or if you use `google-drive` with `GDRIVE_CREDENTIALS`.
-`pmcp doctor` names the variables, in 8.2.0 already. It also concerns you if an entry of yours runs `npx`
-without `-y` and without a version.
-[MIGRATING.md](MIGRATING.md#upgrading-from-8x-to-90) shows what to do, and the way back to 8.2.0.
+Most people need to do nothing. This concerns you if you export keys and a server of pmcp's catalog uses
+one that the catalog does not list for it (most likely `dbt`, `kubernetes`, `serena` or `browser-use`),
+if you use `google-drive` with `GDRIVE_CREDENTIALS`, if an entry of yours runs `npx` without `-y` and
+without a version, or if you use first-party Skills. `pmcp doctor` names the variables, in 8.2.0 already.
+[MIGRATING.md](MIGRATING.md#upgrading-from-8x-to-90) shows how to find out, what to do, and the way back to
+8.2.0. If you come from 8.1 or older, the [older guides](MIGRATING.md#which-guides-you-need-for-80) in it
+apply too.
 
 - **Servers of the catalog inherit only the exported keys that are meant for them.** A server that runs a package of pmcp's catalog no longer gets every key that you export, but those that the catalog lists for it, and those that the `env` of its entry names. If it needs another one, write `"NAME": "${NAME}"` in the `env` of its entry. Files that you approved with such a line stay approved. [Steps](MIGRATING.md#catalog-servers-inherit-only-their-own-exported-keys)
 - **`google-drive` uses `GDRIVE_CREDENTIALS_PATH`.** pmcp asked for `GDRIVE_CREDENTIALS`, which the server's program does not read. Store or export `GDRIVE_CREDENTIALS_PATH`, with the full path of the file that the program's sign-in saved. [Steps](MIGRATING.md#google-drive-uses-gdrive_credentials_path)
 - **`npx` with a name alone asks which program you mean.** An entry such as `npx my-server`, without `-y` and without a version, no longer runs what the directory has of that name: write `-y`, or a `cwd`. [Steps](MIGRATING.md#npx-needs--y-or-a-version-if-the-directory-has-that-program)
+- **First-party Skills need the 9.0.0 manifest pin.** The pin changes with every release, this time without a change to the text of the packaged `gateway-health` skill. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `64f3c8d2bb967daf564ac7573d3ff3eaf35d9a3b34f5ebb4fa8c24d956d80954`. With the old pin, `skills/list` is empty. [Steps](MIGRATING.md#what-to-do-for-90)
 
 ### Changed
 
@@ -4053,7 +4057,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v8.2.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v9.0.0...HEAD
+[9.0.0]: https://github.com/Consiliency/pmcp/compare/v8.2.0...v9.0.0
 [8.2.0]: https://github.com/Consiliency/pmcp/compare/v8.1.0...v8.2.0
 [8.1.0]: https://github.com/Consiliency/pmcp/compare/v8.0.0...v8.1.0
 [8.0.0]: https://github.com/Consiliency/pmcp/compare/v7.1.0...v8.0.0

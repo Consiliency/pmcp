@@ -57,11 +57,15 @@ pip install pmcp
 Most people need to do nothing. From 9.0 on, a server that runs a package of pmcp's catalog
 inherits only the exported keys that the catalog lists for it, not every key that you export.
 It concerns you if such a server uses another key, which is most likely with `dbt`, `kubernetes`,
-`serena` and `browser-use`, or if you use `google-drive` with `GDRIVE_CREDENTIALS`.
+`serena` and `browser-use`; if you use `google-drive` with `GDRIVE_CREDENTIALS`; if an entry of
+yours runs `npx` without `-y` and without a version; or if you use first-party Skills.
 `pmcp doctor` names the keys that a server does not get. [MIGRATING.md](MIGRATING.md) shows how
-to pass one on, and how to go back to 8.2.0.
+to find out, what to do, and how to roll back to 8.2.0. To stay on 8.x for now, pin `pmcp<9`.
 
 ### Upgrading from 8.1
+
+You can install the newest version in one step: do what this section and the
+one above say.
 
 Most people need to do nothing. 8.2.0 concerns you if the `env` of a local server has a
 line such as `"PGPASSWORD": "${PGPASSWORD}"`, which now passes on the variable that you
@@ -73,7 +77,7 @@ to find these servers, what to do, and how to roll back to 8.1.0.
 ### Upgrading from 8.0
 
 You can install the newest version in one step: do what this section and the
-one above say.
+two above say.
 
 8.1.0 concerns you if a project's `.env` files have the address of a server and you
 export a key or password for that server, or one that your `~/.npmrc` uses; if a
@@ -98,7 +102,7 @@ pmcp, how to find the servers that lose a value, and how to roll back to 7.1.0. 
 ### Upgrading from 7.0
 
 You can install the newest version in one step: do what this section and the
-three above say.
+four above say.
 
 7.1.0 concerns you if you approved a project's `.mcp.json` or
 `.pmcp/manifest.yaml`, and your own `~/.pmcp/manifest.yaml`, `~/.mcp.json` or
@@ -112,7 +116,7 @@ servers, and how to roll back to 7.0.0.
 ### Upgrading from 6.x
 
 You can install the newest version in one step: do what this section and the
-four above say.
+five above say.
 
 From 7.0.0 on, a server that a project's `.mcp.json` or `.pmcp/manifest.yaml`
 configures gets its key from that project or from the environment, no longer from
@@ -125,7 +129,7 @@ servers that need it, and how to roll back to 6.0.0. To stay on 6.x for now, pin
 ### Upgrading from 5.x
 
 You can install the newest version in one step: do what this section and the
-five above say.
+six above say.
 
 In 6.0.0 a call whose tool failed has `ok: false`, and the MCP result around it
 `isError: true`, so programs that read gateway answers may have to change. 27
@@ -138,7 +142,7 @@ section for each change and how to roll back to 5.0.0. To stay on 5.x for now, p
 ### Upgrading from 4.x
 
 You can install the newest version in one step: do what this section and the
-six above say.
+seven above say.
 
 5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
 catalog, `github`, `playwright` and `postgres` among them, stay off until you
