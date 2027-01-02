@@ -135,7 +135,7 @@ cli_alternatives:
 
 # MCP Servers - verified against official documentation
 # The fields of an entry are described in CONTRIBUTING.md. `also_reads` lists
-# exported keys that a server will still inherit from 9.0 on. It changes no start yet.
+# exported keys that a server inherits. It inherits no other that the entry does not name.
 servers:
   # === Recommended Opt-In Servers (no API key required) ===
 
@@ -585,9 +585,8 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-gdrive"]
     requires_api_key: true
-    env_var: "GDRIVE_CREDENTIALS"
-    also_reads: [GDRIVE_CREDENTIALS_PATH]
-    env_instructions: "OAuth flow required - see https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive. This local server is archived and no longer maintained. Google's own hosted Drive server needs an OAuth sign-in, which pmcp does not support"
+    env_var: "GDRIVE_CREDENTIALS_PATH"
+    env_instructions: "Set GDRIVE_CREDENTIALS_PATH to the full path of the file that the program's OAuth sign-in saved. OAuth flow required - see https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive. This local server is archived and no longer maintained. Google's own hosted Drive server needs an OAuth sign-in, which pmcp does not support"
 
   google-maps:
     status: "active_vendor_remote"

@@ -1,3 +1,101 @@
+# Upgrading from 8.x to 9.0
+
+**Most people need to do nothing.** From pmcp 9.0 on, a server that runs a package of pmcp's catalog
+inherits only the exported keys that are meant for it, not every key that you export. **You are affected
+only if** one of these is true:
+
+- you export keys where pmcp starts, and such a server uses one that the catalog does not list for it:
+  [pass it on](#catalog-servers-inherit-only-their-own-exported-keys), or
+- you use `google-drive` with `GDRIVE_CREDENTIALS`:
+  [its variable has another name](#google-drive-uses-gdrive_credentials_path).
+
+Everyone else can upgrade without any step. If you run 8.1 or older, read the
+[guide for 8.2](#upgrading-from-81-to-82) too, which leads to the older ones.
+
+## Catalog servers inherit only their own exported keys
+
+**Am I affected?** Only if you export keys where pmcp starts. A key that you stored with `pmcp secrets set`,
+or wrote in an entry, works as before. An exported one still goes to the server for which the catalog lists
+it: `github` gets `GITHUB_PERSONAL_ACCESS_TOKEN`, and `postgres` gets `PGPASSWORD`. Variables that do not look
+like a key, paths, proxies and the settings of the package managers, such as `NPM_TOKEN`, stay too.
+
+It needs a step from you if a server uses a key that pmcp cannot know about. That is most likely where the
+server runs other programs or code with your settings:
+
+- `dbt`, if a profile reads a password from a variable of your own name,
+- `kubernetes`, if your cluster's login runs a program that reads keys, such as `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY`,
+- `serena` and `browser-use`, if commands or code that they run need a key.
+
+Servers that are not in the catalog, and programs that you installed and start by their own name, inherit what
+they did before.
+
+**How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. A line
+`exported-keys` names the servers that you use and the variables that they do not get. In 8.2.0 the same
+command says it in advance, in a line `coming in 9.0`. The gateway's log names them once when such a server
+starts, and again beside the error if it does not start.
+
+**What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`, and
+run `gateway.refresh`. You can do so in 8.2.0 already:
+
+```json
+{"mcpServers": {"kubernetes": {"env": {
+  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
+  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
+  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
+}}}}
+```
+
+A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
+export.
+
+- If a project's `.mcp.json` configures the server, write the line there and approve the file again. A file
+  that you approved with such a line stays approved: the server gets what it got in 8.2.
+- Beside an address from a project's `.env` files the line still passes on no key. The
+  [guide for 8.1](#exported-keys-beside-an-address-from-a-projects-env-files) says what to do there.
+- You need no line for a key that only a login line of your `~/.npmrc` needs: `npx` itself gets it, as
+  [in 8.2](#npx-gets-the-login-that-your-npmrc-names), now for each catalog server that `npx` starts. Where that
+  does not work, such as on Windows or with `uvx`, export the login as `NPM_TOKEN` or in a setting of the
+  package manager, such as `UV_INDEX_..._PASSWORD`, or write it into that program's own file.
+
+**How to verify.** Connect the server and use one of its tools. The line of `pmcp doctor` no longer names the
+variable for this server. The [README](README.md#exported-keys-and-the-servers-of-the-catalog) has the exact
+rules.
+
+## `google-drive` uses `GDRIVE_CREDENTIALS_PATH`
+
+**Am I affected?** You are if you stored or exported `GDRIVE_CREDENTIALS`, or wrote it in an entry or an
+overlay. The server's program never read this name, only `GDRIVE_CREDENTIALS_PATH`, and otherwise looks for a
+file in its own folder. pmcp now asks for the name that the program reads, and no longer for the other.
+
+**What to do.** Give it the full path of the file that the program's sign-in saved:
+
+```bash
+pmcp secrets set GDRIVE_CREDENTIALS_PATH --scope user
+```
+
+If you export `GDRIVE_CREDENTIALS_PATH` already, there is nothing to do.
+
+**How to verify.** `pmcp secrets check` does not list the variable as missing, and a search in the server works.
+
+## Rolling back to 8.2.0
+
+Install 8.2.0 by its exact version, in the way you installed pmcp, and restart the gateway:
+
+```bash
+uv tool install --force --python 3.12 'pmcp==8.2.0'
+# or, in the environment that has pmcp:
+pip install 'pmcp==8.2.0'
+uv pip install 'pmcp==8.2.0'
+# then
+systemctl --user restart pmcp
+pmcp --version
+```
+
+Each server then inherits every key that you export, as before. Lines such as
+`"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"` can stay: they work there too. For `google-drive`, set
+`GDRIVE_CREDENTIALS` as well, to any value: 8.2.0 does not start the server without it.
+
 # Upgrading from 8.1 to 8.2
 
 With pmcp 8.2.0, an entry can pass on a variable that you exported, more names of variables count as
@@ -154,7 +252,8 @@ lists for it: `postgres` gets `PGPASSWORD`. It needs a step from you only if it 
 cannot know about. That is most likely where the server runs other programs with your settings:
 
 - `dbt`, if a profile reads a password from a variable of your own name,
-- `kubernetes`, if your cluster's login runs a program that reads a key, such as `AWS_SECRET_ACCESS_KEY`,
+- `kubernetes`, if your cluster's login runs a program that reads keys, such as `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY`,
 - `serena` and `browser-use`, if commands or code that they run need a key.
 
 **How to see it.** Run `pmcp doctor` where the same variables are exported as for the gateway. If a server
@@ -166,15 +265,22 @@ the number of variables at each start.
 **What to do.** If a server needs such a variable, name it in the `env` of its entry in `~/.mcp.json`:
 
 ```json
-{"mcpServers": {"kubernetes": {"env": {"AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"}}}}
+{"mcpServers": {"kubernetes": {"env": {
+  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
+  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
+  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
+}}}}
 ```
+
+A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
+export.
 
 This works from 8.2 on, and the variable then leaves the line of `pmcp doctor`, unless another of the four
 servers above will lose it too: add it there as well, if that one needs it. You need no such line for a key
 that you stored with `pmcp secrets set`, which goes only to its own server already, nor for one that
 only a login line of your `~/.npmrc` needs: [`npx` itself gets it](#npx-gets-the-login-that-your-npmrc-names),
 and `pmcp doctor` says so. The
-[README](README.md#what-90-will-change-for-exported-keys) says which servers are meant and what counts as a
+[README](README.md#exported-keys-and-the-servers-of-the-catalog) says which servers are meant and what counts as a
 key.
 
 ## Rolling back to 8.1.0

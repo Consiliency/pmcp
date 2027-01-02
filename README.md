@@ -52,15 +52,23 @@ pip install pmcp
 
 ```
 
+### Upgrading from 8.2
+
+Most people need to do nothing. From 9.0 on, a server that runs a package of pmcp's catalog
+inherits only the exported keys that the catalog lists for it, not every key that you export.
+It concerns you if such a server uses another key, which is most likely with `dbt`, `kubernetes`,
+`serena` and `browser-use`, or if you use `google-drive` with `GDRIVE_CREDENTIALS`.
+`pmcp doctor` names the keys that a server does not get. [MIGRATING.md](MIGRATING.md) shows how
+to pass one on, and how to go back to 8.2.0.
+
 ### Upgrading from 8.1
 
 Most people need to do nothing. 8.2.0 concerns you if the `env` of a local server has a
 line such as `"PGPASSWORD": "${PGPASSWORD}"`, which now passes on the variable that you
 exported; if you export a variable whose name ends in `_HEADERS`, `_PW` or `_CREDS` for a
 server whose address is in a project's `.env` files, or that an agent registered; or if you
-use first-party Skills. If you export keys, `pmcp doctor` also says what 9.0 will change.
-[MIGRATING.md](MIGRATING.md) shows how to find these servers, what to do, and how to
-roll back to 8.1.0.
+use first-party Skills. The [8.1 → 8.2 guide](MIGRATING.md#upgrading-from-81-to-82) shows how
+to find these servers, what to do, and how to roll back to 8.1.0.
 
 ### Upgrading from 8.0
 
@@ -78,7 +86,7 @@ servers, what to do, and how to roll back to 8.0.0.
 ### Upgrading from 7.x
 
 You can install the newest version in one step: do what this section and the
-two above say.
+three above say.
 
 8.0.0 needs Python 3.12 or newer. On an older one, the upgrade commands report no
 error and stay on the last 7.x, which gets no more fixes. If you have settings or
@@ -143,7 +151,7 @@ to roll back to 4.0.1. To stay on 4.x for now, pin `pmcp<5`.
 
 ### Upgrading from 3.x
 
-First read the archived guide below, then the seven sections above: you can
+First read the archived guide below, then the eight sections above: you can
 install the newest version in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
@@ -607,7 +615,8 @@ logs a warning at the start. `/health` and `/metrics` answer at every address.
   the *v13 trust boundary* section of
   [`SECURITY.md`](SECURITY.md) for the full model.
 - Secrets you export in the shell that starts PMCP are inherited by child MCP
-  server processes; protect them accordingly. There are three exceptions: a server does
+  server processes; protect them accordingly. There are four exceptions: a server of PMCP's
+  catalog gets only [the keys that are meant for it](#exported-keys-and-the-servers-of-the-catalog), a server does
   not get what looks like a key [beside an address from a project's `.env` files](#exported-keys-beside-a-projects-address),
   nor does one that [an agent registered](#discovered-packages-need-an-operators-approval), and no
   server inherits `PMCP_AUTH_TOKEN` or `PMCP_FEEDBACK_TOKEN`, which are PMCP's own.
@@ -1040,7 +1049,8 @@ from the entry: `PATH`, `HOME`, proxies, certificates, and the settings of the
 package managers (`UV_*` except `UV_ENV_FILE`, `PIP_*`, `NPM_*`, `CARGO_*`,
 `DOCKER_*`, `NODE_AUTH_TOKEN`). Install scripts of the package and its
 dependencies can read those, and any other variable that you exported for the
-gateway.
+gateway, apart from [the keys that the server does not
+get](#exported-keys-and-the-servers-of-the-catalog).
 
 **The environment across the update's probe window.** `gateway.update_server`
 probes for a new package version and then re-resolves the server config before
@@ -1930,7 +1940,7 @@ These examples illustrate the servers available through the manifest.
 | `linear` | Linear issue tracking | `LINEAR_API_KEY` |
 | `postgres` | PostgreSQL database | `POSTGRES_URL` |
 | `brave-search` | Web search | `BRAVE_API_KEY` |
-| `google-drive` | Google Drive files | `GDRIVE_CREDENTIALS` |
+| `google-drive` | Google Drive files | `GDRIVE_CREDENTIALS_PATH` |
 | `sentry` | Error tracking | `SENTRY_AUTH_TOKEN` |
 | `stripe` | Payments and billing | `STRIPE_SECRET_KEY` |
 | `datadog` | Monitoring and observability (site US1) | `DATADOG_US1_ACCESS_TOKEN` |
@@ -1943,7 +1953,7 @@ These examples illustrate the servers available through the manifest.
 `.env.example` shows common keys; each server's own variable is its `env_var` in
 `src/pmcp/manifest/manifest.yaml`. Some servers read more variables, which the entry
 lists under `further_vars`: see [below](#servers-that-need-more-than-one-variable). `also_reads`
-names further keys that a server reads if you export them. It counts [from 9.0 on](#what-90-will-change-for-exported-keys).
+names further keys that a server reads if you export them: [it inherits no others](#exported-keys-and-the-servers-of-the-catalog).
 
 The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
@@ -2838,8 +2848,9 @@ file. A server without such settings or keys gets everything from the project's 
 #### Exported keys beside a project's address
 
 If PMCP takes a value that may be an address from a project's `.env` or `.env.pmcp` for a local
-server, the server does not inherit the keys and passwords you exported where PMCP starts. For
-every other server nothing changes.
+server, the server does not inherit the keys and passwords you exported where PMCP starts. A server
+without such an address has only [the limits for the servers of the
+catalog](#exported-keys-and-the-servers-of-the-catalog).
 
 - A value counts if its name is not that of a key, such as `POSTGRES_URL`, `SENTRY_HOST` or a name
   from a manifest overlay. IDs and limits that the catalog knows, such as `AZURE_SUBSCRIPTION_ID` or
@@ -2857,8 +2868,10 @@ every other server nothing changes.
   `registry` or `https-proxy`, to what it starts. This needs npm's own `npx`, run by Node, and a
   server that `npx` fetches: `-y` or a version in its `args`, and no `cwd`, `--prefix`,
   `--userconfig` or `--globalconfig`. It is not so on Windows, for the `npx` of a version manager
-  that starts another one (asdf, volta, the shims of mise), for an entry in a project's `.mcp.json`,
-  or if a project's `.pmcp/manifest.yaml` configures the server. There, write the token itself into
+  that starts another one (asdf, volta, the shims of mise), or if a project's `.pmcp/manifest.yaml`
+  configures the server. An approved entry in a project's `.mcp.json` counts only if its `command` is
+  `npx`, its `args` begin with `-y` and a package of PMCP's catalog, it has no `cwd`, and its `env` has
+  only variables that the catalog lists for that package. Elsewhere, write the token itself into
   `~/.npmrc`, or export it as `NPM_TOKEN` and name that one. If you export `npm_config_userconfig`
   with a full path, that file counts instead of `~/.npmrc`. npm's global file does not.
 - The server starts, and may then fail to sign in. The log names the variables once per server, and
@@ -2890,9 +2903,10 @@ starts the server and writes it nowhere. After you change an export, restart PMC
 - Only an exported variable counts, not your store, `~/.env` or a project's `.env` files. If it is
   not exported, the server does not get it, and the log names it once. It also gets none that is in
   your store as well: a stored key goes only to the server it is for.
-- The line opens nothing that is closed without it. A key is not passed on
-  [beside a project's address](#exported-keys-beside-a-projects-address), nor to a server that an
-  agent registered.
+- A server of PMCP's catalog gets an exported key that the catalog does not list for it
+  [only with such a line](#exported-keys-and-the-servers-of-the-catalog). The line opens no other limit:
+  a key is not passed on [beside a project's address](#exported-keys-beside-a-projects-address), nor to
+  a server that an agent registered.
 - PMCP never fills in its own `PMCP_AUTH_TOKEN` and `PMCP_FEEDBACK_TOKEN`, or the variables that
   configure 1Password, such as `OP_SERVICE_ACCOUNT_TOKEN`.
 - For the key and the [further variables](#servers-that-need-more-than-one-variable) of a catalog
@@ -2901,10 +2915,9 @@ starts the server and writes it nowhere. After you change an export, restart PMC
 - A project's file may use it once you approved the file. `pmcp trust approve` lists it as
   "gets your own exported PGPASSWORD".
 
-#### What 9.0 will change for exported keys
+#### Exported keys and the servers of the catalog
 
-Today a server inherits every key that you export, with the exceptions above. From 9.0 on, a server of
-PMCP's catalog will get only the exported keys that are meant for it:
+A server of PMCP's catalog inherits only the exported keys that are meant for it:
 
 - those that its catalog entry names, in `env_var`, `further_vars`, `also_reads` or its instructions, and
 - those that the `env` of its entry or an overlay names, also as
@@ -2912,23 +2925,35 @@ PMCP's catalog will get only the exported keys that are meant for it:
 
 What counts as a key, and what every server gets all the same, is as
 [beside a project's address](#exported-keys-beside-a-projects-address): paths, proxies and the settings
-of the package managers stay, and so does every variable that does not look like a key.
+of the package managers stay, and so does every variable that does not look like a key. So does the login
+that only `npx` needs: if a login line of your `~/.npmrc` names a variable, `npx` gets it and the server does
+not, as described there.
 
 A server is one of the catalog if it runs the package of a catalog entry, whatever your entry is called
 and whatever its version, registry and arguments are: with `npx`, `npm exec`, `bunx`, `uvx` or
-`uv tool run`, also by a full path or after `cmd /c`. Nothing will change for a server that PMCP does not
-recognize in this way: one started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env … npx` or
-`sh -c`, a package from a git address, a program that you installed and start by its own name, a container
-or a script.
+`uv tool run`, also by a full path or after `cmd /c`. Every other server inherits what you export: one
+started with `pnpm dlx`, `yarn dlx`, `pipx run`, `uv run --with`, `env … npx` or `sh -c`, a package from a
+git address or another URL, two packages in one command (`-p … -p …`), a program that you installed and start by its own name, a container or a script.
 
-`pmcp doctor` has one line, `coming in 9.0`, if a server that you use will lose a variable. It leaves out a
-variable that another server in use will still get because its catalog entry or its `env` names it: most
-likely that is the server that needs it. The line always names what `dbt`, `kubernetes`, `serena` and
-`browser-use` will lose, because they run other programs or code of yours, and PMCP cannot know which keys
-those need. First come the variables that begin like one of these servers' own, last those that the catalog
-lists for another server. A variable that only `npx` needs, for
-[a login line of your `~/.npmrc`](#exported-keys-beside-a-projects-address), is marked: `npx` will still
-get it. The gateway logs how many variables there are when it starts. For most people there is nothing to do.
+For most people there is nothing to do. `pmcp doctor` says which keys of your shell a server that you use does
+not get, and the log says so once when the server starts, and again if the start fails. Look first at `dbt`,
+`kubernetes`, `serena` and `browser-use`: they run other programs or code of yours, and PMCP cannot know which
+keys those need. To pass one on, add a line to the `env` of the server's entry, in `~/.mcp.json` for example,
+and run `gateway.refresh`:
+
+```json
+{"mcpServers": {"kubernetes": {"env": {
+  "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
+  "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
+  "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN}"
+}}}}
+```
+
+A login needs each of its variables, and `pmcp doctor` names them. Leave out a line for one that you do not
+export.
+
+An agent reads no names. If such a server does not start, or its tool answers that it has no login, the agent
+reads that there are some, and that `pmcp doctor` names them.
 
 #### Servers that need more than one variable
 
