@@ -1046,8 +1046,9 @@ async def test_the_install_spawn_strip_uses_the_gateways_project_root_not_the_wo
 
     # A second, unrelated project store in the working directory, holding a key
     # this gateway manages nowhere. It is the discriminator: a strip that walked
-    # up from the cwd would remove this one and keep the gateway's.
-    other_key = "SL3_OTHER_PROJECT_TOKEN"
+    # up from the cwd would remove this one and keep the gateway's. Its name is not
+    # that of a key: a server of the catalog inherits no key that is not for it.
+    other_key = "SL3_OTHER_PROJECT_NAME"
     (elsewhere / ".env.pmcp").write_text(f"{other_key}=someone-elses\n", "utf-8")
     monkeypatch.setenv(other_key, "someone-elses")
 
