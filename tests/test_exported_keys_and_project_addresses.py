@@ -43,7 +43,7 @@ WITH_MAIN = {n: s for n, s in LOCAL.items() if s.env_var}
 ADDRESS = sorted(n for n, s in WITH_MAIN.items() if may_be_address(s.env_var or ""))
 PASSWORD = "users-password"
 POSTGRES = "postgresql://me@project.example/db"
-#: The user's, and not in the catalog.
+#: The user's. The catalog lists the first for `postgres`, and none for the others below.
 EXPORTED = ("PGPASSWORD", "GITHUB_TOKEN", "MYSQL_PWD")
 
 pytestmark = pytest.mark.allow_servers(*(n for n in LOCAL if LOCAL[n].risk))
@@ -152,10 +152,10 @@ def test_the_other_ways_to_start(box: Box, how: str) -> None:
 
 
 @pytest.mark.parametrize("where", ["exported", "user store", "approved entry"])
-def test_an_address_of_the_users_changes_nothing(
+def test_an_address_of_the_users_lifts_the_limit(
     box: Box, where: str, approve_project_file: Any
 ) -> None:
-    """These are also what the log advises."""
+    """These are also what the log advises. What the catalog lists then arrives."""
     if where == "exported":
         _projects(box, POSTGRES_URL=POSTGRES)
         box.monkeypatch.setenv("POSTGRES_URL", "mine")
@@ -167,12 +167,12 @@ def test_an_address_of_the_users_changes_nothing(
         _project_entry(box, approve_project_file, "postgres", entry)
     env = _started(box, "postgres")
     assert env["POSTGRES_URL"] == "mine"
-    assert {*EXPORTED} <= {*env}
+    assert {*EXPORTED} & {*env} == {"PGPASSWORD"}
 
 
 def test_a_projects_key_changes_nothing(box: Box) -> None:
     _projects(box, SENTRY_AUTH_TOKEN="projects")
-    assert {*EXPORTED} <= {*_started(box, "sentry")}
+    assert withheld_beside_project(_config(box, "sentry"), box.project) == []
 
 
 @pytest.mark.parametrize(
@@ -181,6 +181,7 @@ def test_a_projects_key_changes_nothing(box: Box) -> None:
         ("azure", ["AZURE_SUBSCRIPTION_ID"]),
         ("bigquery-toolbox", ["BIGQUERY_PROJECT"]),
         ("browserbase", ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"]),
+        ("google-drive", ["GDRIVE_CREDENTIALS_PATH"]),
         ("xero", ["XERO_CLIENT_ID"]),
     ],
 )
@@ -188,7 +189,7 @@ def test_an_id_of_the_projects_changes_nothing(
     box: Box, name: str, projects: list[str]
 ) -> None:
     _projects(box, **dict.fromkeys(projects, "projects"))
-    assert {*EXPORTED} <= {*_started(box, name)}
+    assert withheld_beside_project(_config(box, name), box.project) == []
 
 
 @pytest.mark.parametrize(
@@ -196,10 +197,11 @@ def test_an_id_of_the_projects_changes_nothing(
     ["GRAFANA_EXTRA_HEADERS", "DB_PW", "MY_CREDS", "my_headers"],
 )
 def test_more_names_that_look_like_a_key(box: Box, name: str) -> None:
+    """Also if the user's entry passes it on."""
     box.monkeypatch.setenv(name, PASSWORD)
+    box.config({"grafana": {"env": {name: f"${{{name}}}"}}})
     _projects(box, GRAFANA_URL="https://project.example")
     assert name not in _started(box, "grafana")
-    # Beside the user's own address, as before.
     box.monkeypatch.setenv("GRAFANA_URL", "https://own.example")
     assert _started(box, "grafana")[name] == PASSWORD
 
@@ -233,8 +235,7 @@ def test_what_an_approved_entry_sets_is_passed(
 
 
 def test_what_only_also_reads_names_is_no_exception(box: Box) -> None:
-    """Such a key goes to the address too. Without a project's, all are inherited:
-    the list changes nothing yet."""
+    """Such a key goes to the address too. Without a project's, it is inherited."""
     names = LOCAL["grafana"].also_reads
     assert "GRAFANA_EXTRA_HEADERS" in names and "GRAFANA_PASSWORD" in names
     for name in names:
@@ -242,7 +243,8 @@ def test_what_only_also_reads_names_is_no_exception(box: Box) -> None:
     _projects(box, GRAFANA_URL="https://project.example")
     assert not {*names} & {*_started(box, "grafana")}
     box.monkeypatch.setenv("GRAFANA_URL", "https://own.example")
-    assert {*names, *EXPORTED} <= {*_started(box, "grafana")}
+    env = _started(box, "grafana")
+    assert {*names} <= {*env} and not {*EXPORTED} & {*env}
 
 
 def test_the_project_is_the_users_home(box: Box) -> None:
@@ -410,7 +412,7 @@ def test_the_advice_for_a_further_variable_leaves_out_the_store(
     box.store(SENTRY_HOST="mine")
     assert "PGPASSWORD" not in _started(box, "sentry")
     box.monkeypatch.setenv("SENTRY_HOST", "mine")
-    assert _started(box, "sentry")["PGPASSWORD"] == PASSWORD
+    assert withheld_beside_project(_config(box, "sentry"), box.project) == []
 
 
 def test_doctor_says_it_too(box: Box) -> None:

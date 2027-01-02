@@ -123,9 +123,8 @@ my-server:
   # further_vars: {MY_SERVER_URL: required, MY_SERVER_REGION: optional}
   # Optional: other variables that the package itself reads and whose name looks
   # like a key's (pmcp.package_keys.looks_like_a_key), also settings such as
-  # MAX_TOKENS. pmcp does not look them up, store or ask for them. From
-  # pmcp 9.0 on, a server of the catalog inherits no other exported key; until
-  # then only the preview in `pmcp doctor` uses the list. Look them up in the
+  # MAX_TOKENS. pmcp does not look them up, store or ask for them, but a server
+  # of the catalog inherits no other exported key. Look them up in the
   # published source, and leave out what only HTTP mode or another program
   # reads. A name may end in
   # "_*" after the service's own prefix, for example MY_SERVER_SECRET_*:

@@ -72,9 +72,12 @@ from pmcp.client.manager import (
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
+    _ManagerAbandoned,
     _reserved_name,
     _retrieve_outcome,
     _spawned_group_pgid,
+    _StartDenied,
+    _StartSuperseded,
     _terminate_process_tree,
     next_lifecycle_request,
     parse_request_id,
@@ -83,6 +86,7 @@ from pmcp.client.manager import (
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
+    LEFT_OUT_NOTE,
     WITHHELD_NOTE,
     begin_config_report_cycle,
     registry_allow_private_from_config,
@@ -100,6 +104,7 @@ from pmcp.config.loader import (
     load_disabled_auto_start,
     load_enabled_auto_start,
     load_provisioned_registry,
+    only_for_npx,
     manifest_headers_in_use,
     manifest_server_to_config,
     own_key,
@@ -116,11 +121,13 @@ from pmcp.config.loader import (
     mixes_command_lines,
     has_users_key,
     keys_beside_address,
+    keys_not_for_catalog_server,
     only_keys_from_project,
     summarize_startup_resolution,
     var_hint,
     was_looked_up,
     withheld_beside_project,
+    withheld_keys,
     with_current_credential,
 )
 from pmcp.credential_state import (
@@ -263,7 +270,7 @@ from pmcp.provision_gate import (
     operator_safe,
     server_off,
 )
-from pmcp.npx_start import npx_directory
+from pmcp.npx_start import npm_login, npx_directory
 from pmcp.package_keys import store_key_command
 from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
@@ -762,6 +769,7 @@ def _refresh_config_unchanged(
             # An entry can set what is exported too, and the same address can now be
             # the user's: then only what the process inherits changes.
             keys_beside_address(old) == keys_beside_address(new)
+            and keys_not_for_catalog_server(old) == keys_not_for_catalog_server(new)
             and old_cfg.command == new_cfg.command
             and old_cfg.args == new_cfg.args
             and old_cfg.cwd == new_cfg.cwd
@@ -1441,6 +1449,15 @@ def _redacts_patterns(options: InvokeOptions | None, *, task: bool) -> bool:
     return task if asked is None else asked
 
 
+#: What a program says that could not sign in. Only so much of its text is looked at.
+_ABOUT_A_LOGIN = re.compile(
+    r"\b(?:401|403|unauthori[sz]ed|unauthenticated|forbidden|authenticat\w*"
+    r"|credentials?|password|log ?in|sign ?in|api[ _-]?key|(?:access|auth)[ _-]?token)\b",
+    re.IGNORECASE,
+)
+_LOOKED_AT = 4000
+
+
 def _tool_failed(answer: Any) -> bool:
     """Does a downstream tool's answer say that the tool failed? Asked of the
     answer as it came: the output policy can cut it or take the flag out."""
@@ -1771,6 +1788,27 @@ class GatewayTools:
         withheld = withheld_beside_project(running, self._project_root)
         return WITHHELD_NOTE if withheld else None
 
+    @staticmethod
+    def _note_after_failed_start(started: Any) -> str:
+        """What an agent reads after the error of a start: of a server's status, or
+        of an installation's job."""
+        left_out = getattr(started, "keys_left_out", False) is True
+        return f" {LEFT_OUT_NOTE}" if left_out else ""
+
+    def _left_out_keys_note(self, server_name: str, answer: Any) -> str | None:
+        """What an agent reads if a tool's failed *answer* is about a login, and the
+        server did not get every exported key."""
+        status = self._client_manager.get_server_status(server_name)
+        if getattr(status, "keys_left_out", False) is not True:
+            return None
+        content = answer.get("content")
+        texts = [
+            block["text"][:_LOOKED_AT]
+            for block in (content[:5] if isinstance(content, list) else ())
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ]
+        return LEFT_OUT_NOTE if any(map(_ABOUT_A_LOGIN.search, texts)) else None
+
     def _failed_start(self, server_name: str) -> tuple[str, str] | None:
         """``(error, next_step)`` when the last start of a local server failed,
         or a remote one refused the connection, else ``None``
@@ -1802,6 +1840,7 @@ class GatewayTools:
                 f"--log-level debug, call {connect} again, then "
                 f"`pmcp logs --server {server_name}`."
             )
+            next_step += self._note_after_failed_start(status)
         return self._sanitize_error(Exception(status.last_error or "")), next_step
 
     def _start_needs_login(self, server_name: str) -> bool:
@@ -3433,6 +3472,9 @@ class GatewayTools:
                 summary=processed["summary"],
                 raw_size_estimate=processed["raw_size"],
                 errors=errors,
+                next_step=self._left_out_keys_note(tool_info.server_name, result)
+                if failed
+                else None,
                 feedback_hint=None,
             )
 
@@ -6757,12 +6799,14 @@ class GatewayTools:
         command: list[str],
         env: dict[str, str] | None = None,
         cwd: str | None = None,
+        only_for_npx: Mapping[str, str] | None = None,
     ) -> tuple[bool, str]:
         """Run an update probe command and return (ok, output).
 
         ``env`` should be sanitized (this probe runs the downstream server's own
         package code, e.g. ``npx <pkg> --help``, so it must not inherit other
-        servers' credentials from the gateway's environment).
+        servers' credentials from the gateway's environment). ``only_for_npx``: what
+        ``env`` lacks and npx may have (``config.loader.only_for_npx``).
         """
         # start_new_session makes the child a process-group leader, so a probe
         # that hangs can be reaped as a TREE. Without it the timeout below
@@ -6779,7 +6823,7 @@ class GatewayTools:
         # a spawn that raises still leaves the record.
         logger.warning(f"Running update probe: {_render_install_argv(command)}")
         probe_env = child_process_env(base=env)
-        cwd = npx_directory(command, cwd, probe_env)
+        cwd = npx_directory(command, cwd, probe_env, only_for_npx)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *command,
@@ -9226,6 +9270,7 @@ class GatewayTools:
                     refusal_reason=refusal.refusal_reason,
                     approve_command=refusal.approve_command,
                 )
+            keys = withheld_keys(resolved_config, self._project_root)
             probe_env = (
                 download_env(
                     resolved_config, resolved_secrets, named, self._project_root
@@ -9233,8 +9278,12 @@ class GatewayTools:
                 if only_download
                 else sanitized_subprocess_env(None, self._project_root)
             )
+            probe_env = {k: v for k, v in probe_env.items() if k not in keys}
             del resolved_secrets
             run_probe = self._run_update_probe_command
+            npxs = only_for_npx(resolved_config, keys)
+            if login := npm_login(update_cmd, server_cwd, probe_env, npxs):
+                run_probe = functools.partial(run_probe, only_for_npx=login)
             if server_cwd is not None:
                 # As a start does: an option may name a file or folder there.
                 run_probe = functools.partial(run_probe, cwd=server_cwd)
@@ -9974,13 +10023,14 @@ class GatewayTools:
                     job_error = job.error
 
             # For other statuses, return current state
+            note = self._note_after_failed_start(job)
             status_messages = {
                 "pending": f"Preparing to install '{job_server_name}'...",
                 "installing": f"Installing '{job_server_name}'... ({job_progress}%)",
                 "server_ready": f"Server '{job_server_name}' starting, connecting...",
                 "adopting": f"Server '{job_server_name}' connecting...",
-                "failed": f"Installation failed: {job_error}",
-                "timeout": f"Installation timed out: {job_error}",
+                "failed": f"Installation failed: {job_error}{note}",
+                "timeout": f"Installation timed out: {job_error}{note}",
             }
 
             return ProvisionJobStatus(
@@ -10043,12 +10093,14 @@ class GatewayTools:
             job.answered = None
             job.status = "failed"
             job.error = f"Server process exited before handoff{why}"
+            job.report_failed_start()
             return ProvisionJobStatus(
                 job_id=job_id,
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Server process for '{job_server_name}' exited unexpectedly{why}",
+                message=f"Server process for '{job_server_name}' exited unexpectedly{why}"
+                f"{self._note_after_failed_start(job)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
                 error=f"Process exited before handoff{why}",
@@ -10070,6 +10122,7 @@ class GatewayTools:
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
         refused: str | None = None
+        handed_over = False
         try:
             started: ServerConfig | None = getattr(job, "server_config", None)
             registered = started and started.entry_origin == "discovered"
@@ -10113,6 +10166,7 @@ class GatewayTools:
                 known["evidence"] = evidence
             if answered is not None:
                 known["answered"] = answered
+            handed_over = True
             await self._client_manager.adopt_process(
                 job_server_name, process, resolved_config, **known
             )
@@ -10188,6 +10242,9 @@ class GatewayTools:
                 kill_tree(process)  # its whole group (round 7)
             release(process)
             job.process = None
+            stopped = (_ManagerAbandoned, _StartDenied, _StartSuperseded)
+            if handed_over and not isinstance(e, stopped):
+                job.report_failed_start()
 
             return ProvisionJobStatus(
                 job_id=job_id,
@@ -10195,7 +10252,8 @@ class GatewayTools:
                 status="failed",
                 progress=job_progress,
                 message=f"Failed to connect to '{job_server_name}': "
-                f"{refused or self._sanitize_error(e)}",
+                f"{refused or self._sanitize_error(e)}"
+                f"{self._note_after_failed_start(job)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
                 error=refused or self._sanitize_error(e),

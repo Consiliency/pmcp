@@ -893,6 +893,8 @@ class ServerStatus(BaseModel):
     refusal_advice: str | None = None
     #: That refusal was HTTP 401 or 403: it asks for another login.
     login_refused: bool = False
+    #: It was started without exported keys that pmcp's catalog does not list for it.
+    keys_left_out: bool = False
     last_connected_at: float | None = None
     # Health monitoring fields
     pending_request_count: int = 0  # Number of in-flight requests

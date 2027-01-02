@@ -1,7 +1,8 @@
 # ruff: noqa: F811 - the imported fixture
 """``"A": "${A}"`` in the ``env`` of a local server: the exported variable ``A``.
 
-The process gets what it would inherit without the line, and every limit on what a
+A server of the catalog gets a key only with the line
+(``tests/test_exported_keys_of_catalog_servers.py``). Every other limit on what a
 server inherits holds. Any other ``${...}`` is text. The programs are the fake ones of
 ``tests/test_generic_credential_names.py``.
 """
@@ -324,10 +325,8 @@ def test_a_server_that_an_agent_registered_gets_no_key(box: Box) -> None:
 
 @pytest.mark.parametrize("name", ["PGPASSWORD", "OTHER"])
 @pytest.mark.parametrize("limit", ["none", "found", "withheld", "stored"])
-def test_the_line_gives_nothing_that_is_not_inherited_without_it(
-    box: Box, name: str, limit: str
-) -> None:
-    """So a project's file that was approved with such a line needs no new approval."""
+def test_the_line_lifts_no_other_limit(box: Box, name: str, limit: str) -> None:
+    """Only the one for the servers of the catalog, in ``withheld_keys``."""
     box.monkeypatch.setenv("OTHER", "no key")
     if limit == "stored":
         box.store(**{name: "stored"})

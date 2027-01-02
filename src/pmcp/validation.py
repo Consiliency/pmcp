@@ -229,7 +229,7 @@ def is_address_name(name: str) -> bool:
     return name.endswith(("_URL", "_HOST", "_ADDR"))
 
 
-#: Names of IDs, accounts and limits in the catalog, which do not say where a
+#: Names of IDs, accounts, limits and files in the catalog, which do not say where a
 #: server connects. Every entry was read for it. A name that is missing here only
 #: withholds too much (``config.loader.withheld_beside_project``). ``AWS_REGION`` is
 #: not one of them: it is part of the address.
@@ -242,6 +242,7 @@ _NO_ADDRESSES = frozenset(
         "BROWSERBASE_PROJECT_ID",
         "BROWSER_ZONE",
         "CLICKUP_TEAM_ID",
+        "GDRIVE_CREDENTIALS_PATH",
         "MUX_TOKEN_ID",
         "PLANE_WORKSPACE_SLUG",
         "RATE_LIMIT",

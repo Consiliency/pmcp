@@ -349,11 +349,10 @@ class ServerConfig:
     # Further variables that the program reads if the user exported them, and that
     # look like a key (``package_keys.looks_like_a_key``). pmcp does not look them
     # up or ask for them. They are no :func:`named_variables`, so beside an address
-    # from a project's ``.env`` files they are withheld as others are. A ``*`` at
-    # the end stands for any rest. It changes nothing for a server yet: it is for
-    # the limit of 9.0 on the exported keys that a server of the catalog inherits,
-    # which ``key_preview`` announces. Set by the manifest build from pmcp's SHIPPED
-    # file only, as ``risk`` is.
+    # from a project's ``.env`` files they are withheld as others are. Else a server
+    # of the catalog inherits them, and no other exported key
+    # (``config.loader.keys_not_for_catalog_server``). A ``*`` at the end stands for
+    # any rest. Set by the manifest build from pmcp's SHIPPED file only, as ``risk`` is.
     also_reads: list[str] = field(default_factory=list)
     # The exact client version this entry runs (Consiliency/pmcp#294). Set by
     # `version:` on an entry or by an overlay's `server_version:` patch, and

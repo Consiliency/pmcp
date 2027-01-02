@@ -43,6 +43,7 @@ from urllib.parse import urljoin
 
 from pmcp.display import display_safe
 from pmcp.home_identity import is_home, optional_home_path
+from pmcp.parsing import JSONParseError, load_json
 from pmcp.provision_gate import (
     _NPM_EXEC,
     _NPX_PACKAGE_OPTIONS,
@@ -249,8 +250,10 @@ def _has_program(directory: Path, name: str) -> bool:
     if os.path.isfile(modules / ".bin" / name) or os.path.isdir(modules / name):
         return True
     try:
-        package = json.loads(_file_text(str(directory / "package.json")) or "")
-    except (ValueError, RecursionError):
+        package = load_json(
+            _file_text(str(directory / "package.json")) or "", source="package.json"
+        )
+    except JSONParseError:
         return False
     if not isinstance(package, dict):
         return False

@@ -57,7 +57,7 @@ def test_the_list_of_an_entry(name: str) -> None:
 
 
 def test_the_shipped_lists() -> None:
-    assert len(LISTED) == 37
+    assert len(LISTED) == 36
     entries: dict[str, set[str]] = {}
     for name, server in LISTED.items():
         for variable in server.also_reads:
